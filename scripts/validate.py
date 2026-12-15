@@ -21,12 +21,16 @@ Checks:
 """
 
 import hashlib
+import json
 import os
 import re
 import shutil
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
+from datetime import date
+from pathlib import Path
+from urllib.parse import unquote, urlparse
 
 try:
     from luaparser import ast as lua_ast
@@ -41,6 +45,7 @@ else:
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ADDON_DIRS = ["RareHunter", "HunterCoop"]
 AGENTS_MAX_LINES = 95
+KNOWLEDGE_MANIFEST = "docs/knowledge-manifest.json"
 ADDON_VERSION_SOURCES = [
     ("HunterCoop", "HunterCoop/HunterCoop.toc", "HunterCoop/CoopSync.lua"),
     ("RareHunter", "RareHunter/RareHunter.toc", "RareHunter/PartySync.lua"),
@@ -157,8 +162,160 @@ def check_coop_data_contract(errors: list[str], root: str | None = None) -> None
             )
 
 
-def check_knowledge_governance(errors: list[str]) -> None:
-    agents_path = os.path.join(REPO_ROOT, "AGENTS.md")
+def _discover_docs(repo_root: str) -> list[str]:
+    docs_dir = os.path.join(repo_root, "docs")
+    found: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(docs_dir):
+        dirnames.sort()
+        for filename in sorted(filenames):
+            if filename.endswith(".md"):
+                rel = os.path.relpath(os.path.join(dirpath, filename), repo_root)
+                found.append(rel.replace(os.sep, "/"))
+    return sorted(found)
+
+
+def check_knowledge_manifest(
+    errors: list[str],
+    actual_docs: list[str],
+    repo_root: str,
+    today: date | None = None,
+) -> None:
+    manifest_path = os.path.join(repo_root, *KNOWLEDGE_MANIFEST.split("/"))
+    try:
+        with open(manifest_path, "r", encoding="utf-8") as f:
+            manifest = json.load(f)
+    except (OSError, json.JSONDecodeError) as exc:
+        errors.append(f"[KNOWLEDGE-MANIFEST] cannot load {KNOWLEDGE_MANIFEST}: {exc}")
+        return
+
+    if not isinstance(manifest, dict) or manifest.get("schema") != 1:
+        errors.append(f"[KNOWLEDGE-MANIFEST] {KNOWLEDGE_MANIFEST} must use schema 1")
+        return
+    max_age_days = manifest.get("max_age_days")
+    if not isinstance(max_age_days, int) or isinstance(max_age_days, bool) or max_age_days <= 0:
+        errors.append("[KNOWLEDGE-MANIFEST] max_age_days must be a positive integer")
+        max_age_days = 180
+    entries = manifest.get("documents")
+    if not isinstance(entries, list):
+        errors.append("[KNOWLEDGE-MANIFEST] documents must be a list")
+        return
+
+    current_day = today or date.today()
+    seen: set[str] = set()
+    for index, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            errors.append(f"[KNOWLEDGE-MANIFEST] documents[{index}] must be an object")
+            continue
+        rel_doc = entry.get("path")
+        if not isinstance(rel_doc, str) or not rel_doc:
+            errors.append(f"[KNOWLEDGE-MANIFEST] documents[{index}] is missing a path")
+            continue
+        if rel_doc in seen:
+            errors.append(f"[KNOWLEDGE-MANIFEST] duplicate document entry '{rel_doc}'")
+        seen.add(rel_doc)
+        if rel_doc not in actual_docs:
+            errors.append(f"[KNOWLEDGE-MANIFEST] entry points to unknown doc '{rel_doc}'")
+
+        owner = entry.get("owner")
+        if not isinstance(owner, str) or not owner.strip():
+            errors.append(f"[KNOWLEDGE-MANIFEST] '{rel_doc}' is missing owner")
+
+        verified_raw = entry.get("last_verified")
+        try:
+            verified = date.fromisoformat(verified_raw)
+        except (TypeError, ValueError):
+            errors.append(
+                f"[KNOWLEDGE-MANIFEST] '{rel_doc}' last_verified must be YYYY-MM-DD"
+            )
+        else:
+            age = (current_day - verified).days
+            if age < 0:
+                errors.append(f"[KNOWLEDGE-MANIFEST] '{rel_doc}' last_verified is in the future")
+            elif age > max_age_days:
+                errors.append(
+                    f"[KNOWLEDGE-STALE] '{rel_doc}' was verified {age} days ago "
+                    f"(max {max_age_days}); re-check it and update last_verified"
+                )
+
+        applies_to = entry.get("applies_to")
+        if not isinstance(applies_to, list) or not applies_to:
+            errors.append(f"[KNOWLEDGE-MANIFEST] '{rel_doc}' needs a non-empty applies_to list")
+        else:
+            for target in applies_to:
+                if not isinstance(target, str) or not target:
+                    errors.append(f"[KNOWLEDGE-MANIFEST] '{rel_doc}' has an invalid applies_to entry")
+                    continue
+                normalized = target.replace("\\", "/")
+                if (
+                    normalized.startswith("/")
+                    or re.match(r"^[A-Za-z]:/", normalized)
+                    or ".." in normalized.split("/")
+                ):
+                    errors.append(
+                        f"[KNOWLEDGE-MANIFEST] '{rel_doc}' applies_to must stay inside the repo: {target}"
+                    )
+                    continue
+                if not os.path.exists(os.path.join(repo_root, *normalized.split("/"))):
+                    errors.append(
+                        f"[KNOWLEDGE-MANIFEST] '{rel_doc}' applies_to target does not exist: {target}"
+                    )
+
+        if "source_build" in entry and (
+            not isinstance(entry["source_build"], str) or not entry["source_build"].strip()
+        ):
+            errors.append(f"[KNOWLEDGE-MANIFEST] '{rel_doc}' source_build must be a non-empty string")
+        if "sources" in entry:
+            sources = entry["sources"]
+            if not isinstance(sources, list) or not sources:
+                errors.append(f"[KNOWLEDGE-MANIFEST] '{rel_doc}' sources must be a non-empty list")
+            else:
+                for source in sources:
+                    parsed = urlparse(source) if isinstance(source, str) else None
+                    if parsed is None or parsed.scheme not in {"http", "https"} or not parsed.netloc:
+                        errors.append(f"[KNOWLEDGE-MANIFEST] '{rel_doc}' has invalid source URL: {source}")
+
+    for rel_doc in sorted(set(actual_docs) - seen):
+        errors.append(f"[KNOWLEDGE-MANIFEST] missing metadata entry for '{rel_doc}'")
+
+
+def check_markdown_links(errors: list[str], root: str | None = None) -> None:
+    repo_root = Path(REPO_ROOT if root is None else root).resolve()
+    sources = [repo_root / "AGENTS.md", repo_root / "README.md"]
+    sources.extend(repo_root / rel for rel in _discover_docs(str(repo_root)))
+    link_re = re.compile(r"!?\[[^\]\n]+\]\(([^)\n]+)\)")
+    for source in sources:
+        if not source.is_file():
+            continue
+        text = source.read_text(encoding="utf-8")
+        text = re.sub(r"```.*?```", "", text, flags=re.DOTALL)
+        text = re.sub(r"`[^`\n]+`", "", text)
+        for match in link_re.finditer(text):
+            raw_target = match.group(1).strip()
+            if raw_target.startswith("<") and raw_target.endswith(">"):
+                raw_target = raw_target[1:-1]
+            target = raw_target.split()[0] if raw_target else ""
+            if not target or target.startswith(("#", "http://", "https://", "mailto:", "tel:", "data:")):
+                continue
+            file_part = unquote(target.split("#", 1)[0].split("?", 1)[0])
+            if not file_part:
+                continue
+            destination = (source.parent / file_part).resolve()
+            try:
+                destination.relative_to(repo_root)
+            except ValueError:
+                errors.append(f"[DOC-LINK] {source.relative_to(repo_root)} links outside repo: {target}")
+                continue
+            if not destination.exists():
+                errors.append(f"[DOC-LINK] {source.relative_to(repo_root)} links to missing: {target}")
+
+
+def check_knowledge_governance(
+    errors: list[str],
+    root: str | None = None,
+    today: date | None = None,
+) -> None:
+    repo_root = REPO_ROOT if root is None else root
+    agents_path = os.path.join(repo_root, "AGENTS.md")
     if not os.path.isfile(agents_path):
         errors.append("[KNOWLEDGE] Missing root AGENTS.md")
         return
@@ -173,19 +330,17 @@ def check_knowledge_governance(errors: list[str]) -> None:
             "Move detailed domain notes into docs/*.md and keep AGENTS.md as a concise router."
         )
 
-    referenced_docs = set(re.findall(r"docs/[A-Za-z0-9_.-]+\.md", agents_text))
+    referenced_docs = set(re.findall(r"docs/[A-Za-z0-9_./-]+\.md", agents_text))
     for rel_doc in sorted(referenced_docs):
-        full_doc = os.path.join(REPO_ROOT, *rel_doc.split("/"))
+        full_doc = os.path.join(repo_root, *rel_doc.split("/"))
         if not os.path.isfile(full_doc):
             errors.append(f"[KNOWLEDGE-LINK] AGENTS.md references missing file '{rel_doc}'")
 
-    docs_dir = os.path.join(REPO_ROOT, "docs")
-    if os.path.isdir(docs_dir):
-        for fn in sorted(os.listdir(docs_dir)):
-            if fn.endswith(".md"):
-                rel_doc = f"docs/{fn}"
-                if rel_doc not in referenced_docs:
-                    errors.append(f"[ORPHAN-DOC] '{rel_doc}' is not indexed in AGENTS.md routing table")
+    actual_docs = _discover_docs(repo_root)
+    for rel_doc in actual_docs:
+        if rel_doc not in referenced_docs:
+            errors.append(f"[ORPHAN-DOC] '{rel_doc}' is not indexed in AGENTS.md routing table")
+    check_knowledge_manifest(errors, actual_docs, repo_root, today)
 
 
 def check_privacy_hygiene(errors: list[str]) -> None:
@@ -282,6 +437,7 @@ def main() -> int:
     check_version_consistency(errors)
     check_coop_data_contract(errors)
     check_knowledge_governance(errors)
+    check_markdown_links(errors)
     check_privacy_hygiene(errors)
 
     if errors:
@@ -292,7 +448,8 @@ def main() -> int:
     print(
         f"OK: Validated {checked} addon files + knowledge governance & privacy gates "
         "(SuiteShell mirror, UTF-8 no-BOM, 100% GBK, no-CLEU, XML/TOC, real Lua syntax, "
-        "TOC/Lua version parity, CoopData contracts, AGENTS<=95L, docs routing)."
+        "TOC/Lua version parity, CoopData contracts, AGENTS<=95L, recursive docs routing, "
+        "manifest freshness/ownership, local Markdown links)."
     )
     return 0
 

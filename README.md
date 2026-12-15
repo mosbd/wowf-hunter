@@ -4,6 +4,8 @@
 - **`RareHunter`**：野外 100 码追踪红点雷达、稀有图鉴 3D 导航、宠物体检与双机同屏报警
 - **`HunterCoop`**：副本闭环跑图路牌、双人任务缺口对齐、指哪讲哪白话小抄与双猎合体接力
 
+> 本文件是面向使用者的功能说明，不是 agent 规范；强制规范与按需知识路由以 [AGENTS.md](AGENTS.md) 为唯一入口。
+
 ## 核心特性
 
 ### 1. 统一单外壳双栏主面板 (`WowfHunterFrame`)
@@ -41,3 +43,13 @@ World of Warcraft\_forever_\Interface\AddOns\HunterCoop\
 - `/wh go`：一键 3D 导航前往身旁队友刚接取的任务位置
 - `/wh reset`：一键重置主窗口与全部协同浮窗位置
 - `/wh debug`：开启/关闭隔离的开发者调试模式
+
+## 开发与校验
+
+```powershell
+python -m pip install -r requirements-dev.txt
+python scripts/validate.py
+python -m unittest discover -s tests -v
+```
+
+仓库的 GitHub Actions 会在 push 和 PR 上执行同样的校验。

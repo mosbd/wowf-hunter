@@ -1,6 +1,7 @@
 import sys
 import tempfile
 import unittest
+from datetime import date
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -88,6 +89,40 @@ class ProtocolGuardTests(unittest.TestCase):
         text = (REPO_ROOT / "RareHunter" / "PartySync.lua").read_text(encoding="utf-8")
         self.assertIn("if #payload > MAX_ADDON_MESSAGE_BYTES then", text)
         self.assertIn("return ok and sent ~= false", text)
+
+
+class KnowledgeGovernanceTests(unittest.TestCase):
+    def test_repository_knowledge_metadata_and_links_are_current(self):
+        errors: list[str] = []
+        validate.check_knowledge_governance(errors)
+        validate.check_markdown_links(errors)
+        self.assertEqual(errors, [])
+
+    def test_stale_knowledge_is_rejected(self):
+        errors: list[str] = []
+        validate.check_knowledge_governance(errors, today=date(2030, 1, 1))
+        self.assertTrue(any(error.startswith("[KNOWLEDGE-STALE]") for error in errors), errors)
+
+    def test_nested_orphan_docs_are_detected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "docs" / "nested").mkdir(parents=True)
+            (root / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
+            (root / "docs" / "nested" / "guide.md").write_text("# Guide\n", encoding="utf-8")
+            errors: list[str] = []
+            validate.check_knowledge_governance(errors, root=temp)
+            self.assertTrue(any("docs/nested/guide.md" in error for error in errors), errors)
+
+    def test_broken_local_markdown_link_is_detected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
+            (root / "README.md").write_text(
+                "See [the missing guide](docs/missing.md).\n", encoding="utf-8"
+            )
+            errors: list[str] = []
+            validate.check_markdown_links(errors, root=temp)
+            self.assertTrue(any(error.startswith("[DOC-LINK]") for error in errors), errors)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,58 @@
+{
+  "schema": 1,
+  "max_age_days": 180,
+  "documents": [
+    {
+      "path": "docs/product-vision.md",
+      "owner": "product",
+      "last_verified": "2026-12-15",
+      "applies_to": [
+        "HunterCoop",
+        "RareHunter"
+      ]
+    },
+    {
+      "path": "docs/engine-16001.md",
+      "owner": "engine",
+      "last_verified": "2026-12-15",
+      "source_build": "1.60.1.71346",
+      "applies_to": [
+        "HunterCoop",
+        "RareHunter"
+      ]
+    },
+    {
+      "path": "docs/datamining-and-maps.md",
+      "owner": "data",
+      "last_verified": "2026-12-15",
+      "source_build": "1.60.1.71346",
+      "sources": [
+        "https://wago.tools/db2/Map/csv?build=1.60.1.71346",
+        "https://wago.tools/db2/LFGDungeons/csv?build=1.60.1.71346&locale=zhCN",
+        "https://wago.tools/db2/DungeonEncounter/csv?build=1.60.1.71346&locale=zhCN"
+      ],
+      "applies_to": [
+        "HunterCoop/CoopData.lua",
+        "HunterCoop/RouteTracker.lua",
+        "RareHunter/HunterData.lua"
+      ]
+    },
+    {
+      "path": "docs/roadmap.md",
+      "owner": "planning",
+      "last_verified": "2026-12-15",
+      "source_build": "1.60.1.71346",
+      "sources": [
+        "https://wago.tools/db2/Map/csv?build=1.60.1.71346",
+        "https://wago.tools/db2/LFGDungeons/csv?build=1.60.1.71346&locale=zhCN",
+        "https://wago.tools/db2/ContentTuning/csv?build=1.60.1.71346",
+        "https://wago.tools/db2/DungeonEncounter/csv?build=1.60.1.71346&locale=zhCN"
+      ],
+      "applies_to": [
+        "HunterCoop/CoopData.lua",
+        "RareHunter/HunterData.lua",
+        "README.md"
+      ]
+    }
+  ]
+}
