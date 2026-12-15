@@ -1,6 +1,7 @@
 # 《魔兽世界：无限》(1.60.1) 客户端引擎与 UI 避坑手册 (`docs/engine-16001.md`)
 
 > 适用场景：编写事件监听、调用暴雪 API、修改窗体布局/模板或排查客户端报错时阅读。
+> 本文解释机制、实测现象与实现方法，不另行定义全局规范；强制红线以 `AGENTS.md` 第 2 节为唯一来源。
 
 ## 1. 混合引擎身份特征
 
@@ -25,7 +26,7 @@
 5. **首帧 `"未知目标"` (`UNKNOWNOBJECT`) 竞态**
    * 单位刚刷出或小地图软光标首帧探测常拿到 `"未知目标"`。严禁将其缓存入 `learnedRares` 或同步给队友；需用 `ns.IsUnknownName(name)` 拦截并延迟 `0.25s` 重试或回退查询 `MOB_DB[npcID]`。
 6. **插件通信 255 字节硬上限**
-   * `C_ChatInfo.SendAddonMessage` 单包超过 255 字节会被客户端静默丢弃。任何长度可变列表（如 `QSYNC` 任务摘要、`QLOG_ADD` 任务日志同步）必须控制在 `<= 200` 字节分片发送。
+   * `C_ChatInfo.SendAddonMessage` 单包超过 255 字节会被客户端静默丢弃。任何长度可变列表（如 `QSYNC` 任务摘要、`QLOG_ADD` 任务日志同步）的分片正文（PAYLOAD）必须控制在 `<= 200` 字节；协议头另计，完整帧仍不得超过 255 字节。现代 12.x API 返回数值 `Enum.SendAddonMessageResult`（`Success = 0`），不是布尔值；`HunterCoop`/`RareHunter` 的成功判定会与该枚举比较并兼容旧版布尔/nil 返回。`SendMsg`/`SendPacket` 会拒发超限完整帧并返回 `false`；`CoopSync` 的变长字段由 `FitValue` 按 UTF-8 字节边界截断，调用方不得再假定发送一定成功。
 
 ## 3. UI 布局与模板实测经验
 
@@ -33,4 +34,4 @@
 2. **避免使用 `UIPanelScrollFrameTemplate`**：在 `16001` 中滚动区域与滚动条轨道存在错位，统一使用虚拟滚动行池（`rowPool`）+ `minimal-scrollbar-small-*` 细滚动条。
 3. **安全动作按钮脱战延迟更新**：`RareHunter` 索敌横幅采用普通 `Frame` 视觉层 + `SecureActionButtonTemplate` 点击层分离设计；`InCombatLockdown()` 为真时严禁调用 `SetAttribute`、`Show/Hide` 或 `SetPoint`，挂起至 `PLAYER_REGEN_ENABLED` 执行。
 4. **左栏防碰撞锚点**：列表行或左侧导航项同时包含左文字与右计数角标时，左文字必须同时设置 `SetPoint("LEFT", ...)`、`SetPoint("RIGHT", badge, "LEFT", -6, 0)` 与 `SetWordWrap(false)`，物理杜绝文字长短变化引起重叠。
-5. **无依赖双插件加载序**：客户端按目录字母序加载插件（`HunterCoop` 先于 `RareHunter`），且玩家可能单独启用其一。因此 `SuiteShell.lua` 在两个目录各保留一份完全相同的幂等副本（通过 `_shellVer` 保证全局只初始化一次），可用 `python scripts/validate.py --sync` 一键同步。
+5. **无依赖双插件加载序**：客户端按目录字母序加载插件（`HunterCoop` 先于 `RareHunter`），且玩家可能单独启用其一。因此 `SuiteShell.lua` 在两个目录各保留一份完全相同的幂等副本（通过 `_shellVer` 保证全局只初始化一次）；确认权威源后，用 `python scripts/validate.py --sync-from RareHunter` 或 `--sync-from HunterCoop` 显式同步，不再提供隐式覆盖开关。

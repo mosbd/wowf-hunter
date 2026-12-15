@@ -1,0 +1,62 @@
+{
+  "schema": 1,
+  "max_age_days": 180,
+  "documents": [
+    {
+      "path": "docs/product-vision.md",
+      "owner": "product",
+      "last_verified": "2026-12-15",
+      "content_sha256": "b2eb3d938b7ec42b0cdd8f6af8dda5d299d17e694f5fad32d3442790065c6d01",
+      "applies_to": [
+        "HunterCoop",
+        "RareHunter"
+      ]
+    },
+    {
+      "path": "docs/engine-16001.md",
+      "owner": "engine",
+      "last_verified": "2026-12-15",
+      "content_sha256": "26bfe36e1e5c282674ca04e29d54763ac1ab4d7887d3ecc828dbd52d79e35349",
+      "source_build": "1.60.1.71346",
+      "applies_to": [
+        "HunterCoop",
+        "RareHunter"
+      ]
+    },
+    {
+      "path": "docs/datamining-and-maps.md",
+      "owner": "data",
+      "last_verified": "2026-12-15",
+      "content_sha256": "6ba9881c8f305a9c04b3a5a64f20af310b4ef5f0c32e21b5a50ce7ecea655953",
+      "source_build": "1.60.1.71346",
+      "sources": [
+        "https://wago.tools/db2/Map/csv?build=1.60.1.71346",
+        "https://wago.tools/db2/LFGDungeons/csv?build=1.60.1.71346&locale=zhCN",
+        "https://wago.tools/db2/DungeonEncounter/csv?build=1.60.1.71346&locale=zhCN"
+      ],
+      "applies_to": [
+        "HunterCoop/CoopData.lua",
+        "HunterCoop/RouteTracker.lua",
+        "RareHunter/HunterData.lua"
+      ]
+    },
+    {
+      "path": "docs/roadmap.md",
+      "owner": "planning",
+      "last_verified": "2026-12-15",
+      "content_sha256": "42c360ae56594a27cde3e29d665ad1de6a8379340dec17bffd162a0b24ed65a3",
+      "source_build": "1.60.1.71346",
+      "sources": [
+        "https://wago.tools/db2/Map/csv?build=1.60.1.71346",
+        "https://wago.tools/db2/LFGDungeons/csv?build=1.60.1.71346&locale=zhCN",
+        "https://wago.tools/db2/ContentTuning/csv?build=1.60.1.71346",
+        "https://wago.tools/db2/DungeonEncounter/csv?build=1.60.1.71346&locale=zhCN"
+      ],
+      "applies_to": [
+        "HunterCoop/CoopData.lua",
+        "RareHunter/HunterData.lua",
+        "README.md"
+      ]
+    }
+  ]
+}
