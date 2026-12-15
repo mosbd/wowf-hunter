@@ -21,6 +21,7 @@ Checks:
 """
 
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -57,10 +58,33 @@ ENUM_FIELD_VALUES = {
     "grid": {"4x3", "3x2"},
 }
 
-PRIVACY_PATTERNS = [
-    (re.compile(r"\b192\.168\.\d{1,3}\.\d{1,3}\b"), "Private 192.168.x.x LAN IP"),
-    (re.compile(r"id_ed25519_[A-Za-z0-9_-]+|id_rsa_[A-Za-z0-9_-]+"), "Named SSH private key"),
-    (re.compile(r"WTF[\\/]+Account[\\/]+\d+#\d+"), "Battle.net WTF Account ID"),
+PRIVATE_IPV4_CANDIDATE = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])")
+PRIVATE_IPV4_NETWORKS = tuple(
+    ipaddress.ip_network(network)
+    for network in (
+        "10." + "0.0.0/8",
+        "172." + "16.0.0/12",
+        "192." + "168.0.0/16",
+    )
+)
+PRIVACY_TEXT_PATTERNS = [
+    (
+        re.compile(
+            r"(?i)(?<![A-Za-z0-9])(?:[A-Z]:[\\/]+Users[\\/]+[^\\/\s`\"'<>|]+|/(?:home|Users)/[^/\s`\"'<>]+)"
+        ),
+        "user-home path (possible system username)",
+    ),
+    (
+        re.compile(
+            r"(?i)(?:^|[\s`\"'(=])[^\s`\"'()<>]*[\\/](?:id_rsa|id_dsa|id_ecdsa|id_ed25519)(?:_sk)?(?:\.pub)?(?=$|[\s`\"'(),.;])"
+        ),
+        "SSH private key path",
+    ),
+    (re.compile(r"(?i)WTF[\\/]+Account[\\/]+[^\s`\"'<>]+"), "Battle.net WTF Account path"),
+    (
+        re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
+        "PEM private key material",
+    ),
 ]
 
 
@@ -343,31 +367,56 @@ def check_knowledge_governance(
     check_knowledge_manifest(errors, actual_docs, repo_root, today)
 
 
-def check_privacy_hygiene(errors: list[str]) -> None:
-    candidates: list[str] = []
-    try:
-        out = subprocess.check_output(
-            ["git", "-C", REPO_ROOT, "ls-files", "--cached", "--others", "--exclude-standard"],
-            text=True,
-            stderr=subprocess.DEVNULL,
-        )
-        candidates = [ln.strip() for ln in out.splitlines() if ln.strip()]
-    except Exception:
-        pass
+def find_privacy_violations(text: str) -> list[tuple[str, str]]:
+    violations: list[tuple[str, str]] = []
+    for match in PRIVATE_IPV4_CANDIDATE.finditer(text):
+        candidate = match.group(0)
+        try:
+            address = ipaddress.ip_address(candidate)
+        except ValueError:
+            continue
+        if any(address in network for network in PRIVATE_IPV4_NETWORKS):
+            violations.append(("RFC1918 private IPv4", candidate))
+    for pattern, description in PRIVACY_TEXT_PATTERNS:
+        for match in pattern.finditer(text):
+            violations.append((description, match.group(0).strip()))
+    return violations
 
-    for rel in candidates:
-        full = os.path.join(REPO_ROOT, rel)
+
+def check_privacy_hygiene(errors: list[str], root: str | None = None) -> None:
+    repo_root = REPO_ROOT if root is None else root
+    try:
+        completed = subprocess.run(
+            ["git", "-C", repo_root, "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+    except OSError as exc:
+        errors.append(f"[PRIVACY-SCAN] cannot run git ls-files: {exc}")
+        return
+    if completed.returncode != 0:
+        detail = completed.stderr.decode("utf-8", errors="replace").strip()[:300]
+        errors.append(
+            f"[PRIVACY-SCAN] git ls-files failed with exit {completed.returncode}: {detail}"
+        )
+        return
+
+    for raw_name in completed.stdout.split(b"\0"):
+        if not raw_name:
+            continue
+        rel = os.fsdecode(raw_name)
+        full = os.path.join(repo_root, *rel.replace("\\", "/").split("/"))
         if not os.path.isfile(full):
             continue
         try:
-            with open(full, "r", encoding="utf-8") as f:
-                content = f.read()
-        except Exception:
+            with open(full, "rb") as f:
+                content = f.read().decode("utf-8", errors="replace")
+        except OSError as exc:
+            errors.append(f"[PRIVACY-SCAN] cannot read {rel}: {exc}")
             continue
-        for pat, desc in PRIVACY_PATTERNS:
-            m = pat.search(content)
-            if m:
-                errors.append(f"[PRIVACY] {rel} contains {desc}: '{m.group(0)}'")
+        for description, evidence in find_privacy_violations(content):
+            errors.append(f"[PRIVACY] {rel} contains {description}: '{evidence}'")
 
 
 def main() -> int:

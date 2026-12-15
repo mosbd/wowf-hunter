@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from datetime import date
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -123,6 +124,46 @@ class KnowledgeGovernanceTests(unittest.TestCase):
             errors: list[str] = []
             validate.check_markdown_links(errors, root=temp)
             self.assertTrue(any(error.startswith("[DOC-LINK]") for error in errors), errors)
+
+
+class PrivacyTests(unittest.TestCase):
+    def test_all_rfc1918_ranges_are_detected(self):
+        for octets in (["10", "0", "0", "2"], ["172", "16", "0", "2"], ["192", "168", "1", "2"]):
+            address = ".".join(octets)
+            hits = validate.find_privacy_violations(f"host={address}")
+            self.assertTrue(any(desc == "RFC1918 private IPv4" for desc, _ in hits), address)
+
+    def test_public_addresses_builds_and_web_paths_are_clean(self):
+        for value in (
+            "Build 1.60.1.71346",
+            ".".join(["8", "8", "8", "8"]),
+            "https://example.com/home/guide",
+        ):
+            self.assertEqual(validate.find_privacy_violations(value), [], value)
+
+    def test_user_home_paths_are_detected(self):
+        sep = chr(92)
+        paths = [
+            sep.join(["C:", "Users", "alice", "notes.txt"]),
+            "/".join(["", "home", "alice", "notes.txt"]),
+            "/".join(["", "Users", "alice", "notes.txt"]),
+        ]
+        for path in paths:
+            hits = validate.find_privacy_violations(path)
+            self.assertTrue(any("user-home" in desc for desc, _ in hits), path)
+
+    def test_ssh_wtf_and_pem_patterns_are_detected(self):
+        ssh_path = "/".join([".ssh", "id_" + "ed25519"])
+        wtf_path = chr(92).join(["WTF", "Account", "123#1"])
+        pem_header = "-----BEGIN " + "RSA " + "PRIVATE KEY-----"
+        for value in (ssh_path, wtf_path, pem_header):
+            self.assertTrue(validate.find_privacy_violations(value), value)
+
+    def test_privacy_scan_failure_is_not_silently_ignored(self):
+        errors: list[str] = []
+        with mock.patch.object(validate.subprocess, "run", side_effect=FileNotFoundError("git")):
+            validate.check_privacy_hygiene(errors)
+        self.assertTrue(any(error.startswith("[PRIVACY-SCAN]") for error in errors), errors)
 
 
 if __name__ == "__main__":
