@@ -1,6 +1,22 @@
 local _, ns = ...
 
 -- ============================================================================
+-- [Schema 契约] 扩充新副本或小抄时请遵循以下字段规范（全文须兼容 GBK 编码）：
+-- 1. ns.DUNGEONS[i] = {
+--      key, name, navTitle(可选), levelRange("XX-YY级"), instanceID(Map.db2 ID),
+--      floors = { { name, grid = "4x3"|"3x2", tiles = { fileDataID, ... } } }, -- 4x3为12张WorldMap切片，3x2为6张Minimaps切片
+--      pois   = { { floor, x, y, kind = "quest"|"tame"|"jump", label, tip } }, -- 副本地图微标(可选)
+--      entrance = { mapID(野外UiMapID), x, y, label }, summary, hunterLoot,
+--      quests = { { id, name, giver, loc, mapID, x, y, preChain={...}, tip } },
+--      steps  = { { title, walk, todo, loot(可选心愿单), bossID(可选自动跳步), autoReadyQuest/autoDoneQuest, floor, mapX, mapY } },
+--    } -- 新增副本后同步将其 key 填入 MainPanel.lua 的 DUNGEON_TIERS 等级分组。
+-- 2. ns.MOB_BRIEFS[npcID] / ns.MOB_BRIEFS_BY_NAME[name] = {
+--      badge = "heal"|"flee"|"tame"|"boss", badgeText(可选覆盖), isTame(可选),
+--      warn(顶部简短机制预警), tank(主坦位动作 <=15字), sniper(重炮位动作 <=15字)
+--    }
+-- ============================================================================
+
+-- ============================================================================
 -- 1. 副本章节与闭环跑图数据库（100% 官方验证 instanceID / 任务ID / NPC坐标）
 -- ============================================================================
 ns.DUNGEONS = {

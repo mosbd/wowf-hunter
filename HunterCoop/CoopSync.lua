@@ -1,5 +1,20 @@
 local _, ns = ...
 
+-- ============================================================================
+-- [协议契约] HunterCoop 双机插件信道同步协议 (Prefix: "HunterCoop")
+-- 帧格式: "<PROTO_VER>\t<MSG_TYPE>\t<PAYLOAD>"
+-- 硬限制: C_ChatInfo.SendAddonMessage 单包上限 255 字节；任何随列表增长的报文必须按 <=200 字节分片！
+-- 报文表:
+--   HELLO / ACK : "<addonVer>;<role>"                  握手与职责同步
+--   GEAR        : "<slot>:<score>:<dps>,..."           全身槽位猎人属性评分摘要
+--   QSYNC(_ADD) : "<questID>:<C|R|A>,..."              收录副本/挑战任务的完成态分片
+--   QLOG_CLR/ADD: "<qid>^<prog>^<zone>^<title>|..."    当前任务日志实时进度分片
+--   QNEW        : "<qid>;<mapID>;<x>;<y>;<title>"      新接任务广播(接收端延迟2.5s判定防漏接)
+--   PETHP       : "<hasPet>;<isDead>;<pct>"            宠物实时存活与血量百分比(节流发送)
+--   FD / TRAP / CTRL : 假死卸仇 / 陷阱倒计时 / 蛛网震荡控场联动
+--   WP / STEP / MPING / ALERT : 3D路标 / 副本步骤推进 / 副本地图Alt打点 / 猎豹与救宠急报
+-- ============================================================================
+
 local PREFIX = "HunterCoop"
 local PROTO_VER = "1"
 local ADDON_VER = "0.4.0"
