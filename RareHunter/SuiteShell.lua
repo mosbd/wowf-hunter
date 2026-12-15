@@ -1322,7 +1322,13 @@ function suite:RefreshTopTabs()
         btn:Hide()
     end
 
-    local mismatchCnt = (self.coopNS and self.coopNS.GetQuestMismatchCount and self.coopNS:GetQuestMismatchCount()) or 0
+    local mismatchCnt = 0
+    if self.coopNS and self.coopNS.GetQuestMismatchCount then
+        local ok, cnt = pcall(self.coopNS.GetQuestMismatchCount, self.coopNS)
+        if ok and type(cnt) == "number" then
+            mismatchCnt = cnt
+        end
+    end
 
     local prevBtn = nil
     for _, key in ipairs(order) do
@@ -1374,8 +1380,6 @@ function suite:RefreshActiveCanvas(fromLiveResize)
         local _, w, h = self:GetShellMetrics()
         shellFrame:SetSize(w, h)
     end
-    self:RefreshTopTabs()
-    self:RefreshPeerStatusBanner()
 
     local tab = self.activeTab or (self.rareNS and "rare") or (self.coopNS and "coop") or "settings"
     self.activeTab = tab
@@ -1385,6 +1389,9 @@ function suite:RefreshActiveCanvas(fromLiveResize)
             entry.frame:SetShown(k == tab)
         end
     end
+    self:RefreshTopTabs()
+    self:RefreshPeerStatusBanner()
+
     local activeEntry = self.canvases[tab]
     if activeEntry and activeEntry.refresh then
         activeEntry.refresh(fromLiveResize)

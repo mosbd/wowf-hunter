@@ -251,8 +251,10 @@ function ns:SerializeMyGearDigest()
     return table.concat(parts, ",")
 end
 
-function ns:ApplyPartnerGearDigest(digest)
-    wipe(self.partnerGearScores)
+function ns:ApplyPartnerGearDigest(digest, append)
+    if not append then
+        wipe(self.partnerGearScores)
+    end
     if not digest or digest == "" then
         return
     end

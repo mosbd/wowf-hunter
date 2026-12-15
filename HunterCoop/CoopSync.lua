@@ -3,23 +3,32 @@ local _, ns = ...
 -- ============================================================================
 -- [协议契约] HunterCoop 双机插件信道同步协议 (Prefix: "HunterCoop")
 -- 帧格式: "<PROTO_VER>\t<MSG_TYPE>\t<PAYLOAD>"
--- 硬限制: C_ChatInfo.SendAddonMessage 单包上限 255 字节。SendMsg 统一拒发超限帧并返回 false；
---          任何随列表增长的报文仍必须按 <=200 字节分片，变长字段用 FitValue 按字节预算截断。
+-- 硬限制:
+--   1) 单包上限 255 字节（可变列表分片控制在 <=190 字节，变长字段由 FitValue / TruncateUtf8 按 UTF-8 字符边界截断）；
+--   2) 客户端全局令牌桶突发上限 10 包、每秒恢复 1 包：战斗实时包走高优直发通道，状态批量包走
+--      0.22s/包节流后台队列 + 同类快照覆盖(Supersede) + AddonMessageThrottle(3) 退避重试。
 -- 报文表:
---   HELLO / ACK : "<addonVer>;<role>"                  握手与职责同步
---   GEAR        : "<slot>:<score>:<dps>,..."           全身槽位猎人属性评分摘要
---   QSYNC(_ADD) : "<questID>:<C|R|A|M>,..."             收录副本/挑战任务的完成态分片
---   QLOG_CLR/ADD: "<qid>^<prog>^<zone>^<title>|..."    当前任务日志实时进度分片
---   QNEW        : "<qid>;<mapID>;<x>;<y>;<title>"      新接任务广播(接收端延迟2.5s判定防漏接)
---   PETHP       : "<hasPet>;<isDead>;<pct>"            宠物实时存活与血量百分比(节流发送)
---   FD / TRAP / CTRL : 假死卸仇 / 陷阱倒计时 / 蛛网震荡控场联动
---   WP / STEP / MPING / ALERT : 3D路标 / 副本步骤推进 / 副本地图Alt打点 / 猎豹与救宠急报
+--   HELLO / ACK       : "<addonVer>;<role>"                  握手与职责同步
+--   QASK              : ""                                   请求对端重传完整任务快照(丢包自愈/手动对账)
+--   GEAR / GEAR_ADD   : "<slot>:<score>:<dps>,..."           全身槽位猎人属性评分摘要分片
+--   QSYNC_BGN/DAT/END : "<seq>;<total>" / "<seq>;<id>:<C|R|A|M>,..." 收录副本/挑战任务原子事务同步
+--   QLOG_BGN/DAT/END  : "<seq>;<total>" / "<seq>;<qid>^<prog>^<zone>^<title>|..." 全量任务日志三段原子事务
+--   QLOG_UPD / DEL    : "<qid>^<prog>^<zone>^<title>|..." / "<qid>,..." 日常任务进度单包增量更新/移除
+--   QNEW              : "<qid>;<mapID>;<x>;<y>;<title>"      新接任务广播(接收端延迟2.5s判定防漏接)
+--   PETHP             : "<hasPet>;<isDead>;<pct>"            宠物实时存活与血量百分比(节流覆盖发送)
+--   FD / TRAP / CTRL  : 假死卸仇 / 陷阱倒计时 / 蛛网震荡控场联动(高优即时通道)
+--   WP / STEP / MPING / ALERT : 3D路标 / 副本步骤推进 / 副本地图Alt打点 / 猎豹与救宠急报(高优即时通道)
 -- ============================================================================
 
 local PREFIX = "HunterCoop"
 local PROTO_VER = "1"
 local ADDON_VER = "0.5.0" -- 必须与 HunterCoop.toc 的 Version 一致（validate.py 强制）
 local MAX_ADDON_MESSAGE_BYTES = 255
+
+local DUO_PARTNERS = {
+    ["郝漂亮"] = "郝无聊",
+    ["郝无聊"] = "郝漂亮",
+}
 
 local function TruncateUtf8(text, maxBytes)
     local s = tostring(text or "")
@@ -62,6 +71,7 @@ ns.partnerRole = nil
 ns.partnerVer = nil
 ns.partnerQuests = {}       -- [questID] = "completed" | "ready" | "active" | "missing"
 ns.partnerActiveQuests = {} -- [questID] = { id, title, prog, zone }
+ns.lastPartnerQuestSyncAt = nil
 ns.partnerTrapEnd = 0
 ns.myTrapEnd = 0
 ns.myTrapName = "陷阱"
@@ -98,7 +108,7 @@ if C_ChatInfo and C_ChatInfo.RegisterAddonMessagePrefix then
 end
 
 local function GetCommChannel()
-    if LE_PARTY_CATEGORY_INSTANCE and IsInGroup(LE_PARTY_CATEGORY_INSTANCE) and IsInInstance() then
+    if LE_PARTY_CATEGORY_INSTANCE and IsInGroup(LE_PARTY_CATEGORY_INSTANCE) then
         return "INSTANCE_CHAT"
     elseif IsInRaid() then
         return "RAID"
@@ -108,10 +118,89 @@ local function GetCommChannel()
     return nil
 end
 
-local function SendMsg(msgType, payload)
-    if not (C_ChatInfo and C_ChatInfo.SendAddonMessage) then
-        return false
+-- ============================================================================
+-- 双优先级可靠发送队列（隔离战斗高优信号，规避 10 包突发令牌桶静默丢包）
+-- ============================================================================
+local highQueue = {}
+local bulkQueue = {}
+local pumpScheduled = false
+
+local function DispatchRawPacket(pkt, ch)
+    if #pkt > MAX_ADDON_MESSAGE_BYTES then
+        return false, nil
     end
+    local ok, sent = pcall(C_ChatInfo.SendAddonMessage, PREFIX, pkt, ch)
+    return ok and IsAddonSendSuccess(sent), sent
+end
+
+local function TryRawSend(pkt)
+    if not (C_ChatInfo and C_ChatInfo.SendAddonMessage) then
+        return "drop"
+    end
+    local ch = GetCommChannel()
+    if not ch or #pkt > MAX_ADDON_MESSAGE_BYTES then
+        return "drop"
+    end
+    local delivered, sent = DispatchRawPacket(pkt, ch)
+    if delivered then
+        return "ok"
+    end
+    -- 16001(12.x): Enum.SendAddonMessageResult.AddonMessageThrottle=3, ChannelThrottle=8
+    local resultEnum = Enum and Enum.SendAddonMessageResult
+    local throttleCode = (resultEnum and resultEnum.AddonMessageThrottle) or 3
+    local chThrottleCode = (resultEnum and resultEnum.ChannelThrottle) or 8
+    if sent == throttleCode or sent == chThrottleCode or sent == false then
+        return "throttle"
+    end
+    return "drop"
+end
+
+local function ClearBulkByTags(tagA, tagB)
+    for i = #bulkQueue, 1, -1 do
+        local t = bulkQueue[i].tag
+        if t == tagA or (tagB and t == tagB) then
+            table.remove(bulkQueue, i)
+        end
+    end
+end
+
+local PumpSendQueue
+local function SchedulePump(delaySec)
+    if pumpScheduled then
+        return
+    end
+    pumpScheduled = true
+    C_Timer.After(delaySec or 0.22, function()
+        pumpScheduled = false
+        PumpSendQueue()
+    end)
+end
+
+PumpSendQueue = function()
+    if not IsInGroup() then
+        wipe(highQueue)
+        wipe(bulkQueue)
+        return
+    end
+    local q = (#highQueue > 0) and highQueue or ((#bulkQueue > 0) and bulkQueue or nil)
+    if not q then
+        return
+    end
+    local head = q[1]
+    local status = TryRawSend(head.pkt)
+    if status == "throttle" then
+        SchedulePump(0.95)
+        return
+    end
+    table.remove(q, 1)
+    if #highQueue > 0 then
+        SchedulePump(0.08)
+    elseif #bulkQueue > 0 then
+        SchedulePump(0.22)
+    end
+end
+
+local function SendUrgent(msgType, payload)
     local ch = GetCommChannel()
     if not ch then
         return false
@@ -120,12 +209,58 @@ local function SendMsg(msgType, payload)
     if #pkt > MAX_ADDON_MESSAGE_BYTES then
         return false
     end
-    local ok, sent = pcall(C_ChatInfo.SendAddonMessage, PREFIX, pkt, ch)
-    return ok and IsAddonSendSuccess(sent)
+    if #highQueue == 0 then
+        local st = TryRawSend(pkt)
+        if st == "ok" then
+            return true
+        elseif st == "drop" then
+            return false
+        end
+    end
+    highQueue[#highQueue + 1] = { pkt = pkt }
+    SchedulePump(0.55)
+    return true
+end
+
+local function EnqueueBulk(tag, msgType, payload)
+    if not GetCommChannel() then
+        return false
+    end
+    local pkt = PROTO_VER .. "\t" .. msgType .. "\t" .. tostring(payload or "")
+    if #pkt > MAX_ADDON_MESSAGE_BYTES then
+        return false
+    end
+    bulkQueue[#bulkQueue + 1] = { tag = tag, pkt = pkt }
+    SchedulePump(0.05)
+    return true
 end
 
 local STATE_TO_CODE = { completed = "C", ready = "R", active = "A", missing = "M" }
 local CODE_TO_STATE = { C = "completed", R = "ready", A = "active", M = "missing" }
+
+local PROG_TO_CODE = { ["进行中"] = "A", ["可交!"] = "R", ["已达成"] = "D" }
+local CODE_TO_PROG = { A = "进行中", R = "可交!", D = "已达成" }
+
+local function EncodeProg(prog)
+    local s = tostring(prog or "进行中"):gsub("[\t\r\n|^]", " ")
+    return PROG_TO_CODE[s] or s
+end
+
+local function DecodeProg(code)
+    if not code or code == "" then
+        return "进行中"
+    end
+    return CODE_TO_PROG[code] or code
+end
+
+local function FormatQlogToken(e)
+    local cleanZone = TruncateUtf8(tostring(e.zone or "任务"):gsub("[\t\r\n|^]", " "), 48)
+    local cleanTitle = TruncateUtf8(tostring(e.title or "任务"):gsub("[\t\r\n|^]", " "), 96)
+    local progCode = TruncateUtf8(EncodeProg(e.prog), 24)
+    local token = string.format("%d^%s^%s^%s", e.id, progCode, cleanZone, cleanTitle)
+    token = TruncateUtf8(token, 180)
+    return token
+end
 
 local function NotifyQuestViewsChanged()
     if ns.RefreshMainPanel then ns:RefreshMainPanel() end
@@ -135,60 +270,268 @@ local function NotifyQuestViewsChanged()
     end
 end
 
-function ns:SendQuestDigestChunks()
+-- ============================================================================
+-- 任务摘要与活跃任务日志的事务发送、单包增量 Diff 与自愈状态机
+-- ============================================================================
+local myQsyncSeq = 0
+local myQlogSeq = 0
+local hasSentFullQlog = false
+local lastSentTrackedSig = nil
+local lastSentActiveMap = {} -- [qid] = { prog, zone, title }
+local qsyncStaging = {}      -- [sender] = { seq, total, map, count }
+local qlogStaging = {}       -- [sender] = { seq, total, map, count }
+
+local lastHelloSentAt = 0
+local lastQaskSentAt = 0
+local lastQaskHandledAt = 0
+local lastManualSyncAt = 0
+local selfHealPending = false
+
+local function IsShortNameInGroup(shortName, strictMatchOnly)
+    if not shortName or not IsInGroup() then
+        return false
+    end
+    local prefix = IsInRaid() and "raid" or "party"
+    local maxN = IsInRaid() and 40 or 4
+    local hasUnresolved = false
+    for i = 1, maxN do
+        local u = prefix .. i
+        if UnitExists(u) then
+            local rawName = UnitName(u)
+            if ns.IsUnknownName(rawName) then
+                hasUnresolved = true
+            else
+                local uShort = ns.ShortPlayerName(rawName)
+                if uShort and uShort == shortName then
+                    return true
+                end
+            end
+        end
+    end
+    if not strictMatchOnly and hasUnresolved then
+        return true
+    end
+    return false
+end
+
+local function ResolvePartnerSender(shortSender)
+    local myShort = ns.ShortPlayerName(UnitName("player") or "")
+    local preferred = myShort and DUO_PARTNERS[myShort] or nil
+    if preferred then
+        if shortSender == preferred then
+            ns.partnerName = shortSender
+            return true
+        end
+        if ns.partnerName == preferred and IsShortNameInGroup(preferred, false) then
+            return false
+        end
+    end
+    if not ns.partnerName or ns.partnerName == shortSender or not IsShortNameInGroup(ns.partnerName, false) then
+        ns.partnerName = shortSender
+        return true
+    end
+    return false
+end
+
+local function ResetPartnerSyncState()
+    ns.partnerName = nil
+    ns.lastPartnerQuestSyncAt = nil
+    hasSentFullQlog = false
+    lastSentTrackedSig = nil
+    wipe(lastSentActiveMap)
+    wipe(qsyncStaging)
+    wipe(qlogStaging)
+    wipe(highQueue)
+    wipe(bulkQueue)
+    wipe(ns.partnerQuests)
+    wipe(ns.partnerActiveQuests)
+    ns.partnerPetPct = nil
+    ns.partnerHasPet = nil
+    if ns.partnerGearScores then wipe(ns.partnerGearScores) end
+end
+
+local function ScheduleSelfHealAsk()
+    if selfHealPending or not IsInGroup() then
+        return
+    end
+    local now = GetTime()
+    if (now - lastQaskSentAt) < 6.0 then
+        return
+    end
+    selfHealPending = true
+    C_Timer.After(2.0, function()
+        selfHealPending = false
+        if not IsInGroup() then
+            return
+        end
+        local t = GetTime()
+        if (t - lastQaskSentAt) >= 6.0 then
+            lastQaskSentAt = t
+            ClearBulkByTags("QASK")
+            EnqueueBulk("QASK", "QASK", "")
+        end
+    end)
+end
+
+function ns:SendQuestDigestChunks(forceFull)
     if not IsInGroup() then
         return
     end
-    local parts = {}
-    local curLen = 0
-    local firstSent = false
+    local tokens = {}
     for _, qid in ipairs(self:GetTrackedQuestIDs()) do
         local st = self:GetLocalQuestState(qid)
         if st ~= "missing" then
-            local tok = tostring(qid) .. ":" .. (STATE_TO_CODE[st] or "A")
-            if curLen + #tok + 1 > 195 and #parts > 0 then
-                SendMsg(firstSent and "QSYNC_ADD" or "QSYNC", table.concat(parts, ","))
-                firstSent = true
-                wipe(parts)
-                curLen = 0
-            end
-            parts[#parts + 1] = tok
-            curLen = curLen + #tok + 1
+            tokens[#tokens + 1] = tostring(qid) .. ":" .. (STATE_TO_CODE[st] or "A")
         end
     end
-    SendMsg(firstSent and "QSYNC_ADD" or "QSYNC", table.concat(parts, ","))
+    local sig = table.concat(tokens, ",")
+    if not forceFull and sig == lastSentTrackedSig then
+        return
+    end
+    lastSentTrackedSig = sig
+
+    myQsyncSeq = myQsyncSeq + 1
+    local seq = myQsyncSeq
+    local total = #tokens
+    local seqPrefix = tostring(seq) .. ";"
+
+    ClearBulkByTags("QSYNC")
+    EnqueueBulk("QSYNC", "QSYNC_BGN", seqPrefix .. tostring(total))
+
+    local parts = {}
+    local curLen = 0
+    for _, tok in ipairs(tokens) do
+        if curLen + #tok + 1 > 180 and #parts > 0 then
+            EnqueueBulk("QSYNC", "QSYNC_DAT", seqPrefix .. table.concat(parts, ","))
+            wipe(parts)
+            curLen = 0
+        end
+        parts[#parts + 1] = tok
+        curLen = curLen + #tok + 1
+    end
+    if #parts > 0 then
+        EnqueueBulk("QSYNC", "QSYNC_DAT", seqPrefix .. table.concat(parts, ","))
+    end
+    EnqueueBulk("QSYNC", "QSYNC_END", seqPrefix .. tostring(total))
 end
 
 function ns:SendDungeonMapPing(dungeonKey, floorIdx, xPct, yPct)
     if not IsInGroup() then
         return false
     end
-    return SendMsg("MPING", string.format("%s;%d;%.1f;%.1f", tostring(dungeonKey), floorIdx or 1, xPct or 50, yPct or 50))
+    return SendUrgent("MPING", string.format("%s;%d;%.1f;%.1f", tostring(dungeonKey), floorIdx or 1, xPct or 50, yPct or 50))
 end
 
 function ns:SendGearSync()
     if not IsInGroup() or not self.SerializeMyGearDigest then
         return
     end
-    SendMsg("GEAR", self:SerializeMyGearDigest())
+    local digest = self:SerializeMyGearDigest()
+    ClearBulkByTags("GEAR")
+    if #digest <= 190 then
+        EnqueueBulk("GEAR", "GEAR", digest)
+        return
+    end
+    local batch = {}
+    local curLen = 0
+    local firstSent = false
+    for tok in digest:gmatch("([^,]+)") do
+        if curLen + #tok + 1 > 185 and #batch > 0 then
+            EnqueueBulk("GEAR", firstSent and "GEAR_ADD" or "GEAR", table.concat(batch, ","))
+            firstSent = true
+            wipe(batch)
+            curLen = 0
+        end
+        batch[#batch + 1] = tok
+        curLen = curLen + #tok + 1
+    end
+    if #batch > 0 then
+        EnqueueBulk("GEAR", firstSent and "GEAR_ADD" or "GEAR", table.concat(batch, ","))
+    end
 end
 
-function ns:SendActiveQuestLogSync()
+function ns:SendActiveQuestLogSync(forceFull)
     if not IsInGroup() or not self.ScanActiveQuestLogEntries then
         return
     end
-    SendMsg("QLOG_CLR", "")
     local entries = self:ScanActiveQuestLogEntries()
+    -- 冷启动未就绪且扫出 0 条时暂缓发送空快照，等待 QUEST_LOG_UPDATE 就绪后再发真实快照
+    if #entries == 0 and not self._questLogReady then
+        return
+    end
+
+    if not forceFull and hasSentFullQlog then
+        local curMap = {}
+        local changed = {}
+        local removed = {}
+
+        for _, e in ipairs(entries) do
+            curMap[e.id] = e
+            local prev = lastSentActiveMap[e.id]
+            if not prev or prev.prog ~= e.prog or prev.title ~= e.title or prev.zone ~= e.zone then
+                changed[#changed + 1] = e
+            end
+        end
+        for oldQid, _ in pairs(lastSentActiveMap) do
+            if not curMap[oldQid] then
+                removed[#removed + 1] = tostring(oldQid)
+            end
+        end
+
+        if #changed == 0 and #removed == 0 then
+            return
+        end
+
+        if #changed <= 4 and #removed <= 15 then
+            wipe(lastSentActiveMap)
+            for qid, e in pairs(curMap) do
+                lastSentActiveMap[qid] = { prog = e.prog, title = e.title, zone = e.zone }
+            end
+            if #removed > 0 then
+                EnqueueBulk("QLOG_DELTA", "QLOG_DEL", table.concat(removed, ","))
+            end
+            if #changed > 0 then
+                local batch = {}
+                local curLen = 0
+                for _, e in ipairs(changed) do
+                    local token = FormatQlogToken(e)
+                    if curLen + #token + 1 > 185 and #batch > 0 then
+                        EnqueueBulk("QLOG_DELTA", "QLOG_UPD", table.concat(batch, "|"))
+                        wipe(batch)
+                        curLen = 0
+                    end
+                    batch[#batch + 1] = token
+                    curLen = curLen + #token + 1
+                end
+                if #batch > 0 then
+                    EnqueueBulk("QLOG_DELTA", "QLOG_UPD", table.concat(batch, "|"))
+                end
+            end
+            return
+        end
+    end
+
+    -- 全量三段式原子事务：同类覆盖未发出的旧快照与增量包
+    hasSentFullQlog = true
+    wipe(lastSentActiveMap)
+    for _, e in ipairs(entries) do
+        lastSentActiveMap[e.id] = { prog = e.prog, title = e.title, zone = e.zone }
+    end
+
+    myQlogSeq = myQlogSeq + 1
+    local seq = myQlogSeq
+    local total = #entries
+    local seqPrefix = tostring(seq) .. ";"
+
+    ClearBulkByTags("QLOG_SNAP", "QLOG_DELTA")
+    EnqueueBulk("QLOG_SNAP", "QLOG_BGN", seqPrefix .. tostring(total))
+
     local batch = {}
     local curLen = 0
     for _, e in ipairs(entries) do
-        local cleanZone = tostring(e.zone or "任务"):gsub("[\t\r\n|^]", " ")
-        local cleanTitle = tostring(e.title or "任务"):gsub("[\t\r\n|^]", " ")
-        local cleanProg = tostring(e.prog or "进行中"):gsub("[\t\r\n|^]", " ")
-        local token = string.format("%d^%s^%s^%s", e.id, cleanProg, cleanZone, cleanTitle)
-        token = TruncateUtf8(token, 180)
-        if curLen + #token + 1 > 195 and #batch > 0 then
-            SendMsg("QLOG_ADD", table.concat(batch, "|"))
+        local token = FormatQlogToken(e)
+        if curLen + #token + 1 > 180 and #batch > 0 then
+            EnqueueBulk("QLOG_SNAP", "QLOG_DAT", seqPrefix .. table.concat(batch, "|"))
             wipe(batch)
             curLen = 0
         end
@@ -196,8 +539,9 @@ function ns:SendActiveQuestLogSync()
         curLen = curLen + #token + 1
     end
     if #batch > 0 then
-        SendMsg("QLOG_ADD", table.concat(batch, "|"))
+        EnqueueBulk("QLOG_SNAP", "QLOG_DAT", seqPrefix .. table.concat(batch, "|"))
     end
+    EnqueueBulk("QLOG_SNAP", "QLOG_END", seqPrefix .. tostring(total))
 end
 
 local lastPetSyncTime = 0
@@ -229,36 +573,85 @@ function ns:SendMyPetState(force)
     end
     lastPetSyncTime = now
     lastPetSyncSig = sig
-    SendMsg("PETHP", string.format("%d;%d;%d", hasPet, isDead, pct))
+    ClearBulkByTags("PETHP")
+    EnqueueBulk("PETHP", "PETHP", string.format("%d;%d;%d", hasPet, isDead, pct))
 end
 
 function ns:SendFullCoopSync()
     if not IsInGroup() then
-        self.partnerName = nil
-        wipe(self.partnerQuests)
-        wipe(self.partnerActiveQuests)
-        if self.partnerGearScores then wipe(self.partnerGearScores) end
+        ResetPartnerSyncState()
         if _G.WowfHunterSuite and _G.WowfHunterSuite.RefreshPeerStatusBanner then
             _G.WowfHunterSuite:RefreshPeerStatusBanner()
         end
         return
     end
+    lastHelloSentAt = GetTime()
     local role = self:GetMyRole()
-    SendMsg("HELLO", ADDON_VER .. ";" .. role)
-    self:SendQuestDigestChunks()
-    self:SendActiveQuestLogSync()
+    ClearBulkByTags("HELLO")
+    EnqueueBulk("HELLO", "HELLO", ADDON_VER .. ";" .. role)
+    self:SendQuestDigestChunks(true)
+    self:SendActiveQuestLogSync(true)
     self:SendGearSync()
     self:SendMyPetState(true)
+end
+
+-- 面板打开时的按需轻询：已连线且快照新鲜时零发包，避免关开窗口造成限流风暴
+function ns:RequestQuestSyncIfNeeded()
+    if not IsInGroup() then
+        if self.partnerName then
+            ResetPartnerSyncState()
+            if _G.WowfHunterSuite and _G.WowfHunterSuite.RefreshPeerStatusBanner then
+                _G.WowfHunterSuite:RefreshPeerStatusBanner()
+            end
+        end
+        return
+    end
+    local now = GetTime()
+    if not self.partnerName or not IsShortNameInGroup(self.partnerName) then
+        if (now - lastHelloSentAt) >= 5.0 then
+            self:SendFullCoopSync()
+        end
+        return
+    end
+    if not self.lastPartnerQuestSyncAt or (now - self.lastPartnerQuestSyncAt) >= 45.0 then
+        if (now - lastQaskSentAt) >= 8.0 then
+            lastQaskSentAt = now
+            ClearBulkByTags("QASK")
+            EnqueueBulk("QASK", "QASK", "")
+        end
+    end
+end
+
+-- 用户点击【刷新同步】按钮（3s 防抖冷却，双向对账）
+function ns:TriggerManualQuestSync()
+    if not IsInGroup() then
+        self:RequestQuestSyncIfNeeded()
+        return
+    end
+    local now = GetTime()
+    if (now - lastManualSyncAt) < 3.0 then
+        return
+    end
+    lastManualSyncAt = now
+    if not self.partnerName or not IsShortNameInGroup(self.partnerName) then
+        self:SendFullCoopSync()
+        return
+    end
+    self:SendQuestDigestChunks(true)
+    self:SendActiveQuestLogSync(true)
+    lastQaskSentAt = now
+    ClearBulkByTags("QASK")
+    EnqueueBulk("QASK", "QASK", "")
 end
 
 function ns:SendPartnerWaypoint(uiMapID, x, y, label)
     local cleanLabel = tostring(label or "目标"):gsub("[;\t\r\n]", " ")
     local prefix = string.format("%d;%.1f;%.1f;", uiMapID, x, y)
-    SendMsg("WP", prefix .. FitValue("WP", prefix, cleanLabel))
+    SendUrgent("WP", prefix .. FitValue("WP", prefix, cleanLabel))
 end
 
 function ns:SendStepSync(dungeonKey, stepIdx)
-    SendMsg("STEP", tostring(dungeonKey) .. ";" .. tostring(stepIdx))
+    SendUrgent("STEP", tostring(dungeonKey) .. ";" .. tostring(stepIdx))
 end
 
 function ns:SendTrapTriggered(trapName, durationSec)
@@ -268,7 +661,7 @@ function ns:SendTrapTriggered(trapName, durationSec)
     if self.encounterStats.active then
         self.encounterStats.myTraps = self.encounterStats.myTraps + 1
     end
-    SendMsg("TRAP", self.myTrapName .. ";" .. tostring(dur))
+    SendUrgent("TRAP", self.myTrapName .. ";" .. tostring(dur))
     if self.RefreshSynergyHUD then
         self:RefreshSynergyHUD()
     end
@@ -278,7 +671,7 @@ function ns:SendCoopAlert(kind, extra)
     local cleanKind = tostring(kind or ""):gsub("[;\t\r\n]", " ")
     local cleanExtra = tostring(extra or ""):gsub("[;\t\r\n]", " ")
     local prefix = cleanKind .. ";"
-    SendMsg("ALERT", prefix .. FitValue("ALERT", prefix, cleanExtra))
+    SendUrgent("ALERT", prefix .. FitValue("ALERT", prefix, cleanExtra))
 end
 
 function ns:GetPartnerSyncLabel()
@@ -297,13 +690,38 @@ function ns:GetPartnerQuestState(questID)
     return self.partnerQuests[questID] or "missing"
 end
 
+local function ApplyQlogBatchItems(targetMap, rawItems)
+    local addedNew = 0
+    if not rawItems or rawItems == "" then
+        return addedNew
+    end
+    for item in rawItems:gmatch("([^|]+)") do
+        local qStr, progCode, zone, title = strsplit("^", item, 4)
+        local qid = tonumber(qStr)
+        if qid and title then
+            if not targetMap[qid] then
+                addedNew = addedNew + 1
+            end
+            local decodedProg = DecodeProg(progCode)
+            targetMap[qid] = {
+                id = qid,
+                prog = decodedProg,
+                ready = (decodedProg == "可交!"),
+                zone = (zone and zone ~= "") and zone or "任务",
+                title = title,
+            }
+        end
+    end
+    return addedNew
+end
+
 local function HandleIncoming(prefix, msg, _, sender)
     if prefix ~= PREFIX or not msg or not sender or ns.IsSecret(msg) or ns.IsSecret(sender) then
         return
     end
     local shortSender = ns.ShortPlayerName(sender)
     local myName = ns.ShortPlayerName(UnitName("player"))
-    if shortSender == myName then
+    if not shortSender or shortSender == "" or shortSender == myName then
         return
     end
 
@@ -311,67 +729,160 @@ local function HandleIncoming(prefix, msg, _, sender)
     if ver ~= PROTO_VER or not msgType then
         return
     end
-    ns.partnerName = shortSender
+    local isPrimaryPartner = ResolvePartnerSender(shortSender)
 
     if msgType == "HELLO" then
-        local pVer, pRole = strsplit(";", body or "")
-        ns.partnerVer = pVer or ADDON_VER
-        ns.partnerRole = pRole or "sniper"
-        SendMsg("ACK", ADDON_VER .. ";" .. ns:GetMyRole())
-        ns:SendQuestDigestChunks()
-        ns:SendActiveQuestLogSync()
-        ns:SendGearSync()
-        ns:SendMyPetState(true)
-        if _G.WowfHunterSuite and _G.WowfHunterSuite.RefreshPeerStatusBanner then _G.WowfHunterSuite:RefreshPeerStatusBanner() end
-        NotifyQuestViewsChanged()
+        if isPrimaryPartner then
+            local pVer, pRole = strsplit(";", body or "")
+            ns.partnerVer = pVer or ADDON_VER
+            ns.partnerRole = pRole or "sniper"
+            ClearBulkByTags("ACK")
+            EnqueueBulk("ACK", "ACK", ADDON_VER .. ";" .. ns:GetMyRole())
+            ns:SendQuestDigestChunks(true)
+            ns:SendActiveQuestLogSync(true)
+            ns:SendGearSync()
+            ns:SendMyPetState(true)
+            if _G.WowfHunterSuite and _G.WowfHunterSuite.RefreshPeerStatusBanner then _G.WowfHunterSuite:RefreshPeerStatusBanner() end
+            NotifyQuestViewsChanged()
+        end
     elseif msgType == "ACK" then
-        local pVer, pRole = strsplit(";", body or "")
-        ns.partnerVer = pVer or ADDON_VER
-        ns.partnerRole = pRole or "sniper"
-        if _G.WowfHunterSuite and _G.WowfHunterSuite.RefreshPeerStatusBanner then _G.WowfHunterSuite:RefreshPeerStatusBanner() end
-        NotifyQuestViewsChanged()
-    elseif msgType == "GEAR" then
-        if ns.ApplyPartnerGearDigest then
-            ns:ApplyPartnerGearDigest(body)
+        if isPrimaryPartner then
+            local pVer, pRole = strsplit(";", body or "")
+            ns.partnerVer = pVer or ADDON_VER
+            ns.partnerRole = pRole or "sniper"
+            if _G.WowfHunterSuite and _G.WowfHunterSuite.RefreshPeerStatusBanner then _G.WowfHunterSuite:RefreshPeerStatusBanner() end
+            NotifyQuestViewsChanged()
         end
-    elseif msgType == "QSYNC" or msgType == "QSYNC_ADD" then
-        if msgType == "QSYNC" then
-            wipe(ns.partnerQuests)
+    elseif msgType == "QASK" then
+        if isPrimaryPartner then
+            local now = GetTime()
+            if (now - lastQaskHandledAt) >= 2.0 then
+                lastQaskHandledAt = now
+                ns:SendQuestDigestChunks(true)
+                ns:SendActiveQuestLogSync(true)
+            end
         end
-        if body and body ~= "" then
-            for token in body:gmatch("([^,]+)") do
+    elseif msgType == "GEAR" or msgType == "GEAR_ADD" then
+        if isPrimaryPartner and ns.ApplyPartnerGearDigest then
+            ns:ApplyPartnerGearDigest(body, msgType == "GEAR_ADD")
+        end
+    elseif msgType == "QSYNC_BGN" then
+        local seqStr, totStr = strsplit(";", body or "")
+        local seq, tot = tonumber(seqStr), tonumber(totStr)
+        if seq and tot then
+            qsyncStaging[shortSender] = { seq = seq, total = tot, map = {}, count = 0 }
+            C_Timer.After(8.0, function()
+                local cur = qsyncStaging[shortSender]
+                if cur and cur.seq == seq then
+                    qsyncStaging[shortSender] = nil
+                    if isPrimaryPartner then
+                        ScheduleSelfHealAsk()
+                    end
+                end
+            end)
+        end
+    elseif msgType == "QSYNC_DAT" then
+        local seqStr, rest = (body or ""):match("^(%d+);(.*)$")
+        local seq = tonumber(seqStr)
+        local st = qsyncStaging[shortSender]
+        if st and seq == st.seq and rest and rest ~= "" then
+            for token in rest:gmatch("([^,]+)") do
                 local qStr, code = strsplit(":", token)
                 local qid = tonumber(qStr)
                 if qid and CODE_TO_STATE[code] then
-                    ns.partnerQuests[qid] = CODE_TO_STATE[code]
+                    if not st.map[qid] then
+                        st.count = st.count + 1
+                    end
+                    st.map[qid] = CODE_TO_STATE[code]
                 end
             end
         end
-        NotifyQuestViewsChanged()
+    elseif msgType == "QSYNC_END" then
+        local seqStr, totStr = strsplit(";", body or "")
+        local seq, tot = tonumber(seqStr), tonumber(totStr)
+        local st = qsyncStaging[shortSender]
+        if st and seq == st.seq then
+            qsyncStaging[shortSender] = nil
+            if isPrimaryPartner then
+                if tot and st.count == tot then
+                    ns.partnerQuests = st.map
+                    NotifyQuestViewsChanged()
+                else
+                    ScheduleSelfHealAsk()
+                end
+            end
+        end
     elseif msgType == "MPING" then
         local dKey, fStr, xStr, yStr = strsplit(";", body or "", 4)
         local fIdx, x, y = tonumber(fStr), tonumber(xStr), tonumber(yStr)
         if dKey and x and y and ns.ReceiveDungeonMapPing then
             ns:ReceiveDungeonMapPing(dKey, fIdx or 1, x, y, shortSender)
         end
-    elseif msgType == "QLOG_CLR" then
-        wipe(ns.partnerActiveQuests)
-    elseif msgType == "QLOG_ADD" then
-        if body and body ~= "" then
-            for item in body:gmatch("([^|]+)") do
-                local qStr, prog, zone, title = strsplit("^", item, 4)
-                local qid = tonumber(qStr)
-                if qid and title then
-                    ns.partnerActiveQuests[qid] = {
-                        id = qid,
-                        prog = prog or "进行中",
-                        zone = zone or "任务",
-                        title = title,
-                    }
+    elseif msgType == "QLOG_BGN" then
+        local seqStr, totStr = strsplit(";", body or "")
+        local seq, tot = tonumber(seqStr), tonumber(totStr)
+        if seq and tot then
+            qlogStaging[shortSender] = { seq = seq, total = tot, map = {}, count = 0 }
+            C_Timer.After(8.0, function()
+                local cur = qlogStaging[shortSender]
+                if cur and cur.seq == seq then
+                    qlogStaging[shortSender] = nil
+                    if isPrimaryPartner then
+                        ScheduleSelfHealAsk()
+                    end
+                end
+            end)
+        end
+    elseif msgType == "QLOG_DAT" then
+        local seqStr, rest = (body or ""):match("^(%d+);(.*)$")
+        local seq = tonumber(seqStr)
+        local st = qlogStaging[shortSender]
+        if st and seq == st.seq then
+            st.count = st.count + ApplyQlogBatchItems(st.map, rest)
+        end
+    elseif msgType == "QLOG_END" then
+        local seqStr, totStr = strsplit(";", body or "")
+        local seq, tot = tonumber(seqStr), tonumber(totStr)
+        local st = qlogStaging[shortSender]
+        if st and seq == st.seq then
+            qlogStaging[shortSender] = nil
+            if isPrimaryPartner then
+                if tot and st.count == tot then
+                    ns.partnerActiveQuests = st.map
+                    ns.lastPartnerQuestSyncAt = GetTime()
+                    NotifyQuestViewsChanged()
+                else
+                    ScheduleSelfHealAsk()
                 end
             end
         end
-        NotifyQuestViewsChanged()
+    elseif msgType == "QLOG_UPD" then
+        if isPrimaryPartner then
+            ApplyQlogBatchItems(ns.partnerActiveQuests, body)
+            if not ns.lastPartnerQuestSyncAt then
+                ScheduleSelfHealAsk()
+            else
+                ns.lastPartnerQuestSyncAt = GetTime()
+            end
+            NotifyQuestViewsChanged()
+        end
+    elseif msgType == "QLOG_DEL" then
+        if isPrimaryPartner then
+            if body and body ~= "" then
+                for qStr in body:gmatch("([^,]+)") do
+                    local qid = tonumber(qStr)
+                    if qid then
+                        ns.partnerActiveQuests[qid] = nil
+                    end
+                end
+            end
+            if not ns.lastPartnerQuestSyncAt then
+                ScheduleSelfHealAsk()
+            else
+                ns.lastPartnerQuestSyncAt = GetTime()
+            end
+            NotifyQuestViewsChanged()
+        end
     elseif msgType == "QNEW" then
         local qStr, mStr, xStr, yStr, qTitle = strsplit(";", body or "", 5)
         local qid = tonumber(qStr)
@@ -489,6 +1000,7 @@ local myCurrentAspect = nil
 local lastPetSaveAlert = 0
 local lastCheetahAlert = 0
 local questSyncPending = false
+local rosterSyncPending = false
 
 local function ScanMyAspectOutOfCombat()
     if InCombatLockdown() or not (C_UnitAuras and C_UnitAuras.GetAuraDataByIndex) then
@@ -539,6 +1051,7 @@ syncFrame:RegisterEvent("CHAT_MSG_ADDON")
 syncFrame:RegisterEvent("GROUP_ROSTER_UPDATE")
 syncFrame:RegisterEvent("QUEST_LOG_UPDATE")
 syncFrame:RegisterEvent("QUEST_ACCEPTED")
+syncFrame:RegisterEvent("QUEST_REMOVED")
 syncFrame:RegisterEvent("UNIT_SPELLCAST_SUCCEEDED")
 syncFrame:RegisterEvent("UNIT_AURA")
 syncFrame:RegisterEvent("PLAYER_REGEN_DISABLED")
@@ -552,26 +1065,41 @@ syncFrame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4, arg5)
         HandleIncoming(arg1, arg2, arg3, arg4)
     elseif event == "GROUP_ROSTER_UPDATE" then
         if not IsInGroup() then
-            ns.partnerName = nil
-            wipe(ns.partnerQuests)
-            wipe(ns.partnerActiveQuests)
-            ns.partnerPetPct = nil
-            ns.partnerHasPet = nil
+            ResetPartnerSyncState()
             if _G.WowfHunterSuite and _G.WowfHunterSuite.RefreshPeerStatusBanner then
                 _G.WowfHunterSuite:RefreshPeerStatusBanner()
             end
             NotifyQuestViewsChanged()
         else
-            C_Timer.After(1.5, function() ns:SendFullCoopSync() end)
+            local myShort = ns.ShortPlayerName(UnitName("player") or "")
+            local preferred = myShort and DUO_PARTNERS[myShort] or nil
+            local needHandshake = (not ns.partnerName)
+                or (not IsShortNameInGroup(ns.partnerName, false))
+                or (preferred and ns.partnerName ~= preferred and IsShortNameInGroup(preferred, true))
+            if needHandshake and not rosterSyncPending then
+                if ns.partnerName and not IsShortNameInGroup(ns.partnerName, false) then
+                    ResetPartnerSyncState()
+                end
+                rosterSyncPending = true
+                C_Timer.After(1.5, function()
+                    rosterSyncPending = false
+                    if IsInGroup() then
+                        ns:SendFullCoopSync()
+                    end
+                end)
+            end
         end
     elseif event == "QUEST_ACCEPTED" then
-        if IsInGroup() then
-            local qid = (type(arg2) == "number" and not ns.IsSecret(arg2) and arg2)
-                or (type(arg1) == "number" and not ns.IsSecret(arg1) and arg1)
-                or nil
-            if qid and C_QuestLog and C_QuestLog.GetTitleForQuestID then
-                local okT, qTitle = pcall(C_QuestLog.GetTitleForQuestID, qid)
-                if okT and qTitle and not ns.IsSecret(qTitle) and qTitle ~= "" then
+        local qid = (type(arg2) == "number" and not ns.IsSecret(arg2) and arg2)
+            or (type(arg1) == "number" and not ns.IsSecret(arg1) and arg1)
+            or nil
+        if qid and C_QuestLog and C_QuestLog.GetTitleForQuestID then
+            local okT, qTitle = pcall(C_QuestLog.GetTitleForQuestID, qid)
+            if okT and qTitle and not ns.IsSecret(qTitle) and qTitle ~= "" then
+                if ns.RememberMyQuestMeta then
+                    ns:RememberMyQuestMeta(qid, qTitle, GetRealZoneText() or GetZoneText(), nil)
+                end
+                if IsInGroup() then
                     local mID, px, py = 0, 0, 0
                     if C_Map and C_Map.GetBestMapForUnit and C_Map.GetPlayerMapPosition then
                         mID = C_Map.GetBestMapForUnit("player") or 0
@@ -587,18 +1115,24 @@ syncFrame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4, arg5)
                     end
                     local cleanTitle = tostring(qTitle):gsub("[;\t\r\n]", " ")
                     local prefix = string.format("%d;%d;%.1f;%.1f;", qid, mID, px, py)
-                    SendMsg("QNEW", prefix .. FitValue("QNEW", prefix, cleanTitle))
+                    SendUrgent("QNEW", prefix .. FitValue("QNEW", prefix, cleanTitle))
                 end
             end
         end
+    elseif event == "QUEST_REMOVED" then
+        local qid = (type(arg1) == "number" and not ns.IsSecret(arg1)) and arg1 or nil
+        if qid and ns.ForgetMyQuestMeta then
+            ns:ForgetMyQuestMeta(qid)
+        end
     elseif event == "QUEST_LOG_UPDATE" then
+        ns._questLogReady = true
         if not questSyncPending then
             questSyncPending = true
             C_Timer.After(1.2, function()
                 questSyncPending = false
                 if IsInGroup() then
-                    ns:SendQuestDigestChunks()
-                    ns:SendActiveQuestLogSync()
+                    ns:SendQuestDigestChunks(false)
+                    ns:SendActiveQuestLogSync(false)
                 end
                 NotifyQuestViewsChanged()
             end)
@@ -610,7 +1144,7 @@ syncFrame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4, arg5)
                 ns:SendTrapTriggered(sName, TRAP_SPELLS[sName])
             elseif arg1 == "player" and sName == "假死" then
                 ns.myFeignEnd = GetTime() + 5
-                SendMsg("FD", "5")
+                SendUrgent("FD", "5")
                 if ns.RefreshSynergyHUD then ns:RefreshSynergyHUD() end
             elseif CONTROL_SPELLS[sName] then
                 local dur = CONTROL_SPELLS[sName]
@@ -622,7 +1156,7 @@ syncFrame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4, arg5)
                         ns.encounterStats.myInterrupts = ns.encounterStats.myInterrupts + 1
                     end
                 end
-                SendMsg("CTRL", sName .. ";" .. tostring(dur))
+                SendUrgent("CTRL", sName .. ";" .. tostring(dur))
                 if sName == "胁迫" then
                     ns:SendCoopAlert("INTERRUPT", sName)
                 end

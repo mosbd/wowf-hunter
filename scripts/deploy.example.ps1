@@ -28,6 +28,7 @@ foreach ($a in $addons) {
 # $sshKey     = "$HOME\.ssh\<PARTNER_SSH_KEY>"
 # $remoteAddonsRoot = "D:\World of Warcraft\_forever_\Interface\AddOns"
 # Write-Host "[2/2] Syncing addons to partner ($remoteHost)..." -ForegroundColor Cyan
-# tar -cf - -C $repoRoot RareHunter HunterCoop | ssh -i $sshKey -o BatchMode=yes $remoteHost "tar -xf - -C `"$remoteAddonsRoot`""
+# & $env:ComSpec /c "tar -cf - -C ""$repoRoot"" RareHunter HunterCoop | ssh -i $sshKey -o BatchMode=yes $remoteHost ""tar -xf - -C \""$remoteAddonsRoot\"""""
+# if ($LASTEXITCODE -ne 0) { throw "Remote SSH sync failed." }
 
 Write-Host "Deployment complete! Run /reload in game." -ForegroundColor Green

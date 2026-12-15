@@ -80,7 +80,7 @@ local function AnalyzeUnionQuests()
     for qid, _ in pairs(ns.partnerActiveQuests or {}) do
         if not seen[qid] then
             seen[qid] = true
-            unionIds[#unionIds + 1] = e.id
+            unionIds[#unionIds + 1] = qid
         end
     end
 
@@ -99,6 +99,15 @@ local function AnalyzeUnionQuests()
     for _, qid in ipairs(unionIds) do
         local me = myById[qid]
         local pe = ns.partnerActiveQuests and ns.partnerActiveQuests[qid] or nil
+        if not me and ns.EvaluateActiveQuestByID then
+            me = ns:EvaluateActiveQuestByID(qid, pe and pe.title, pe and pe.zone, nil)
+            if me then
+                myById[qid] = me
+                if ns.RememberMyQuestMeta then
+                    ns:RememberMyQuestMeta(qid, me.title, me.zone, me.isDungeon)
+                end
+            end
+        end
         local zone = (me and me.zone) or (pe and pe.zone) or "其他任务"
         local title = (me and me.title) or (pe and pe.title) or ("任务#" .. tostring(qid))
         local pReady = pe and (pe.ready or pe.prog == "可交!") or false
@@ -802,7 +811,11 @@ local function BuildQuestCanvas(hostBody)
     syncNowBtn:SetPoint("TOPRIGHT", headerBlock, "TOPRIGHT", 0, -1)
     syncNowBtn:SetScript("OnClick", function()
         PlaySound(856, "Master")
-        if ns.SendFullCoopSync then ns:SendFullCoopSync() end
+        if ns.TriggerManualQuestSync then
+            ns:TriggerManualQuestSync()
+        elseif ns.SendFullCoopSync then
+            ns:SendFullCoopSync()
+        end
         ns:RefreshQuestPanel()
     end)
     questCanvas.syncNowBtn = syncNowBtn
@@ -908,7 +921,9 @@ local function BuildQuestCanvas(hostBody)
     questCanvas.emptyText = emptyText
 
     questCanvas:HookScript("OnShow", function()
-        if ns.SendFullCoopSync then ns:SendFullCoopSync() end
+        if ns.RequestQuestSyncIfNeeded then
+            ns:RequestQuestSyncIfNeeded()
+        end
     end)
 
     local zoneEvt = CreateFrame("Frame")

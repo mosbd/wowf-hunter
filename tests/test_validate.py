@@ -76,6 +76,29 @@ class LuaSyntaxTests(unittest.TestCase):
         validate.check_lua_syntax("probe.lua", "local x <const> = 1\n", errors)
         self.assertTrue(any("local attribute" in error for error in errors), errors)
 
+    def test_rejects_out_of_scope_lowercase_local(self):
+        source = (
+            "local list = {}\n"
+            "for _, e in ipairs(list) do local id = e.id end\n"
+            "for qid, _ in pairs(list) do list[1] = e.id end\n"
+        )
+        errors: list[str] = []
+        validate.check_lua_scope("probe.lua", source, errors)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("undeclared lowercase global 'e'", errors[0])
+
+    def test_scope_check_accepts_leveled_long_strings_and_methods(self):
+        source = (
+            "local obj = {}\n"
+            "function obj:run(a)\n"
+            "  local s = [==[ out ]==]\n"
+            "  if a then local inner = 1 return inner else return self, s end\n"
+            "end\n"
+        )
+        errors: list[str] = []
+        validate.check_lua_scope("probe.lua", source, errors)
+        self.assertEqual(errors, [])
+
 
 class ContractTests(unittest.TestCase):
     def test_repository_versions_and_contracts_match(self):
@@ -179,6 +202,113 @@ class ProtocolGuardTests(unittest.TestCase):
             self.assertFalse(ns.IsAddonSendSuccess(False), relative_path)
             self.assertTrue(ns.IsAddonSendSuccess(None), relative_path)
             self.assertTrue(ns.IsAddonSendSuccess(0), relative_path)
+
+    def test_staged_qlog_commit_and_throttle_retry_queue(self):
+        lua = LuaRuntime(unpack_returned_tuples=True)
+        lua.execute(
+            """
+            sent_packets = {}
+            timers = {}
+            throttle_next = false
+            Enum = { SendAddonMessageResult = { Success = 0, AddonMessageThrottle = 3 } }
+            C_Timer = { After = function(_, fn) timers[#timers + 1] = fn end }
+            C_ChatInfo = {
+                RegisterAddonMessagePrefix = function() end,
+                SendAddonMessage = function(_, pkt)
+                    if throttle_next then
+                        throttle_next = false
+                        return 3
+                    end
+                    sent_packets[#sent_packets + 1] = pkt
+                    return 0
+                end,
+            }
+            IsInGroup = function() return true end
+            IsInRaid = function() return false end
+            UnitExists = function(u) return u == "party1" end
+            UnitName = function(u) return u == "player" and "郝无聊" or "郝漂亮" end
+            GetTime = function() return 100 end
+            wipe = function(t) for k in pairs(t) do t[k] = nil end end
+            strsplit = function(sep, s, limit)
+                local out, start, count = {}, 1, 1
+                while true do
+                    if limit and count >= limit then
+                        out[#out + 1] = s:sub(start)
+                        break
+                    end
+                    local i, j = s:find(sep, start, true)
+                    if not i then
+                        out[#out + 1] = s:sub(start)
+                        break
+                    end
+                    out[#out + 1] = s:sub(start, i - 1)
+                    start = j + 1
+                    count = count + 1
+                end
+                return table.unpack(out)
+            end
+            strtrim = function(s) return (s:gsub("^%s+", ""):gsub("%s+$", "")) end
+            CreateFrame = function()
+                local f = { RegisterEvent = function() end }
+                function f:SetScript(_, fn) _G._on_event = fn end
+                return f
+            end
+            ns = {
+                IsSecret = function() return false end,
+                IsUnknownName = function(n) return not n or n == "" end,
+                ShortPlayerName = function(n) return n and n:match("^([^-%s]+)") or nil end,
+                ScanActiveQuestLogEntries = function()
+                    return { { id = 5722, prog = "进行中", zone = "怒焰裂谷", title = "寻找背包" } }
+                end,
+            }
+            """
+        )
+        loader = lua.eval("function(path, ns) assert(loadfile(path))(nil, ns) end")
+        loader(str(REPO_ROOT / "HunterCoop" / "CoopSync.lua"), lua.globals().ns)
+
+        # 1) Partial QLOG transaction (1 of 2 chunks) must NOT wipe existing partnerActiveQuests
+        lua.execute(
+            """
+            ns.partnerActiveQuests[1001] = { id = 1001, title = "旧任务", prog = "进行中", zone = "杜隆塔尔" }
+            _on_event(nil, "CHAT_MSG_ADDON", "HunterCoop", "1\\tQLOG_BGN\\t1;2", "PARTY", "郝漂亮")
+            _on_event(nil, "CHAT_MSG_ADDON", "HunterCoop", "1\\tQLOG_DAT\\t1;2001^A^贫瘠之地^十字路口", "PARTY", "郝漂亮")
+            _on_event(nil, "CHAT_MSG_ADDON", "HunterCoop", "1\\tQLOG_END\\t1;2", "PARTY", "郝漂亮")
+            """
+        )
+        self.assertIsNotNone(lua.eval("ns.partnerActiveQuests[1001]"))
+        self.assertIsNone(lua.eval("ns.partnerActiveQuests[2001]"))
+
+        # 2) Complete QLOG transaction atomically swaps partnerActiveQuests
+        lua.execute(
+            """
+            _on_event(nil, "CHAT_MSG_ADDON", "HunterCoop", "1\\tQLOG_BGN\\t2;2", "PARTY", "郝漂亮")
+            _on_event(nil, "CHAT_MSG_ADDON", "HunterCoop", "1\\tQLOG_DAT\\t2;2001^A^贫瘠之地^十字路口|2002^R^怒焰裂谷^试探敌人", "PARTY", "郝漂亮")
+            _on_event(nil, "CHAT_MSG_ADDON", "HunterCoop", "1\\tQLOG_END\\t2;2", "PARTY", "郝漂亮")
+            """
+        )
+        self.assertIsNone(lua.eval("ns.partnerActiveQuests[1001]"))
+        self.assertEqual(lua.eval("ns.partnerActiveQuests[2001].prog"), "进行中")
+        self.assertEqual(lua.eval("ns.partnerActiveQuests[2002].prog"), "可交!")
+        self.assertTrue(lua.eval("ns.partnerActiveQuests[2002].ready"))
+
+        # 3) Outbound throttle (code 3) retains packet in queue and delivers on retry
+        lua.execute(
+            """
+            wipe(sent_packets)
+            wipe(timers)
+            ns:SendActiveQuestLogSync(true)
+            throttle_next = true
+            while #timers > 0 do
+                local fn = table.remove(timers, 1)
+                fn()
+            end
+            """
+        )
+        sent = list(lua.eval("sent_packets").values())
+        self.assertEqual(len(sent), 3, sent)
+        self.assertTrue(sent[0].startswith("1\tQLOG_BGN\t1;1"))
+        self.assertIn("5722^A^怒焰裂谷^寻找背包", sent[1])
+        self.assertTrue(sent[2].startswith("1\tQLOG_END\t1;1"))
 
 
 class KnowledgeGovernanceTests(unittest.TestCase):

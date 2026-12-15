@@ -41,7 +41,7 @@ end
 
 function ns.ShortPlayerName(name)
     if not name or ns.IsSecret(name) or type(name) ~= "string" then
-        return name
+        return nil
     end
     local s = strtrim(name)
     return s:match("^([^-%s]+)") or s
@@ -128,6 +128,7 @@ local DEFAULTS = {
     stepProgress = {},       -- [dungeonKey] = currentStepIndex
     clearRecords = {},       -- 通关与Boss击杀纪念记录
     hudPos = {},             -- 三大协同浮窗拖拽记忆坐标
+    knownQuests = {},        -- [playerShortName] = { [qid] = { title, zone, isDungeon } } 穿透原生任务栏折叠
 }
 
 ns.registeredHuds = {}
@@ -174,7 +175,133 @@ function ns:ResetHudPositions()
     end
 end
 
--- 扫描玩家当前任务日志中的普通与副本任务及精简进度（供“当前任务对齐”双人互看）
+local function GetMyQuestMetaCache()
+    if not ns.db then
+        return nil
+    end
+    local myShort = ns.ShortPlayerName(UnitName("player") or "")
+    if not myShort or myShort == "" or ns.IsUnknownName(myShort) then
+        return nil
+    end
+    ns.db.knownQuests = ns.db.knownQuests or {}
+    if type(ns.db.knownQuests[myShort]) ~= "table" then
+        ns.db.knownQuests[myShort] = {}
+    end
+    return ns.db.knownQuests[myShort]
+end
+
+function ns:RememberMyQuestMeta(qid, title, zone, isDungeon)
+    local cache = GetMyQuestMetaCache()
+    if not cache or not qid then
+        return
+    end
+    local prev = cache[qid]
+    local cleanTitle = (title and not ns.IsSecret(title) and title ~= "" and not title:find("^任务#%d+$"))
+        and title or (prev and prev.title) or nil
+    local cleanZone = (zone and not ns.IsSecret(zone) and zone ~= "" and zone ~= "任务" and zone ~= "其他任务")
+        and zone or (prev and prev.zone) or (self.DUNGEON_QUEST_MAP and self.DUNGEON_QUEST_MAP[qid]) or "任务"
+    cache[qid] = {
+        title = cleanTitle,
+        zone = cleanZone,
+        isDungeon = (isDungeon == true) or (prev and prev.isDungeon == true) or false,
+    }
+end
+
+function ns:ForgetMyQuestMeta(qid)
+    local cache = GetMyQuestMetaCache()
+    if cache and qid then
+        cache[qid] = nil
+    end
+end
+
+function ns:BuildQuestLogEntry(qid, rawTitle, zoneHeader, fallbackIsDungeon)
+    if not qid then
+        return nil
+    end
+    local cleanTitle = (rawTitle and not ns.IsSecret(rawTitle) and rawTitle ~= "") and rawTitle or nil
+    if not cleanTitle and C_QuestLog and C_QuestLog.GetTitleForQuestID then
+        local okT, tVal = pcall(C_QuestLog.GetTitleForQuestID, qid)
+        if okT and tVal and not ns.IsSecret(tVal) and tVal ~= "" then
+            cleanTitle = tVal
+        end
+    end
+    cleanTitle = cleanTitle or ("任务#" .. tostring(qid))
+
+    local isComp = false
+    if C_QuestLog and C_QuestLog.IsComplete then
+        local okC, cVal = pcall(C_QuestLog.IsComplete, qid)
+        isComp = (okC and cVal == true)
+    end
+
+    local progStr = isComp and "可交!" or "进行中"
+    if not isComp and C_QuestLog and C_QuestLog.GetQuestObjectives then
+        local okObj, objs = pcall(C_QuestLog.GetQuestObjectives, qid)
+        if okObj and type(objs) == "table" and not ns.IsSecret(objs) and #objs > 0 then
+            local parts = {}
+            for _, ob in ipairs(objs) do
+                if type(ob) == "table" and not ns.IsSecret(ob) then
+                    local nf, nr = ob.numFulfilled, ob.numRequired
+                    if type(nf) == "number" and type(nr) == "number" and not ns.IsSecret(nf) and not ns.IsSecret(nr) and nr > 0 then
+                        parts[#parts + 1] = string.format("%d/%d", nf, nr)
+                    elseif ob.finished == true then
+                        parts[#parts + 1] = "已达成"
+                    end
+                end
+            end
+            if #parts > 0 then
+                progStr = table.concat(parts, " ")
+            end
+        end
+    end
+
+    local zone = (zoneHeader and not ns.IsSecret(zoneHeader) and zoneHeader ~= "") and zoneHeader
+        or (self.DUNGEON_QUEST_MAP and self.DUNGEON_QUEST_MAP[qid])
+        or "任务"
+
+    local isDungeonQ = (fallbackIsDungeon == true)
+        or ((self.DUNGEON_QUEST_MAP and self.DUNGEON_QUEST_MAP[qid] ~= nil) or false)
+    if not isDungeonQ and C_QuestLog and C_QuestLog.GetQuestTagInfo then
+        local okTag, tagInfo = pcall(C_QuestLog.GetQuestTagInfo, qid)
+        if okTag and type(tagInfo) == "table" and not ns.IsSecret(tagInfo) then
+            local tid = tagInfo.tagID
+            local tName = tagInfo.tagName
+            if (not ns.IsSecret(tid) and (tid == 1 or tid == 81))
+                or (type(tName) == "string" and not ns.IsSecret(tName) and tName:find("地下城", 1, true)) then
+                isDungeonQ = true
+            end
+        end
+    end
+    if not isDungeonQ and self.DUNGEONS then
+        for _, d in ipairs(self.DUNGEONS) do
+            if zone == d.name then
+                isDungeonQ = true
+                break
+            end
+        end
+    end
+
+    return {
+        id = qid,
+        title = cleanTitle,
+        zone = zone,
+        prog = progStr,
+        ready = isComp,
+        isDungeon = isDungeonQ,
+    }
+end
+
+function ns:EvaluateActiveQuestByID(qid, fallbackTitle, fallbackZone, fallbackIsDungeon)
+    if not qid or not (C_QuestLog and C_QuestLog.IsOnQuest) then
+        return nil
+    end
+    local okOn, onQ = pcall(C_QuestLog.IsOnQuest, qid)
+    if not okOn or onQ ~= true then
+        return nil
+    end
+    return self:BuildQuestLogEntry(qid, fallbackTitle, fallbackZone, fallbackIsDungeon)
+end
+
+-- 扫描玩家当前任务日志中的普通与副本任务及精简进度（兼容原生任务栏折叠隐藏分组）
 function ns:ScanActiveQuestLogEntries()
     local result = {}
     if not (C_QuestLog and C_QuestLog.GetNumQuestLogEntries and C_QuestLog.GetInfo) then
@@ -185,7 +312,10 @@ function ns:ScanActiveQuestLogEntries()
         return result
     end
 
+    local seenIds = {}
+    local hasCollapsedHeader = false
     local currentHeader = "任务"
+
     for i = 1, numEntries do
         local okInfo, info = pcall(C_QuestLog.GetInfo, i)
         if okInfo and type(info) == "table" and not ns.IsSecret(info) then
@@ -194,68 +324,67 @@ function ns:ScanActiveQuestLogEntries()
                 if title and not ns.IsSecret(title) and title ~= "" then
                     currentHeader = title
                 end
+                if info.isCollapsed then
+                    hasCollapsedHeader = true
+                end
             elseif not info.isHidden and info.questID and not ns.IsSecret(info.questID) then
                 local qid = tonumber(info.questID)
-                local cleanTitle = (title and not ns.IsSecret(title) and title ~= "") and title or ("任务#" .. tostring(qid))
-                local isComp = false
-                if C_QuestLog.IsComplete then
-                    local okC, cVal = pcall(C_QuestLog.IsComplete, qid)
-                    isComp = (okC and cVal == true)
-                end
-
-                local progStr = isComp and "可交!" or "进行中"
-                if not isComp and C_QuestLog.GetQuestObjectives then
-                    local okObj, objs = pcall(C_QuestLog.GetQuestObjectives, qid)
-                    if okObj and type(objs) == "table" and not ns.IsSecret(objs) and #objs > 0 then
-                        local parts = {}
-                        for _, ob in ipairs(objs) do
-                            if type(ob) == "table" and not ns.IsSecret(ob) then
-                                local nf, nr = ob.numFulfilled, ob.numRequired
-                                if type(nf) == "number" and type(nr) == "number" and not ns.IsSecret(nf) and not ns.IsSecret(nr) and nr > 0 then
-                                    parts[#parts + 1] = string.format("%d/%d", nf, nr)
-                                elseif ob.finished == true then
-                                    parts[#parts + 1] = "已达成"
-                                end
-                            end
-                        end
-                        if #parts > 0 then
-                            progStr = table.concat(parts, " ")
-                        end
+                if qid and not seenIds[qid] then
+                    local entry = self:BuildQuestLogEntry(qid, title, currentHeader, false)
+                    if entry then
+                        seenIds[qid] = true
+                        result[#result + 1] = entry
+                        self:RememberMyQuestMeta(qid, entry.title, entry.zone, entry.isDungeon)
                     end
                 end
-
-                local isDungeonQ = (self.DUNGEON_QUEST_MAP and self.DUNGEON_QUEST_MAP[qid] ~= nil) or false
-                if not isDungeonQ and C_QuestLog.GetQuestTagInfo then
-                    local okTag, tagInfo = pcall(C_QuestLog.GetQuestTagInfo, qid)
-                    if okTag and type(tagInfo) == "table" and not ns.IsSecret(tagInfo) then
-                        local tid = tagInfo.tagID
-                        local tName = tagInfo.tagName
-                        if (not ns.IsSecret(tid) and (tid == 1 or tid == 81))
-                            or (type(tName) == "string" and not ns.IsSecret(tName) and tName:find("地下城", 1, true)) then
-                            isDungeonQ = true
-                        end
-                    end
-                end
-                if not isDungeonQ and self.DUNGEONS then
-                    for _, d in ipairs(self.DUNGEONS) do
-                        if currentHeader == d.name then
-                            isDungeonQ = true
-                            break
-                        end
-                    end
-                end
-
-                result[#result + 1] = {
-                    id = qid,
-                    title = cleanTitle,
-                    zone = currentHeader,
-                    prog = progStr,
-                    ready = isComp,
-                    isDungeon = isDungeonQ,
-                }
             end
         end
     end
+
+    if #result > 0 then
+        self._questLogReady = true
+    end
+
+    -- 补齐因原生任务面板(L)折叠区域分组而被 GetInfo 隐藏的已接任务
+    local charCache = GetMyQuestMetaCache()
+    if charCache then
+        local staleIds = nil
+        for qid, meta in pairs(charCache) do
+            local numQid = tonumber(qid)
+            if numQid and not seenIds[numQid] then
+                local mTitle = type(meta) == "table" and meta.title or nil
+                local mZone = type(meta) == "table" and meta.zone or nil
+                local mDung = type(meta) == "table" and meta.isDungeon or false
+                local hiddenEntry = self:EvaluateActiveQuestByID(numQid, mTitle, mZone, mDung)
+                if hiddenEntry then
+                    seenIds[numQid] = true
+                    result[#result + 1] = hiddenEntry
+                elseif self._questLogReady then
+                    staleIds = staleIds or {}
+                    staleIds[#staleIds + 1] = qid
+                end
+            end
+        end
+        if staleIds then
+            for _, k in ipairs(staleIds) do
+                charCache[k] = nil
+            end
+        end
+    end
+
+    if hasCollapsedHeader and self.GetTrackedQuestIDs then
+        for _, qid in ipairs(self:GetTrackedQuestIDs()) do
+            if not seenIds[qid] then
+                local hiddenTracked = self:EvaluateActiveQuestByID(qid, nil, self.DUNGEON_QUEST_MAP and self.DUNGEON_QUEST_MAP[qid], nil)
+                if hiddenTracked then
+                    seenIds[qid] = true
+                    result[#result + 1] = hiddenTracked
+                    self:RememberMyQuestMeta(qid, hiddenTracked.title, hiddenTracked.zone, hiddenTracked.isDungeon)
+                end
+            end
+        end
+    end
+
     return result
 end
 
@@ -569,5 +698,8 @@ coreFrame:SetScript("OnEvent", function(_, event, arg1)
                 ns:SendFullCoopSync()
             end)
         end
+        C_Timer.After(4.0, function()
+            ns._questLogReady = true
+        end)
     end
 end)

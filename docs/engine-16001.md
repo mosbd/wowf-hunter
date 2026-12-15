@@ -25,8 +25,13 @@
    * 除 `"名字-服务器"` 外，`16001` 的 `UnitName` 与 `CHAT_MSG_ADDON` 发送者常返回 `"名字 服务器"`（中间为空格）。提取短名字必须用 `s:match("^([^-%s]+)")`。
 5. **首帧 `"未知目标"` (`UNKNOWNOBJECT`) 竞态**
    * 单位刚刷出或小地图软光标首帧探测常拿到 `"未知目标"`。严禁将其缓存入 `learnedRares` 或同步给队友；需用 `ns.IsUnknownName(name)` 拦截并延迟 `0.25s` 重试或回退查询 `MOB_DB[npcID]`。
-6. **插件通信 255 字节硬上限**
-   * `C_ChatInfo.SendAddonMessage` 单包超过 255 字节会被客户端静默丢弃。任何长度可变列表（如 `QSYNC` 任务摘要、`QLOG_ADD` 任务日志同步）的分片正文（PAYLOAD）必须控制在 `<= 200` 字节；协议头另计，完整帧仍不得超过 255 字节。现代 12.x API 返回数值 `Enum.SendAddonMessageResult`（`Success = 0`），不是布尔值；`HunterCoop`/`RareHunter` 的成功判定会与该枚举比较并兼容旧版布尔/nil 返回。`SendMsg`/`SendPacket` 会拒发超限完整帧并返回 `false`；`CoopSync` 的变长字段由 `FitValue` 按 UTF-8 字节边界截断，调用方不得再假定发送一定成功。
+6. **插件通信 255 字节硬上限与 10 包突发令牌桶限流**
+   * **单包字节与字符边界**：`C_ChatInfo.SendAddonMessage` 单包超过 255 字节会被客户端丢弃；可变列表分片正文（PAYLOAD）控制在 `<= 190` 字节，完整帧不得超过 255 字节，变长字段由 `FitValue` / `TruncateUtf8` 按合法 UTF-8 字符边界截断（严禁裸 `:sub(1, N)` 劈裂三字节汉字）。
+   * **返回值与突发限流队列**：现代 12.x API 返回数值 `Enum.SendAddonMessageResult`（`Success = 0`，`AddonMessageThrottle = 3`，`ChannelThrottle = 8`），`IsAddonSendSuccess` 统一做枚举判别并兼容布尔/nil 返回。客户端内置全局令牌桶（突发上限 **10 包**、每秒恢复 **1 包**），批量状态同步（如 `QLOG_BGN/DAT/END`、`QSYNC_BGN/DAT/END`）必须走带退避重试与同类覆盖（Supersede）的节流队列，接收端先写暂存表、待尾包校验条数一致后再原子替换正式表，且严禁在窗口 `OnShow` 中无冷却重发全量握手包。
+   * **跨门频道一致性**：判定随机本频道只需 `IsInGroup(LE_PARTY_CATEGORY_INSTANCE)`，切勿叠加 `and IsInInstance()`，否则一人在门内、一人跑尸在门外时会分裂为 `INSTANCE_CHAT` 与 `PARTY` 导致失联。
+7. **原生任务日志（`L`）区域折叠导致 `GetInfo` 漏扫**
+   * `C_QuestLog.GetNumQuestLogEntries()` 首返回值仅包含展开可见行；若玩家在原生任务栏折叠了某区域标题，`C_QuestLog.GetInfo(i)` 遍历不到该组下的已接任务。
+   * 必须结合完全不受折叠影响的 `C_QuestLog.IsOnQuest(questID)` 二次核验，并按角色缓存已知任务元数据，切勿调用 `ExpandQuestHeader`（会触发 `QUEST_LOG_UPDATE` 递归与原生界面跳动）。
 
 ## 3. UI 布局与模板实测经验
 
