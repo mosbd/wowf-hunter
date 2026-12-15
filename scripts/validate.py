@@ -13,7 +13,7 @@ Checks:
   1. SuiteShell.lua byte-for-byte mirror parity across RareHunter/ and HunterCoop/
   2. UTF-8 without BOM + 100% GBK character compatibility across .lua, .toc, .xml
   3. Engine & architecture invariants (no disabled COMBAT_LOG_EVENT_UNFILTERED)
-  4. XML well-formedness, .toc manifest existence, and Lua syntax via luaparser
+  4. XML well-formedness, .toc manifest existence, Lua syntax via luaparser & lexical scope
   5. Version parity between each .toc and its Lua ADDON_VER
   6. CoopData inline-contract constraints (action text length and enum values)
   7. Knowledge governance: AGENTS.md budget, docs routing, manifest metadata and links
@@ -460,6 +460,209 @@ def _iter_markdown_link_targets(text: str):
         yield match.group(1) or match.group(2)
 
 
+LUA_KEYWORDS = {
+    "and", "break", "do", "else", "elseif", "end", "false", "for", "function",
+    "goto", "if", "in", "local", "nil", "not", "or", "repeat", "return", "then",
+    "true", "until", "while",
+}
+
+LUA_ALLOWED_LOWER_GLOBALS = {
+    "abs", "assert", "bit", "ceil", "coroutine", "date", "debugprofilestop",
+    "error", "floor", "format", "geterrorhandler", "getfenv", "getmetatable",
+    "gsub", "hooksecurefunc", "ipairs", "issecretvalue", "loadstring", "math",
+    "max", "min", "next", "pairs", "pcall", "print", "rawequal", "rawget",
+    "rawset", "securecall", "select", "setfenv", "setmetatable", "strfind",
+    "string", "strjoin", "strlen", "strlower", "strmatch", "strsplit", "strsub",
+    "strtrim", "strupper", "table", "time", "tinsert", "tonumber", "tostring",
+    "tremove", "type", "unpack", "wipe", "xpcall",
+}
+
+
+def _match_lua_long_bracket(text: str, pos: int) -> int | None:
+    if pos >= len(text) or text[pos] != "[":
+        return None
+    j = pos + 1
+    while j < len(text) and text[j] == "=":
+        j += 1
+    if j < len(text) and text[j] == "[":
+        return j - pos - 1
+    return None
+
+
+def tokenize_lua(text: str) -> list[tuple[str, str, int]]:
+    tokens: list[tuple[str, str, int]] = []
+    i, n, line_no = 0, len(text), 1
+    while i < n:
+        c = text[i]
+        if c == "\n":
+            line_no += 1
+            i += 1
+        elif c in " \t\r":
+            i += 1
+        elif c == "-" and i + 1 < n and text[i + 1] == "-":
+            lvl = _match_lua_long_bracket(text, i + 2)
+            if lvl is not None:
+                closing = "]" + ("=" * lvl) + "]"
+                end = text.find(closing, i + 4 + lvl)
+                if end == -1:
+                    break
+                line_no += text[i : end + len(closing)].count("\n")
+                i = end + len(closing)
+            else:
+                end = text.find("\n", i + 2)
+                i = n if end == -1 else end
+        elif c in ('"', "'"):
+            q = c
+            i += 1
+            while i < n:
+                if text[i] == "\\":
+                    i += 2
+                elif text[i] == q:
+                    i += 1
+                    break
+                elif text[i] == "\n":
+                    break
+                else:
+                    i += 1
+        elif c == "[":
+            lvl = _match_lua_long_bracket(text, i)
+            if lvl is not None:
+                closing = "]" + ("=" * lvl) + "]"
+                end = text.find(closing, i + 2 + lvl)
+                if end == -1:
+                    break
+                line_no += text[i : end + len(closing)].count("\n")
+                i = end + len(closing)
+            else:
+                tokens.append(("OP", c, line_no))
+                i += 1
+        elif c.isalpha() or c == "_":
+            j = i + 1
+            while j < n and (text[j].isalnum() or text[j] == "_"):
+                j += 1
+            tokens.append(("ID", text[i:j], line_no))
+            i = j
+        elif c.isdigit():
+            j = i + 1
+            while j < n and (text[j].isalnum() or text[j] in "._"):
+                j += 1
+            tokens.append(("NUM", text[i:j], line_no))
+            i = j
+        else:
+            if text[i : i + 3] == "...":
+                tokens.append(("OP", "...", line_no))
+                i += 3
+            elif text[i : i + 2] in ("==", "~=", "<=", ">=", ".."):
+                tokens.append(("OP", text[i : i + 2], line_no))
+                i += 2
+            else:
+                tokens.append(("OP", c, line_no))
+                i += 1
+    return tokens
+
+
+def check_lua_scope(path: str, text: str, errors: list[str]) -> None:
+    toks = tokenize_lua(text)
+    scopes: list[set[str]] = [set()]
+    brace_depth = 0
+    awaiting_do = False
+    i, total = 0, len(toks)
+
+    def check_ident(idx: int) -> None:
+        kind, val, ln = toks[idx]
+        if kind != "ID" or val in LUA_KEYWORDS or not val[0].islower():
+            return
+        prev_val = toks[idx - 1][1] if idx > 0 else ""
+        next_val = toks[idx + 1][1] if idx + 1 < total else ""
+        if prev_val in (".", ":"):
+            return
+        if brace_depth > 0 and next_val == "=" and prev_val in ("{", ",", ";"):
+            return
+        if val not in LUA_ALLOWED_LOWER_GLOBALS and not any(val in s for s in scopes):
+            errors.append(
+                f"[LUA-SCOPE] {path}:{ln} undeclared lowercase global '{val}' (likely out-of-scope local)"
+            )
+
+    while i < total:
+        kind, val, _ = toks[i]
+        nxt = toks[i + 1] if i + 1 < total else ("", "", 0)
+
+        if kind == "OP" and val == "{":
+            brace_depth += 1
+        elif kind == "OP" and val == "}":
+            brace_depth = max(0, brace_depth - 1)
+        elif kind == "ID" and val == "local":
+            if nxt[0] == "ID" and nxt[1] == "function" and i + 2 < total:
+                scopes[-1].add(toks[i + 2][1])
+                i += 1
+                continue
+            j = i + 1
+            while j < total and toks[j][0] == "ID":
+                scopes[-1].add(toks[j][1])
+                if j + 1 < total and toks[j + 1][1] == ",":
+                    j += 2
+                else:
+                    break
+            i = j + 1
+            continue
+        elif kind == "ID" and val == "function":
+            fn_scope: set[str] = set()
+            j = i + 1
+            has_colon = False
+            while j < total and not (toks[j][0] == "OP" and toks[j][1] == "("):
+                if toks[j][1] == ":":
+                    has_colon = True
+                j += 1
+            if has_colon:
+                fn_scope.add("self")
+            if j < total and toks[j][1] == "(":
+                j += 1
+                while j < total and toks[j][1] != ")":
+                    if toks[j][0] == "ID":
+                        fn_scope.add(toks[j][1])
+                    j += 1
+            scopes.append(fn_scope)
+            i = j + 1
+            continue
+        elif kind == "ID" and val == "for":
+            for_scope: set[str] = set()
+            j = i + 1
+            while j < total and toks[j][1] not in ("=", "in"):
+                if toks[j][0] == "ID":
+                    for_scope.add(toks[j][1])
+                j += 1
+            while j < total and toks[j][1] != "do":
+                check_ident(j)
+                j += 1
+            scopes.append(for_scope)
+            i = j + 1
+            continue
+        elif kind == "ID" and val == "while":
+            awaiting_do = True
+        elif kind == "ID" and val == "then":
+            scopes.append(set())
+        elif kind == "ID" and val == "elseif":
+            if len(scopes) > 1:
+                scopes.pop()
+        elif kind == "ID" and val == "else":
+            if len(scopes) > 1:
+                scopes.pop()
+            scopes.append(set())
+        elif kind == "ID" and val == "do":
+            scopes.append(set())
+            awaiting_do = False
+        elif kind == "ID" and val == "repeat":
+            scopes.append(set())
+        elif kind == "ID" and val in ("end", "until"):
+            if len(scopes) > 1:
+                scopes.pop()
+        elif kind == "ID":
+            check_ident(i)
+
+        i += 1
+    _ = awaiting_do
+
+
 def check_markdown_links(errors: list[str], root: str | None = None) -> None:
     repo_root = Path(REPO_ROOT if root is None else root).resolve()
     sources = [repo_root / "AGENTS.md", repo_root / "README.md"]
@@ -738,6 +941,7 @@ def main(argv: list[str] | None = None) -> int:
                             errors.append(f"[TOC-MISSING] {rel} references missing file '{s}'")
             elif fn.endswith(".lua"):
                 check_lua_syntax(rel, text, errors)
+                check_lua_scope(rel, text, errors)
 
     check_version_consistency(errors)
     check_coop_data_contract(errors)

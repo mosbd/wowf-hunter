@@ -35,7 +35,7 @@ end
 
 function ns.ShortPlayerName(name)
     if not name or ns.IsSecret(name) or type(name) ~= "string" then
-        return name
+        return nil
     end
     local s = strtrim(name)
     return s:match("^([^-%s]+)") or s

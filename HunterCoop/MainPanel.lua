@@ -819,7 +819,9 @@ local function BuildCoopCanvas(hostBody)
     coopCanvas.emptyText = emptyText
 
     coopCanvas:HookScript("OnShow", function()
-        if ns.SendFullCoopSync then ns:SendFullCoopSync() end
+        if ns.RequestQuestSyncIfNeeded then
+            ns:RequestQuestSyncIfNeeded()
+        end
     end)
 
     return coopCanvas
