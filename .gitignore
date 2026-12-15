@@ -1,0 +1,8 @@
+# Local deployment scripts & machine-specific configs
+deploy.ps1
+*.local.ps1
+
+# Backup & OS artifacts
+*.bak
+.DS_Store
+Thumbs.db
