@@ -16,14 +16,14 @@ HunterCoop/          双人任务对齐、14大副本多层平面图与闭环路
   RouteTracker.lua   屏幕侧边路牌 + WorldMapFrame 副本地图拼接画布与 Alt+左键双机打点
   TacticalHUD.lua    顶部通知卡、指哪讲哪双人对照卡、双猎战术坞与快捷键代理
 scripts/
-  validate.py        强制静态门禁（校验 GBK/语法/镜像一致性/CLEU禁令/隐私泄露/文档路由预算）
+  validate.py        强制静态门禁（GBK/真实 Lua 语法/版本与数据契约/镜像/隐私/文档治理）
   deploy.example.ps1 本地与双机 SSH 部署脱敏模板（实际 deploy.ps1 已由 .gitignore 忽略）
 docs/                按需加载的专题知识库（见第 3 节路由表）
 ```
 
 ## 2. 全局硬性红线（任何会话均须遵守）
 
-1. **校验门禁必跑**：每次修改后必须运行 `python scripts/validate.py`（若修改了 `SuiteShell.lua` 则运行 `python scripts/validate.py --sync`），确保 **100% GBK 字符集**（防 `▯` 缺字框）、无 BOM、无语法错误。
+1. **校验门禁必跑**：首次运行 `python -m pip install -r requirements-dev.txt`；每次修改后必须运行 `python scripts/validate.py`，确保 **100% GBK 字符集**（防 `▯` 缺字框）、无 BOM，并通过真实 Lua 语法解析。CI 在 push/PR 上强制执行同一门禁。
 2. **`16001` 引擎禁区**：严禁使用客户端已禁用的 `COMBAT_LOG_EVENT_UNFILTERED`；外部单位/光环/Tooltip 返回值必须先经 `ns.IsSecret(val)` 判空；截取短角色名必须兼容空格后缀 `s:match("^([^-%s]+)")`。
 3. **窗体与调试隔离**：一级顶栏仅放 `[野外稀有] · [任务对齐] · [副本导游] · [设置选项]` 四个主 Tab，禁放子模块私有控件；正式界面与常规设置页严禁出现任何模拟/测试/清缓存按钮（一律收敛在 `/wh debug` 后）。
 4. **隐私安全**：严禁在任何受 Git 跟踪的文件中写入局域网 IP、SSH 私钥路径、系统用户名或战网账号目录。

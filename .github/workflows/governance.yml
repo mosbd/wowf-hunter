@@ -30,3 +30,6 @@ jobs:
 
       - name: Run repository validation
         run: python scripts/validate.py
+
+      - name: Run governance regression tests
+        run: python -m unittest discover -s tests -v

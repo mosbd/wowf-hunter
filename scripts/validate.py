@@ -3,16 +3,21 @@
 Static validation & knowledge-hygiene gate for wowf-hunter (RareHunter + HunterCoop).
 
 Usage:
-  python scripts/validate.py          # Run all checks
-  python scripts/validate.py --sync   # Sync RareHunter/SuiteShell.lua -> HunterCoop/SuiteShell.lua, then validate
+  python scripts/validate.py
+  python scripts/validate.py --sync-from RareHunter|HunterCoop
+
+Development setup:
+  python -m pip install -r requirements-dev.txt
 
 Checks:
   1. SuiteShell.lua byte-for-byte mirror parity across RareHunter/ and HunterCoop/
   2. UTF-8 without BOM + 100% GBK character compatibility across .lua, .toc, .xml
   3. Engine & architecture invariants (no disabled COMBAT_LOG_EVENT_UNFILTERED)
-  4. XML well-formedness, .toc manifest existence, and Lua block/bracket/string balance
-  5. Knowledge governance: AGENTS.md conciseness budget (<= 95 lines) & docs/*.md bidirectional routing
-  6. Privacy hygiene: no private LAN IPs, SSH key filenames, or WTF account IDs in tracked files
+  4. XML well-formedness, .toc manifest existence, and Lua syntax via luaparser
+  5. Version parity between each .toc and its Lua ADDON_VER
+  6. CoopData inline-contract constraints (action text length and enum values)
+  7. Knowledge governance: AGENTS.md budget, docs routing, manifest metadata and links
+  8. Privacy hygiene: private LAN IPv4, user-home paths, SSH key paths, private keys and WTF IDs
 """
 
 import hashlib
@@ -23,9 +28,29 @@ import subprocess
 import sys
 import xml.etree.ElementTree as ET
 
+try:
+    from luaparser import ast as lua_ast
+    from luaparser import astnodes as lua_nodes
+except ImportError as exc:  # fail closed in main(); tests may import helpers without it
+    lua_ast = None
+    lua_nodes = None
+    LUAPARSER_IMPORT_ERROR = exc
+else:
+    LUAPARSER_IMPORT_ERROR = None
+
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ADDON_DIRS = ["RareHunter", "HunterCoop"]
 AGENTS_MAX_LINES = 95
+ADDON_VERSION_SOURCES = [
+    ("HunterCoop", "HunterCoop/HunterCoop.toc", "HunterCoop/CoopSync.lua"),
+    ("RareHunter", "RareHunter/RareHunter.toc", "RareHunter/PartySync.lua"),
+]
+ACTION_FIELD_LIMITS = {"tank": 15, "sniper": 15}
+ENUM_FIELD_VALUES = {
+    "badge": {"boss", "flee", "heal", "tame"},
+    "kind": {"jump", "quest", "tame"},
+    "grid": {"4x3", "3x2"},
+}
 
 PRIVACY_PATTERNS = [
     (re.compile(r"\b192\.168\.\d{1,3}\.\d{1,3}\b"), "Private 192.168.x.x LAN IP"),
@@ -41,89 +66,95 @@ def sha256_file(path: str) -> str:
     return h.hexdigest()
 
 
-def check_lua_balance(path: str, text: str, errors: list[str]) -> None:
-    i, n = 0, len(text)
-    line_no = 1
-    block_stack: list[tuple[str, int]] = []
-    paren_stack: list[tuple[str, int]] = []
+def check_lua_syntax(path: str, text: str, errors: list[str]) -> None:
+    """Parse with a real Lua grammar instead of a home-grown token-balance check."""
+    if lua_ast is None:
+        return  # main() reports the missing dependency once
+    try:
+        tree = lua_ast.parse(text)
+    except Exception as exc:  # luaparser raises several parser/runtime wrappers
+        detail = " ".join(str(exc).split())[:400]
+        errors.append(f"[LUA-SYNTAX] {path}: {type(exc).__name__}: {detail}")
+        return
+    forbidden = "COMBAT_LOG_EVENT_UNFILTERED"
+    for node in lua_ast.walk(tree):
+        is_name = isinstance(node, lua_nodes.Name) and node.id == forbidden
+        is_string = isinstance(node, lua_nodes.String) and _lua_string(node.s) == forbidden
+        if is_name or is_string:
+            errors.append(
+                f"[ENGINE-16001] {path}:{getattr(node, 'line', '?')} forbidden event {forbidden}"
+            )
 
-    while i < n:
-        c = text[i]
-        if c == "\n":
-            line_no += 1
-            i += 1
-        elif c in " \t\r":
-            i += 1
-        elif c == "-" and i + 1 < n and text[i + 1] == "-":
-            if i + 3 < n and text[i + 2 : i + 4] == "[[":
-                end = text.find("]]", i + 4)
-                if end == -1:
-                    errors.append(f"[LUA-COMMENT] {path}:{line_no} unclosed multiline comment")
-                    return
-                line_no += text[i : end + 2].count("\n")
-                i = end + 2
-            else:
-                end = text.find("\n", i + 2)
-                i = n if end == -1 else end
-        elif c in ('"', "'"):
-            q = c
-            i += 1
-            while i < n:
-                if text[i] == "\\":
-                    i += 2
-                elif text[i] == q:
-                    i += 1
-                    break
-                elif text[i] == "\n":
-                    errors.append(f"[LUA-STR] {path}:{line_no} unclosed string literal")
-                    break
-                else:
-                    i += 1
-        elif c in "([{":
-            if c == "[" and i + 1 < n and text[i + 1] == "[":
-                end = text.find("]]", i + 2)
-                if end == -1:
-                    errors.append(f"[LUA-LSTR] {path}:{line_no} unclosed [[ multiline string")
-                    return
-                line_no += text[i : end + 2].count("\n")
-                i = end + 2
-            else:
-                paren_stack.append((c, line_no))
-                i += 1
-        elif c in ")]}":
-            pairs = {")": "(", "]": "[", "}": "{"}
-            if not paren_stack or paren_stack[-1][0] != pairs[c]:
-                errors.append(f"[LUA-PAREN] {path}:{line_no} mismatched '{c}'")
-            else:
-                paren_stack.pop()
-            i += 1
-        elif c.isalpha() or c == "_":
-            j = i + 1
-            while j < n and (text[j].isalnum() or text[j] == "_"):
-                j += 1
-            word = text[i:j]
-            if word == "COMBAT_LOG_EVENT_UNFILTERED":
-                errors.append(f"[ENGINE-16001] {path}:{line_no} forbidden event COMBAT_LOG_EVENT_UNFILTERED")
-            if word in ("function", "if", "repeat", "do"):
-                block_stack.append((word, line_no))
-            elif word == "end":
-                if not block_stack or block_stack[-1][0] == "repeat":
-                    errors.append(f"[LUA-END] {path}:{line_no} unexpected 'end'")
-                else:
-                    block_stack.pop()
-            elif word == "until":
-                if not block_stack or block_stack[-1][0] != "repeat":
-                    errors.append(f"[LUA-UNTIL] {path}:{line_no} unexpected 'until'")
-                else:
-                    block_stack.pop()
-            i = j
-        else:
-            i += 1
 
-    if paren_stack:
-        errors.append(f"[LUA-UNCLOSED-PAREN] {path}: {paren_stack}")
-    if block_stack:
-        errors.append(f"[LUA-UNCLOSED-BLOCK] {path}: {block_stack}")
+def _lua_string(value: object) -> str:
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return str(value)
+
+
+def check_version_consistency(errors: list[str], root: str | None = None) -> None:
+    """Treat each .toc Version as the release source of truth."""
+    repo_root = REPO_ROOT if root is None else root
+    for addon, toc_rel, lua_rel in ADDON_VERSION_SOURCES:
+        toc_path = os.path.join(repo_root, *toc_rel.split("/"))
+        lua_path = os.path.join(repo_root, *lua_rel.split("/"))
+        try:
+            with open(toc_path, "r", encoding="utf-8") as f:
+                toc_text = f.read()
+            with open(lua_path, "r", encoding="utf-8") as f:
+                lua_text = f.read()
+        except OSError as exc:
+            errors.append(f"[VERSION] {addon}: cannot read version source: {exc}")
+            continue
+        toc_match = re.search(r"^##\s*Version:\s*(\S+)\s*$", toc_text, re.MULTILINE)
+        lua_match = re.search(r'^local\s+ADDON_VER\s*=\s*"([^"]+)"', lua_text, re.MULTILINE)
+        if not toc_match or not lua_match:
+            errors.append(
+                f"[VERSION] {addon}: missing ## Version in {toc_rel} or local ADDON_VER in {lua_rel}"
+            )
+        elif toc_match.group(1) != lua_match.group(1):
+            errors.append(
+                f"[VERSION] {addon}: {toc_rel} Version={toc_match.group(1)} "
+                f"!= {lua_rel} ADDON_VER={lua_match.group(1)}"
+            )
+
+
+def check_coop_data_contract(errors: list[str], root: str | None = None) -> None:
+    """Turn the short inline CoopData schema rules into executable checks."""
+    if lua_ast is None or lua_nodes is None:
+        return
+    repo_root = REPO_ROOT if root is None else root
+    rel = "HunterCoop/CoopData.lua"
+    path = os.path.join(repo_root, *rel.split("/"))
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            text = f.read()
+        tree = lua_ast.parse(text)
+    except OSError as exc:
+        errors.append(f"[CONTRACT] cannot read {rel}: {exc}")
+        return
+    except Exception:
+        return  # check_lua_syntax reports the parse failure
+
+    for node in lua_ast.walk(tree):
+        if not (
+            isinstance(node, lua_nodes.Field)
+            and isinstance(node.key, lua_nodes.Name)
+            and isinstance(node.value, lua_nodes.String)
+        ):
+            continue
+        key = node.key.id
+        value = _lua_string(node.value.s)
+        limit = ACTION_FIELD_LIMITS.get(key)
+        if limit is not None and len(value) > limit:
+            errors.append(
+                f"[CONTRACT] {rel}:{node.line} {key} is {len(value)} chars (max {limit}): {value}"
+            )
+        allowed = ENUM_FIELD_VALUES.get(key)
+        if allowed is not None and value not in allowed:
+            errors.append(
+                f"[CONTRACT] {rel}:{node.line} {key}='{value}' is not one of {sorted(allowed)}"
+            )
 
 
 def check_knowledge_governance(errors: list[str]) -> None:
@@ -188,6 +219,11 @@ def main() -> int:
     sync_mode = "--sync" in sys.argv[1:]
     errors: list[str] = []
     checked = 0
+    if lua_ast is None:
+        errors.append(
+            "[LUA-PARSER] Missing luaparser; run `python -m pip install -r requirements-dev.txt` "
+            f"({LUAPARSER_IMPORT_ERROR})"
+        )
 
     shell_a = os.path.join(REPO_ROOT, "RareHunter", "SuiteShell.lua")
     shell_b = os.path.join(REPO_ROOT, "HunterCoop", "SuiteShell.lua")
@@ -241,8 +277,10 @@ def main() -> int:
                         if not os.path.isfile(os.path.join(addon_dir, s)):
                             errors.append(f"[TOC-MISSING] {rel} references missing file '{s}'")
             elif fn.endswith(".lua"):
-                check_lua_balance(rel, text, errors)
+                check_lua_syntax(rel, text, errors)
 
+    check_version_consistency(errors)
+    check_coop_data_contract(errors)
     check_knowledge_governance(errors)
     check_privacy_hygiene(errors)
 
@@ -253,7 +291,8 @@ def main() -> int:
 
     print(
         f"OK: Validated {checked} addon files + knowledge governance & privacy gates "
-        "(SuiteShell mirror, UTF-8 no-BOM, 100% GBK, no-CLEU, XML/TOC, Lua balance, AGENTS<=95L, docs routing)."
+        "(SuiteShell mirror, UTF-8 no-BOM, 100% GBK, no-CLEU, XML/TOC, real Lua syntax, "
+        "TOC/Lua version parity, CoopData contracts, AGENTS<=95L, docs routing)."
     )
     return 0
 

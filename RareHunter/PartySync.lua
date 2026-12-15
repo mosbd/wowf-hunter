@@ -2,7 +2,7 @@ local _, ns = ...
 
 local PREFIX = "RareHunter"
 local PROTO_VER = "1"
-local ADDON_VER = "0.8.0"
+local ADDON_VER = "0.9.0" -- 必须与 RareHunter.toc 的 Version 一致（validate.py 强制）
 
 ns.syncedPeers = {}
 
