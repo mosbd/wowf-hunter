@@ -1,9 +1,19 @@
 local addonName, ns = ...
 
+_G.WowfHunterSuite = _G.WowfHunterSuite or {}
+_G.WowfHunterSuite.rareNS = ns
+
 local issecretvalue = _G.issecretvalue
 
 function ns.IsSecret(val)
-    return issecretvalue ~= nil and issecretvalue(val)
+    if issecretvalue == nil then
+        return false
+    end
+    local ok, res = pcall(issecretvalue, val)
+    if not ok then
+        return true
+    end
+    return res == true
 end
 
 function ns.IsUnknownName(name)
@@ -305,13 +315,21 @@ function ns:NotifyDeadRare(guid, name)
     ))
 end
 
-local function HandleSlashCommand(msg)
-    local cmd = strtrim((msg or ""):lower())
+function ns:ResetAlertPosition()
+    if not self.db then
+        return
+    end
+    self.db.point, self.db.relPoint, self.db.x, self.db.y = DEFAULTS.point, DEFAULTS.relPoint, DEFAULTS.x, DEFAULTS.y
+    if self.ApplyAlertPosition then
+        self:ApplyAlertPosition()
+    end
+end
 
-    if cmd == "test" or cmd == "test party" then
+function ns:RunDebugAction(kind)
+    if kind == "rare" or kind == "party" then
         local myName = UnitName("player") or "维斯迦尔"
         local myLevel = UnitLevel("player") or 16
-        ns:TriggerRareFound({
+        self:TriggerRareFound({
             guid = "Test-" .. tostring(GetTime()),
             npcID = 12432,
             name = myName,
@@ -320,13 +338,13 @@ local function HandleSlashCommand(msg)
             creatureType = "野兽",
             creatureFamily = "熊",
             alertKind = "rare",
-            source = "模拟测试",
+            source = "调试模拟",
         }, {
             isTest = true,
-            announceParty = (cmd == "test party"),
+            announceParty = (kind == "party"),
         })
-    elseif cmd == "test radar" then
-        ns:TriggerRareFound({
+    elseif kind == "radar" then
+        self:TriggerRareFound({
             guid = "TestRadar-" .. tostring(GetTime()),
             npcID = 12433,
             name = "克雷希斯",
@@ -335,11 +353,11 @@ local function HandleSlashCommand(msg)
             creatureType = "野兽",
             creatureFamily = "蜘蛛",
             alertKind = "rare",
-            radarDirection = "↗东北 约78码",
-            source = "小地图雷达",
+            radarDirection = "东北 约78码",
+            source = "小地图雷达模拟",
         }, { isTest = true })
-    elseif cmd == "test danger" then
-        ns:TriggerRareFound({
+    elseif kind == "danger" then
+        self:TriggerRareFound({
             guid = "TestDanger-" .. tostring(GetTime()),
             npcID = 2529,
             name = "阿鲁高之子",
@@ -347,12 +365,12 @@ local function HandleSlashCommand(msg)
             classification = "elite",
             creatureType = "人型生物",
             alertKind = "danger",
-            radarDirection = "↖西北 约65码",
-            source = "小地图雷达",
+            radarDirection = "西北 约65码",
+            source = "高危预警模拟",
         }, { isTest = true })
-    elseif cmd == "test sync" then
+    elseif kind == "sync" then
         local myName = UnitName("player") or "狮王休玛"
-        ns:TriggerRareFound({
+        self:TriggerRareFound({
             guid = "TestSync-" .. tostring(GetTime()),
             npcID = 5828,
             name = myName,
@@ -361,11 +379,23 @@ local function HandleSlashCommand(msg)
             creatureType = "野兽",
             creatureFamily = "猫科",
             alertKind = "rare",
-            radarDirection = "↗东北 约60码",
-            source = "双机同步测试",
+            radarDirection = "东北 约60码",
+            source = "双机同步模拟",
         }, { isTest = true, syncTest = true })
-        ns:Print("已向队友发送双端同屏弹窗测试包！")
-    elseif cmd == "map" or cmd == "zone" or cmd == "guide" then
+        self:Print("已向队友发送双机同屏模拟包。")
+    elseif kind == "clear" then
+        wipe(self.seenGUIDs)
+        wipe(self.seenNames)
+        wipe(self.seenDeadGUIDs)
+        self:Print("已清空 3 分钟防重复冷却缓存。")
+    end
+end
+
+local function HandleSlashCommand(msg)
+    local cmd = strtrim((msg or ""):lower())
+    local suite = _G.WowfHunterSuite
+
+    if cmd == "" or cmd == "map" or cmd == "zone" or cmd == "guide" then
         if ns.ToggleZoneGuide then
             ns:ToggleZoneGuide()
         end
@@ -375,23 +405,13 @@ local function HandleSlashCommand(msg)
             ns:ToggleZoneGuide(mapID, "beast")
         end
     elseif cmd == "settings" or cmd == "config" or cmd == "options" then
-        if ns.ToggleZoneGuide then
-            local mapID = C_Map and C_Map.GetBestMapForUnit and C_Map.GetBestMapForUnit("player") or nil
-            ns:ToggleZoneGuide(mapID, "settings")
+        if suite and suite.SwitchTab then
+            suite:SwitchTab("settings", "rare")
         end
     elseif cmd == "list" or cmd == "history" then
-        local hist = ns.db and ns.db.history or {}
-        if #hist == 0 then
-            ns:Print("狩猎纪念册暂无记录，快去野外偶遇第一只稀有吧！")
-        else
-            ns:Print(string.format("=== 双猎狩猎纪念册（最近 %d 条） ===", math.min(15, #hist)))
-            for i = 1, math.min(15, #hist) do
-                local h = hist[i]
-                DEFAULT_CHAT_FRAME:AddMessage(string.format(
-                    "  |cffaaaaaa%d. [%s]|r |cffff8000<%s>|r (%s) @ |cffffd100%s|r |cff66ffbb[%s]|r",
-                    i, h.time or "", h.name or "?", h.detail or "", h.loc or "", h.finder or ""
-                ))
-            end
+        if ns.ToggleZoneGuide then
+            local mapID = C_Map and C_Map.GetBestMapForUnit and C_Map.GetBestMapForUnit("player") or nil
+            ns:ToggleZoneGuide(mapID, "history")
         end
     elseif cmd == "radar" then
         ns.db.minimapRadar = not ns.db.minimapRadar
@@ -401,44 +421,43 @@ local function HandleSlashCommand(msg)
         ns:Print("100码小地图追踪红点雷达已" .. (ns.db.minimapRadar and "|cff00ff00开启|r" or "|cffff4444关闭|r"))
     elseif cmd == "danger" then
         ns.db.dangerAlert = not ns.db.dangerAlert
-        ns:Print("高危巡逻大爹红警模式已" .. (ns.db.dangerAlert and "|cff00ff00开启|r" or "|cffff4444关闭|r"))
+        ns:Print("越级高危巡逻预警已" .. (ns.db.dangerAlert and "|cff00ff00开启|r" or "|cffff4444关闭|r"))
     elseif cmd == "party" then
         ns.db.partyAnnounce = not ns.db.partyAnnounce
         ns:Print("小队坐标自动通报已" .. (ns.db.partyAnnounce and "|cff00ff00开启|r" or "|cffff4444关闭|r"))
     elseif cmd == "sound" then
-        ns.db.sound = not ns.db.sound
-        ns:Print("报警音效已" .. (ns.db.sound and "|cff00ff00开启|r" or "|cffff4444关闭|r"))
+        local nextSnd = not ns.db.sound
+        if suite and suite.SetShared then
+            suite:SetShared("sound", nextSnd)
+        else
+            ns.db.sound = nextSnd
+        end
+        ns:Print("报警音效已" .. (nextSnd and "|cff00ff00开启|r" or "|cffff4444关闭|r"))
     elseif cmd == "toggle" then
         ns.db.enabled = not ns.db.enabled
         if ns.RefreshMinimapRadar then
             ns:RefreshMinimapRadar()
         end
         ns:Print("稀有扫描总开关已" .. (ns.db.enabled and "|cff00ff00开启|r" or "|cffff4444暂停|r"))
-    elseif cmd == "clear" then
-        wipe(ns.seenGUIDs)
-        wipe(ns.seenNames)
-        wipe(ns.seenDeadGUIDs)
-        ns:Print("已清空 3 分钟防重复冷却缓存。")
     elseif cmd == "reset" then
-        ns.db.point, ns.db.relPoint, ns.db.x, ns.db.y = DEFAULTS.point, DEFAULTS.relPoint, DEFAULTS.x, DEFAULTS.y
-        if ns.ApplyAlertPosition then
-            ns:ApplyAlertPosition()
-        end
+        ns:ResetAlertPosition()
         ns:Print("报警横幅位置已重置。")
+    elseif cmd == "debug" then
+        if suite and suite.SetDebugMode then
+            suite:SetDebugMode(not suite:GetShared("debugMode", false))
+        end
+    elseif cmd == "test" then
+        ns:RunDebugAction("rare")
+    elseif cmd == "test radar" then
+        ns:RunDebugAction("radar")
+    elseif cmd == "test danger" then
+        ns:RunDebugAction("danger")
+    elseif cmd == "test sync" then
+        ns:RunDebugAction("sync")
+    elseif cmd == "clear" then
+        ns:RunDebugAction("clear")
     else
-        local radarState = ns.GetRadarStatusText and ns:GetRadarStatusText() or "未知"
-        local syncState = ns.GetSyncStatusText and ns:GetSyncStatusText() or "未知"
-        ns:Print(string.format(
-            "状态：总开关[%s] | 雷达[%s] | 双机互联[%s] | 高危[%s] | 小队喊话[%s]",
-            ns.db.enabled and "|cff00ff00开|r" or "|cffff4444关|r",
-            radarState,
-            syncState,
-            ns.db.dangerAlert and "|cff00ff00开|r" or "|cffff4444关|r",
-            ns.db.partyAnnounce and "|cff00ff00开|r" or "|cffff4444关|r"
-        ))
-        ns:Print("图鉴：|cffffd100/rh map|r 打开区域稀有图鉴 | |cffffd100/rh beasts|r 只看可抓宠 | |cffffd100/rh list|r 狩猎纪念册")
-        ns:Print("测试：|cffffd100/rh test|r | |cffffd100/rh test radar|r | |cffffd100/rh test danger|r | |cffffd100/rh test sync|r 测双机同屏")
-        ns:Print("开关：|cffffd100/rh radar|r | |cffffd100/rh danger|r | |cffffd100/rh party|r | |cffffd100/rh sound|r | |cffffd100/rh clear|r")
+        ns:Print("指令：|cffffd100/rh|r 打开野外稀有图鉴 | |cffffd100/rh beasts|r 可抓野兽 | |cffffd100/rh list|r 纪念册 | |cffffd100/rh settings|r 设置页 | |cffffd100/wh|r 统一双猎面板")
     end
 end
 
@@ -493,14 +512,19 @@ coreFrame:SetScript("OnEvent", function(_, event, arg1)
         if ns.RefreshMinimapRadar then
             ns:RefreshMinimapRadar()
         end
-        ns:Print("v0.7.0 双栏原生界面已就绪！点击小地图猎人图标（右键直达设置）或输入 |cffffd100/rh map|r 打开面板。")
     elseif event == "ADDON_LOADED" and arg1 == "Blizzard_WorldMap" then
         if ns.InitWorldMapPins then
             ns:InitWorldMapPins()
         end
     elseif event == "PLAYER_LOGIN" then
-        if ns.InitMinimapButton then
-            ns:InitMinimapButton()
+        local suite = _G.WowfHunterSuite
+        if suite then
+            if suite.SyncSharedDefaults then suite:SyncSharedDefaults() end
+            if suite.InitUnifiedMinimapButton then suite:InitUnifiedMinimapButton() end
+            if suite.AnnounceReadyOnce then suite:AnnounceReadyOnce() end
+        end
+        if ns.InitZoneGuideCanvas then
+            ns:InitZoneGuideCanvas()
         end
         if ns.InitWorldMapPins then
             ns:InitWorldMapPins()

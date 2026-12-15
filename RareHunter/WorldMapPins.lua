@@ -17,6 +17,13 @@ function ns:RefreshWorldMapPins(force)
         return
     end
 
+    if _G.WowfHunterSuite and _G.WowfHunterSuite.isShowingCustomDungeonMap then
+        HideAllPins()
+        if toolbarFrame then toolbarFrame:Hide() end
+        lastRenderedMapID = nil
+        return
+    end
+
     local canvas = WorldMapFrame:GetCanvas()
     local mapID = WorldMapFrame:GetMapID()
     if not canvas or not mapID then
@@ -30,6 +37,7 @@ function ns:RefreshWorldMapPins(force)
     end
 
     if toolbarFrame and toolbarFrame.guideBtn then
+        toolbarFrame:Show()
         local total = #(self:GetZoneRares(mapID) or {})
         toolbarFrame.guideBtn:SetText(string.format("稀有图鉴(%d)", total))
         toolbarFrame.pinToggleBtn:SetText((self.db and self.db.worldMapPins) and "标点:开" or "标点:关")
@@ -146,8 +154,8 @@ function ns:InitWorldMapPins()
 
     local mapContainer = WorldMapFrame.ScrollContainer or WorldMapFrame.BorderFrame or WorldMapFrame
     toolbarFrame = CreateFrame("Frame", "RareHunterWorldMapToolbar", mapContainer)
-    toolbarFrame:SetSize(196, 24)
-    toolbarFrame:SetPoint("BOTTOMLEFT", mapContainer, "BOTTOMLEFT", 12, 12)
+    toolbarFrame:SetSize(224, 24)
+    toolbarFrame:SetPoint("BOTTOMLEFT", mapContainer, "BOTTOMLEFT", 28, 16)
     toolbarFrame:SetFrameStrata("HIGH")
     toolbarFrame:SetFrameLevel(mapContainer:GetFrameLevel() + 50)
 
@@ -187,7 +195,7 @@ function ns:InitWorldMapPins()
             local mapID = WorldMapFrame:GetMapID()
             local changed = (mapID ~= lastRenderedMapID)
             ns:RefreshWorldMapPins(false)
-            if changed and RareHunterZoneGuideFrame and RareHunterZoneGuideFrame:IsShown() then
+            if changed and ns.IsRareCanvasVisible and ns:IsRareCanvasVisible() then
                 ns:RefreshZoneGuide(mapID)
             end
         end

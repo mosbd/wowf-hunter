@@ -2,7 +2,7 @@ local _, ns = ...
 
 local PREFIX = "RareHunter"
 local PROTO_VER = "1"
-local ADDON_VER = "0.7.0"
+local ADDON_VER = "0.8.0"
 
 ns.syncedPeers = {}
 
@@ -121,8 +121,10 @@ local function OnAddonMessage(prefix, msg, channel, sender)
     if msgType == "PING" then
         ns.syncedPeers[shortSender] = UnpackField(a1) or ADDON_VER
         SendPacket("PONG", ADDON_VER)
+        if _G.WowfHunterSuite and _G.WowfHunterSuite.RefreshPeerStatusBanner then _G.WowfHunterSuite:RefreshPeerStatusBanner() end
     elseif msgType == "PONG" then
         ns.syncedPeers[shortSender] = UnpackField(a1) or ADDON_VER
+        if _G.WowfHunterSuite and _G.WowfHunterSuite.RefreshPeerStatusBanner then _G.WowfHunterSuite:RefreshPeerStatusBanner() end
     elseif msgType == "WAYPOINT" then
         ns.syncedPeers[shortSender] = ns.syncedPeers[shortSender] or ADDON_VER
         local mapID = tonumber(UnpackField(a1) or "0")

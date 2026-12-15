@@ -1,0 +1,6 @@
+<Bindings>
+    <Binding name="CLICK HunterCoopQuickMarkBtn:LeftButton" header="BINDING_HEADER_HUNTERCOOP" category="ADDONS"/>
+    <Binding name="CLICK HunterCoopKillMarkBtn:LeftButton" category="ADDONS"/>
+    <Binding name="CLICK HunterCoopCCMarkBtn:LeftButton" category="ADDONS"/>
+    <Binding name="CLICK HunterCoopTogglePanelBtn:LeftButton" category="ADDONS"/>
+</Bindings>

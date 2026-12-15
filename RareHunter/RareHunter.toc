@@ -2,10 +2,11 @@
 ## Title: RareHunter |cff00ff96稀有雷达|r
 ## Notes: 专为《魔兽世界：无限》双猎人定制：全图鉴3D导航、大地图标点、100码追踪雷达与双机共享
 ## Author: 郝漂亮 & 郝无聊 & Copilot
-## Version: 0.7.0
+## Version: 0.9.0
 ## SavedVariables: RareHunterDB
 
 Core.lua
+SuiteShell.lua
 HunterData.lua
 AlertFrame.lua
 PartySync.lua

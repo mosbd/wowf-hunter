@@ -1,0 +1,480 @@
+local _, ns = ...
+
+-- 猎人升级与满级综合装备评分权重（适配《无限》1.60：精确瞄准转化智力为攻强、宠物继承装备属性与暴击）
+local STAT_WEIGHTS = {
+    ITEM_MOD_DAMAGE_PER_SECOND_SHORT   = 5.5,
+    ITEM_MOD_AGILITY_SHORT             = 2.2,
+    ITEM_MOD_RANGED_ATTACK_POWER_SHORT = 1.0,
+    ITEM_MOD_ATTACK_POWER_SHORT        = 1.0,
+    ITEM_MOD_CRIT_RATING_SHORT         = 14.0,
+    ITEM_MOD_CRIT_RANGED_RATING_SHORT  = 14.0,
+    ITEM_MOD_HIT_RATING_SHORT          = 12.0,
+    ITEM_MOD_STAMINA_SHORT             = 0.85,
+    ITEM_MOD_INTELLECT_SHORT           = 0.65,
+    ITEM_MOD_SPIRIT_SHORT              = 0.20,
+    ITEM_MOD_STRENGTH_SHORT            = 0.15,
+}
+
+-- 猎人可穿戴护甲与武器白名单（过滤布甲、板甲、盾牌、魔杖、锤类，避免污染无关物品Tooltip）
+local HUNTER_ARMOR_SUBCLASS = {
+    [0] = true, -- 杂项(戒指/项链/饰品)
+    [1] = false, -- 布甲(不提示)
+    [2] = true, -- 皮甲
+    [3] = true, -- 锁甲(40级后猎人主甲)
+}
+
+local HUNTER_WEAPON_SUBCLASS = {
+    [0]  = true, -- 单手斧
+    [1]  = true, -- 双手斧
+    [2]  = true, -- 弓
+    [3]  = true, -- 枪械
+    [6]  = true, -- 长柄武器
+    [7]  = true, -- 单手剑
+    [8]  = true, -- 双手剑
+    [10] = true, -- 法杖
+    [13] = true, -- 拳套
+    [15] = true, -- 匕首
+    [18] = true, -- 弩
+}
+
+local EQUIP_LOC_TO_SLOTS = {}
+
+local function ResolveSlotIDs()
+    if next(EQUIP_LOC_TO_SLOTS) then
+        return
+    end
+    local function sid(slotName)
+        if GetInventorySlotInfo then
+            local ok, id = pcall(GetInventorySlotInfo, slotName)
+            if ok and id then return id end
+        end
+        return nil
+    end
+
+    EQUIP_LOC_TO_SLOTS = {
+        INVTYPE_HEAD           = { sid("HeadSlot") or 1 },
+        INVTYPE_NECK           = { sid("NeckSlot") or 2 },
+        INVTYPE_SHOULDER       = { sid("ShoulderSlot") or 3 },
+        INVTYPE_CHEST          = { sid("ChestSlot") or 5 },
+        INVTYPE_ROBE           = { sid("ChestSlot") or 5 },
+        INVTYPE_WAIST          = { sid("WaistSlot") or 6 },
+        INVTYPE_LEGS           = { sid("LegsSlot") or 7 },
+        INVTYPE_FEET           = { sid("FeetSlot") or 8 },
+        INVTYPE_WRIST          = { sid("WristSlot") or 9 },
+        INVTYPE_HAND           = { sid("HandsSlot") or 10 },
+        INVTYPE_FINGER         = { sid("Finger0Slot") or 11, sid("Finger1Slot") or 12 },
+        INVTYPE_TRINKET        = { sid("Trinket0Slot") or 13, sid("Trinket1Slot") or 14 },
+        INVTYPE_CLOAK          = { sid("BackSlot") or 15 },
+        INVTYPE_2HWEAPON       = { sid("MainHandSlot") or 16 },
+        INVTYPE_WEAPON         = { sid("MainHandSlot") or 16, sid("SecondaryHandSlot") or 17 },
+        INVTYPE_WEAPONMAINHAND = { sid("MainHandSlot") or 16 },
+        INVTYPE_WEAPONOFFHAND  = { sid("SecondaryHandSlot") or 17 },
+        INVTYPE_RANGED         = { sid("RangedSlot") or 18 },
+        INVTYPE_RANGEDRIGHT    = { sid("RangedSlot") or 18 },
+    }
+end
+
+local function NormalizeSlotCategory(equipLoc)
+    if equipLoc == "INVTYPE_ROBE" then
+        return "INVTYPE_CHEST"
+    elseif equipLoc == "INVTYPE_RANGEDRIGHT" then
+        return "INVTYPE_RANGED"
+    elseif equipLoc == "INVTYPE_WEAPONMAINHAND" or equipLoc == "INVTYPE_WEAPONOFFHAND" then
+        return "INVTYPE_WEAPON"
+    end
+    return equipLoc
+end
+
+local function GetItemBasicInfo(itemLink)
+    if not itemLink or ns.IsSecret(itemLink) then
+        return nil
+    end
+    local fn = (C_Item and C_Item.GetItemInfo) or GetItemInfo
+    if not fn then
+        return nil
+    end
+    local ok, _, _, quality, ilvl, _, _, _, _, equipLoc, _, _, classID, subClassID = pcall(fn, itemLink)
+    if not ok or not equipLoc or equipLoc == "" then
+        return nil
+    end
+    return quality, ilvl or 0, equipLoc, classID, subClassID
+end
+
+local function IsHunterRelevantGear(equipLoc, classID, subClassID)
+    if equipLoc == "INVTYPE_CLOAK" or equipLoc == "INVTYPE_NECK" or equipLoc == "INVTYPE_FINGER" or equipLoc == "INVTYPE_TRINKET" then
+        return true
+    end
+    if classID == 2 then -- Weapon
+        return HUNTER_WEAPON_SUBCLASS[subClassID or -1] == true
+    elseif classID == 4 then -- Armor
+        return HUNTER_ARMOR_SUBCLASS[subClassID or -1] == true
+    end
+    return false
+end
+
+-- 双路属性提取：优先 GetItemStats，缺失时回退解析 Tooltip 中文属性行（兼容《无限》新增自定义词条）
+local function EvaluateHunterItem(itemLink, tooltipLines)
+    local quality, ilvl, equipLoc, classID, subClassID = GetItemBasicInfo(itemLink)
+    if not equipLoc or not IsHunterRelevantGear(equipLoc, classID, subClassID) then
+        return nil
+    end
+    if quality and quality < 2 then
+        -- 普通白装/灰装不弹分装提示，保持清爽
+        return nil
+    end
+
+    local isRanged = (equipLoc == "INVTYPE_RANGED" or equipLoc == "INVTYPE_RANGEDRIGHT")
+    local isMeleeWeapon = (classID == 2 and not isRanged)
+    local score = 0
+    local dps = 0
+
+    local getStatsFn = (C_Item and C_Item.GetItemStats) or GetItemStats
+    if getStatsFn then
+        local ok, stats = pcall(getStatsFn, itemLink)
+        if ok and type(stats) == "table" and not ns.IsSecret(stats) then
+            for k, v in pairs(stats) do
+                if type(v) == "number" then
+                    if k == "ITEM_MOD_DAMAGE_PER_SECOND_SHORT" then
+                        dps = v
+                        -- 猎人远程武器秒伤权重极高；近战武器主要做属性杖，不把近战秒伤算进核心分以防误导
+                        if isRanged then
+                            score = score + v * 6.5
+                        end
+                    elseif STAT_WEIGHTS[k] then
+                        score = score + v * STAT_WEIGHTS[k]
+                    end
+                end
+            end
+        end
+    end
+
+    -- Tooltip 文本补充解析（针对绿字“装备：提高攻击强度 X 点”或《无限》新装备）
+    if tooltipLines and not ns.IsSecret(tooltipLines) then
+        local parsedFromStats = (score > 0)
+        for _, ln in ipairs(tooltipLines) do
+            local txt = ln and ln.leftText
+            if txt and not ns.IsSecret(txt) and type(txt) == "string" then
+                if dps == 0 then
+                    local mDps = txt:match("每秒伤害%s*([%d%.]+)")
+                    if mDps then
+                        dps = tonumber(mDps) or 0
+                        if isRanged then
+                            score = score + dps * 6.5
+                        end
+                    end
+                end
+                if not parsedFromStats then
+                    local agi = txt:match("%+(%d+)%s*敏捷")
+                    if agi then score = score + tonumber(agi) * 2.2 end
+                    local sta = txt:match("%+(%d+)%s*耐力")
+                    if sta then score = score + tonumber(sta) * 0.85 end
+                    local int = txt:match("%+(%d+)%s*智力")
+                    if int then score = score + tonumber(int) * 0.65 end
+                end
+                local greenAP = txt:match("攻击强度提高(%d+)") or txt:match("%+(%d+)%s*远程攻击强度") or txt:match("%+(%d+)%s*攻击强度")
+                if greenAP and not parsedFromStats then
+                    score = score + tonumber(greenAP) * 1.0
+                end
+            end
+        end
+    end
+
+    -- 兜底：若装备无常规绿白字（如特殊主动饰品），按装等估算基础值
+    if score <= 0.1 and ilvl > 0 then
+        score = ilvl * 0.8
+    end
+
+    if isMeleeWeapon and equipLoc == "INVTYPE_WEAPON" then
+        -- 单手武器仅占双手属性一半槽位
+        score = score
+    end
+
+    return {
+        cat = NormalizeSlotCategory(equipLoc),
+        equipLoc = equipLoc,
+        score = math.floor(score * 10 + 0.5) / 10,
+        dps = math.floor(dps * 10 + 0.5) / 10,
+        isRanged = isRanged,
+    }
+end
+
+ns.myGearScores = {}      -- [cat] = { score, dps }
+ns.partnerGearScores = {} -- [cat] = { score, dps }
+
+function ns:ScanMyEquippedGear()
+    ResolveSlotIDs()
+    wipe(self.myGearScores)
+
+    for rawLoc, slots in pairs(EQUIP_LOC_TO_SLOTS) do
+        local cat = NormalizeSlotCategory(rawLoc)
+        if not self.myGearScores[cat] then
+            local weakestScore = nil
+            local weakestDps = 0
+            for _, slotID in ipairs(slots) do
+                local link = GetInventoryItemLink and GetInventoryItemLink("player", slotID) or nil
+                if link and not ns.IsSecret(link) then
+                    local tipData = (C_TooltipInfo and C_TooltipInfo.GetInventoryItem) and C_TooltipInfo.GetInventoryItem("player", slotID) or nil
+                    local eval = EvaluateHunterItem(link, tipData and tipData.lines or nil)
+                    local sc = eval and eval.score or 0
+                    local dp = eval and eval.dps or 0
+                    if weakestScore == nil or sc < weakestScore then
+                        weakestScore = sc
+                        weakestDps = dp
+                    end
+                else
+                    weakestScore = 0
+                    weakestDps = 0
+                end
+            end
+            self.myGearScores[cat] = { score = weakestScore or 0, dps = weakestDps or 0 }
+        end
+    end
+
+    -- 若当前穿的是双持单手武器，计算双手主副手合计分供双手长柄/法杖公平对比
+    local mhLink = GetInventoryItemLink and GetInventoryItemLink("player", 16) or nil
+    local ohLink = GetInventoryItemLink and GetInventoryItemLink("player", 17) or nil
+    local mhEval = mhLink and EvaluateHunterItem(mhLink, nil) or nil
+    local ohEval = ohLink and EvaluateHunterItem(ohLink, nil) or nil
+    self.myGearScores["INVTYPE_2HWEAPON"] = {
+        score = (mhEval and mhEval.score or 0) + (ohEval and ohEval.score or 0),
+        dps = 0,
+    }
+end
+
+function ns:SerializeMyGearDigest()
+    self:ScanMyEquippedGear()
+    local parts = {}
+    for cat, v in pairs(self.myGearScores) do
+        local shortKey = cat:gsub("^INVTYPE_", "")
+        parts[#parts + 1] = string.format("%s:%.1f:%.1f", shortKey, v.score or 0, v.dps or 0)
+    end
+    return table.concat(parts, ",")
+end
+
+function ns:ApplyPartnerGearDigest(digest)
+    wipe(self.partnerGearScores)
+    if not digest or digest == "" then
+        return
+    end
+    for token in digest:gmatch("([^,]+)") do
+        local shortKey, scStr, dpsStr = strsplit(":", token)
+        if shortKey and scStr then
+            self.partnerGearScores["INVTYPE_" .. shortKey] = {
+                score = tonumber(scStr) or 0,
+                dps = tonumber(dpsStr) or 0,
+            }
+        end
+    end
+end
+
+local function FormatUpgradeLine(whoName, roleIcon, itemEval, curEntry)
+    if not curEntry then
+        return string.format("%s %s：|cff888892等待同步装备数据|r", roleIcon, whoName)
+    end
+    local diffScore = itemEval.score - (curEntry.score or 0)
+    if itemEval.isRanged and itemEval.dps > 0 then
+        local diffDps = itemEval.dps - (curEntry.dps or 0)
+        if diffDps >= 0.4 or diffScore >= 2.5 then
+            return string.format("%s %s：|cff5ce67e秒伤 %+.1f / 综合 %+.1f [优先拿!]|r", roleIcon, whoName, diffDps, diffScore), diffScore
+        elseif math.abs(diffDps) < 0.4 and math.abs(diffScore) < 2.0 then
+            return string.format("%s %s：|cffc8c8d0与当前弓枪相近 (%+.1f)|r", roleIcon, whoName, diffScore), diffScore
+        else
+            return string.format("%s %s：|cff8e8e96已穿更好 (秒伤 %.1f)|r", roleIcon, whoName, curEntry.dps or 0), diffScore
+        end
+    end
+
+    if diffScore >= 2.0 then
+        return string.format("%s %s：|cff5ce67e猎人评分 %+.1f [有提升!]|r", roleIcon, whoName, diffScore), diffScore
+    elseif diffScore > -1.5 then
+        return string.format("%s %s：|cffc8c8d0属性持平 (%+.1f)|r", roleIcon, whoName, diffScore), diffScore
+    else
+        return string.format("%s %s：|cff8e8e96已穿更好 (%+.1f)|r", roleIcon, whoName, diffScore), diffScore
+    end
+end
+
+function ns:ComputeLootVerdict(itemLink, tooltipLines)
+    local eval = EvaluateHunterItem(itemLink, tooltipLines)
+    if not eval then
+        return nil
+    end
+
+    local lookupCat = (eval.equipLoc == "INVTYPE_2HWEAPON") and "INVTYPE_2HWEAPON" or eval.cat
+    local myCur = self.myGearScores[lookupCat]
+    local pCur = self.partnerName and self.partnerGearScores[lookupCat] or nil
+
+    local myRole = self:GetMyRole()
+    local myIcon = (myRole == "sniper") and ns.ICONS.SPIDER or ns.ICONS.BEAR
+    local pRole = self.partnerRole or (myRole == "tank" and "sniper" or "tank")
+    local pIcon = (pRole == "sniper") and ns.ICONS.SPIDER or ns.ICONS.BEAR
+    local myShort = ns.ShortPlayerName(UnitName("player")) or "我"
+    local pShort = self.partnerName or (myRole == "tank" and "郝无聊" or "郝漂亮")
+
+    local myText, myDiff = FormatUpgradeLine(myShort .. "(我)", myIcon, eval, myCur)
+    local pText, pDiff = FormatUpgradeLine(pShort, pIcon, eval, pCur)
+    myDiff = myDiff or 0
+
+    local recSuffix = ""
+    local rollBadge = ""
+    if pCur and pDiff then
+        if myDiff >= 2.0 and myDiff > pDiff + 2.0 then
+            recSuffix = "  |cffffd100-> 推荐归你|r"
+            rollBadge = string.format("|cff5ce67e推荐你需求 (%+.1f)|r  |cff9a9aa4(%s %+.1f)|r", myDiff, pShort, pDiff)
+        elseif pDiff >= 2.0 and pDiff > myDiff + 2.0 then
+            recSuffix = "  |cff66ffbb-> 推荐让给" .. pShort .. "|r"
+            rollBadge = string.format("|cff66ccff推荐让给 %s (%+.1f)|r  |cff9a9aa4(你 %+.1f)|r", pShort, pDiff, myDiff)
+        elseif myDiff >= 2.0 and pDiff >= 2.0 then
+            recSuffix = "  |cffffd100-> 双人皆有提升|r"
+            rollBadge = string.format("|cffffd100双人皆提升：你 %+.1f / %s %+.1f|r", myDiff, pShort, pDiff)
+        else
+            rollBadge = "|cff9a9aa4双人皆无提升 · 贪婪卖店|r"
+        end
+    else
+        if myDiff >= 2.0 then
+            rollBadge = string.format("|cff5ce67e对你有提升 (%+.1f) · 建议需求|r", myDiff)
+        else
+            rollBadge = string.format("|cff9a9aa4对你无提升 (%+.1f) · 贪婪卖店|r", myDiff)
+        end
+    end
+
+    return {
+        eval = eval,
+        myText = myText,
+        pText = pText,
+        recSuffix = recSuffix,
+        rollBadge = rollBadge,
+    }
+end
+
+local function AttachRollFrameBadge(rollID, badgeText)
+    for i = 1, 8 do
+        local gf = _G["GroupLootFrame" .. i]
+        if gf and gf:IsShown() and gf.rollID == rollID then
+            if not gf._hcLootBadge then
+                local b = CreateFrame("Frame", nil, gf)
+                b:SetHeight(20)
+                b:SetPoint("BOTTOMLEFT", gf, "TOPLEFT", 4, 2)
+                b:SetPoint("BOTTOMRIGHT", gf, "TOPRIGHT", -4, 2)
+                local bg = b:CreateTexture(nil, "BACKGROUND")
+                bg:SetAllPoints(b)
+                bg:SetColorTexture(0.06, 0.07, 0.09, 0.92)
+                local line = b:CreateTexture(nil, "BORDER")
+                line:SetHeight(1)
+                line:SetPoint("BOTTOMLEFT", b, "BOTTOMLEFT", 0, 0)
+                line:SetPoint("BOTTOMRIGHT", b, "BOTTOMRIGHT", 0, 0)
+                line:SetColorTexture(0.85, 0.68, 0.20, 0.75)
+                local txt = b:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+                txt:SetPoint("CENTER", b, "CENTER", 0, 0)
+                ns.ApplySoftShadow(txt)
+                b.txt = txt
+                gf:HookScript("OnHide", function() b:Hide() end)
+                gf._hcLootBadge = b
+            end
+            gf._hcLootBadge.txt:SetText(badgeText)
+            gf._hcLootBadge:Show()
+            return true
+        end
+    end
+    return false
+end
+
+function ns:RunDebugLootTest()
+    local testLink = (GetInventoryItemLink and (GetInventoryItemLink("player", 18) or GetInventoryItemLink("player", 5) or GetInventoryItemLink("player", 16))) or nil
+    if testLink and not ns.IsSecret(testLink) then
+        local v = self:ComputeLootVerdict(testLink, nil)
+        if v then
+            self:Print(string.format("[分装模拟] %s -> %s", testLink, v.rollBadge))
+            if self.ShowBannerNotice then
+                self:ShowBannerNotice("分装建议模拟：" .. v.rollBadge, "info", 4.5, "Interface\\Icons\\INV_Misc_Coin_01")
+            end
+            return
+        end
+    end
+    if self.ShowBannerNotice then
+        self:ShowBannerNotice("分装建议模拟：|cff66ccff推荐让给 郝无聊 (+14.2)|r  |cff9a9aa4(你 +1.8)|r", "info", 4.5, "Interface\\Icons\\INV_Misc_Coin_01")
+    end
+end
+
+function ns:InitLootCompare()
+    self:ScanMyEquippedGear()
+
+    local eqFrame = CreateFrame("Frame")
+    eqFrame:RegisterEvent("PLAYER_EQUIPMENT_CHANGED")
+    eqFrame:RegisterEvent("START_LOOT_ROLL")
+    eqFrame:SetScript("OnEvent", function(_, event, arg1)
+        if event == "PLAYER_EQUIPMENT_CHANGED" then
+            C_Timer.After(0.5, function()
+                ns:ScanMyEquippedGear()
+                if ns.SendGearSync then
+                    ns:SendGearSync()
+                end
+            end)
+        elseif event == "START_LOOT_ROLL" then
+            if not (ns.db and ns.db.enabled and ns.db.lootCompare) then
+                return
+            end
+            local rollID = tonumber(arg1)
+            if not rollID or not GetLootRollItemLink then
+                return
+            end
+            C_Timer.After(0.15, function()
+                local ok, link = pcall(GetLootRollItemLink, rollID)
+                if not ok or not link or ns.IsSecret(link) then
+                    return
+                end
+                local tipLines = nil
+                if C_TooltipInfo and C_TooltipInfo.GetLootRollItem then
+                    local okT, tData = pcall(C_TooltipInfo.GetLootRollItem, rollID)
+                    if okT and tData and not ns.IsSecret(tData) then
+                        tipLines = tData.lines
+                    end
+                end
+                local verdict = ns:ComputeLootVerdict(link, tipLines)
+                if verdict then
+                    AttachRollFrameBadge(rollID, verdict.rollBadge)
+                    ns:Print(string.format("掉落分装建议：%s -> %s", link, verdict.rollBadge))
+                end
+            end)
+        end
+    end)
+
+    if TooltipDataProcessor and TooltipDataProcessor.AddTooltipPostCall and Enum and Enum.TooltipDataType and Enum.TooltipDataType.Item then
+        TooltipDataProcessor.AddTooltipPostCall(Enum.TooltipDataType.Item, function(tooltip, data)
+            if not (ns.db and ns.db.enabled and ns.db.lootCompare) then
+                return
+            end
+            if not tooltip or not data or ns.IsSecret(data) then
+                return
+            end
+            if tooltip ~= GameTooltip and tooltip ~= ItemRefTooltip then
+                return
+            end
+
+            local itemLink = nil
+            if tooltip.GetItem then
+                local ok, _, link = pcall(tooltip.GetItem, tooltip)
+                if ok and link and not ns.IsSecret(link) then
+                    itemLink = link
+                end
+            end
+            if not itemLink and data.hyperlink and not ns.IsSecret(data.hyperlink) then
+                itemLink = data.hyperlink
+            end
+            if not itemLink then
+                return
+            end
+
+            local verdict = ns:ComputeLootVerdict(itemLink, data.lines)
+            if not verdict then
+                return
+            end
+
+            tooltip:AddLine(" ")
+            tooltip:AddLine("|cffffd100[双猎分装比对]|r" .. verdict.recSuffix)
+            tooltip:AddLine(verdict.myText)
+            if ns.partnerName then
+                tooltip:AddLine(verdict.pText)
+            end
+            tooltip:Show()
+        end)
+    end
+end
