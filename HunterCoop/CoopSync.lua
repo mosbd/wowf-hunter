@@ -42,6 +42,21 @@ local function FitValue(msgType, prefix, value)
     return TruncateUtf8(value, math.max(0, MAX_ADDON_MESSAGE_BYTES - overhead))
 end
 
+local function IsAddonSendSuccess(sent)
+    if sent == nil then
+        return true
+    end
+    if sent == true or sent == false then
+        return sent
+    end
+    local resultEnum = Enum and Enum.SendAddonMessageResult
+    if resultEnum and resultEnum.Success ~= nil then
+        return sent == resultEnum.Success
+    end
+    return sent == 0
+end
+ns.IsAddonSendSuccess = IsAddonSendSuccess
+
 ns.partnerName = nil
 ns.partnerRole = nil
 ns.partnerVer = nil
@@ -106,7 +121,7 @@ local function SendMsg(msgType, payload)
         return false
     end
     local ok, sent = pcall(C_ChatInfo.SendAddonMessage, PREFIX, pkt, ch)
-    return ok and sent ~= false
+    return ok and IsAddonSendSuccess(sent)
 end
 
 local STATE_TO_CODE = { completed = "C", ready = "R", active = "A", missing = "M" }

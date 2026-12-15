@@ -26,7 +26,7 @@
 5. **首帧 `"未知目标"` (`UNKNOWNOBJECT`) 竞态**
    * 单位刚刷出或小地图软光标首帧探测常拿到 `"未知目标"`。严禁将其缓存入 `learnedRares` 或同步给队友；需用 `ns.IsUnknownName(name)` 拦截并延迟 `0.25s` 重试或回退查询 `MOB_DB[npcID]`。
 6. **插件通信 255 字节硬上限**
-   * `C_ChatInfo.SendAddonMessage` 单包超过 255 字节会被客户端静默丢弃。任何长度可变列表（如 `QSYNC` 任务摘要、`QLOG_ADD` 任务日志同步）的分片正文（PAYLOAD）必须控制在 `<= 200` 字节；协议头另计，完整帧仍不得超过 255 字节。`HunterCoop`/`RareHunter` 的发送函数会拒发超限完整帧并返回 `false`；`CoopSync` 的变长字段由 `FitValue` 按 UTF-8 字节边界截断，调用方不得再假定发送一定成功。
+   * `C_ChatInfo.SendAddonMessage` 单包超过 255 字节会被客户端静默丢弃。任何长度可变列表（如 `QSYNC` 任务摘要、`QLOG_ADD` 任务日志同步）的分片正文（PAYLOAD）必须控制在 `<= 200` 字节；协议头另计，完整帧仍不得超过 255 字节。现代 12.x API 返回数值 `Enum.SendAddonMessageResult`（`Success = 0`），不是布尔值；`HunterCoop`/`RareHunter` 的成功判定会与该枚举比较并兼容旧版布尔/nil 返回。`SendMsg`/`SendPacket` 会拒发超限完整帧并返回 `false`；`CoopSync` 的变长字段由 `FitValue` 按 UTF-8 字节边界截断，调用方不得再假定发送一定成功。
 
 ## 3. UI 布局与模板实测经验
 

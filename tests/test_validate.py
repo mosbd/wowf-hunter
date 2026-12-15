@@ -1,4 +1,5 @@
 import contextlib
+import codecs
 import io
 import json
 import shutil
@@ -8,6 +9,8 @@ import unittest
 from datetime import date
 from pathlib import Path
 from unittest import mock
+
+from lupa import LuaRuntime
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -45,6 +48,33 @@ class LuaSyntaxTests(unittest.TestCase):
             errors: list[str] = []
             validate.check_lua_syntax("probe.lua", source, errors)
             self.assertTrue(any(error.startswith("[LUA51]") for error in errors), errors)
+
+    def test_rejects_break_outside_a_loop_or_inside_a_nested_function(self):
+        for source in (
+            "break\n",
+            "while true do local function f() break end end\n",
+        ):
+            errors: list[str] = []
+            validate.check_lua_syntax("probe.lua", source, errors)
+            self.assertTrue(
+                any(error.startswith("[LUA51]") and "break outside" in error for error in errors),
+                errors,
+            )
+
+    def test_accepts_break_inside_loop_bodies(self):
+        for source in (
+            "while true do break end\n",
+            "for i = 1, 2 do if i == 1 then break end end\n",
+            "repeat break until true\n",
+        ):
+            errors: list[str] = []
+            validate.check_lua_syntax("probe.lua", source, errors)
+            self.assertEqual(errors, [], source)
+
+    def test_rejects_lua_54_local_attributes(self):
+        errors: list[str] = []
+        validate.check_lua_syntax("probe.lua", "local x <const> = 1\n", errors)
+        self.assertTrue(any("local attribute" in error for error in errors), errors)
 
 
 class ContractTests(unittest.TestCase):
@@ -89,12 +119,25 @@ class ContractTests(unittest.TestCase):
             validate.check_coop_data_contract(errors, root=temp)
             self.assertTrue(any("[CONTRACT]" in error and "tank" in error for error in errors), errors)
 
+    def test_quoted_keys_and_non_string_values_are_rejected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "HunterCoop").mkdir()
+            (root / "HunterCoop" / "CoopData.lua").write_text(
+                'ns.MOB_BRIEFS = { [1] = { grid = 3, ["badge"] = "invalid" } }\n',
+                encoding="utf-8",
+            )
+            errors: list[str] = []
+            validate.check_coop_data_contract(errors, root=temp)
+            self.assertTrue(any("grid must be a string literal" in error for error in errors), errors)
+            self.assertTrue(any("badge='invalid'" in error for error in errors), errors)
+
 
 class ProtocolGuardTests(unittest.TestCase):
     def test_coop_sends_are_bounded_and_report_failures(self):
         text = (REPO_ROOT / "HunterCoop" / "CoopSync.lua").read_text(encoding="utf-8")
         self.assertIn("if #pkt > MAX_ADDON_MESSAGE_BYTES then", text)
-        self.assertIn("return ok and sent ~= false", text)
+        self.assertIn("return ok and IsAddonSendSuccess(sent)", text)
         self.assertIn('FitValue("QNEW"', text)
         self.assertIn('FitValue("WP"', text)
         self.assertIn('FitValue("ALERT"', text)
@@ -103,7 +146,39 @@ class ProtocolGuardTests(unittest.TestCase):
     def test_rare_hunter_also_guards_the_byte_limit(self):
         text = (REPO_ROOT / "RareHunter" / "PartySync.lua").read_text(encoding="utf-8")
         self.assertIn("if #payload > MAX_ADDON_MESSAGE_BYTES then", text)
-        self.assertIn("return ok and sent ~= false", text)
+        self.assertIn("return ok and IsAddonSendSuccess(sent)", text)
+
+    @staticmethod
+    def _load_addon_namespace(relative_path: str):
+        lua = LuaRuntime(unpack_returned_tuples=True)
+        lua.execute(
+            "ns = {}\n"
+            "C_ChatInfo = { RegisterAddonMessagePrefix = function() end }\n"
+            "CreateFrame = function() return { RegisterEvent = function() end, "
+            "SetScript = function() end } end\n"
+        )
+        loader = lua.eval(
+            "function(path, ns) local fn = assert(loadfile(path)); fn(nil, ns) end"
+        )
+        loader(str(REPO_ROOT / relative_path), lua.globals().ns)
+        return lua, lua.globals().ns
+
+    def test_numeric_send_results_use_the_success_enum(self):
+        for relative_path in ("HunterCoop/CoopSync.lua", "RareHunter/PartySync.lua"):
+            lua, ns = self._load_addon_namespace(relative_path)
+            lua.execute("Enum = { SendAddonMessageResult = { Success = 0 } }")
+            self.assertTrue(ns.IsAddonSendSuccess(0), relative_path)
+            self.assertFalse(ns.IsAddonSendSuccess(1), relative_path)
+            self.assertFalse(ns.IsAddonSendSuccess(3), relative_path)
+
+    def test_legacy_boolean_and_nil_send_results_still_work(self):
+        for relative_path in ("HunterCoop/CoopSync.lua", "RareHunter/PartySync.lua"):
+            lua, ns = self._load_addon_namespace(relative_path)
+            lua.execute("Enum = nil")
+            self.assertTrue(ns.IsAddonSendSuccess(True), relative_path)
+            self.assertFalse(ns.IsAddonSendSuccess(False), relative_path)
+            self.assertTrue(ns.IsAddonSendSuccess(None), relative_path)
+            self.assertTrue(ns.IsAddonSendSuccess(0), relative_path)
 
 
 class KnowledgeGovernanceTests(unittest.TestCase):
@@ -159,6 +234,20 @@ class KnowledgeGovernanceTests(unittest.TestCase):
             )
             validate.check_markdown_links(errors, root=temp)
             self.assertTrue(any(error.startswith("[DOC-LINK]") for error in errors), errors)
+
+    def test_escaped_and_repository_root_relative_links_are_resolved(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "docs").mkdir()
+            (root / "docs" / "a_(b).md").write_text("# Parenthesized\n", encoding="utf-8")
+            (root / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
+            (root / "README.md").write_text(
+                "See [escaped](docs/a_\\(b\\).md) and [root](/AGENTS.md).\n",
+                encoding="utf-8",
+            )
+            errors: list[str] = []
+            validate.check_markdown_links(errors, root=temp)
+            self.assertEqual(errors, [])
 
     def test_changed_doc_requires_manifest_hash_refresh(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -220,6 +309,16 @@ class PrivacyTests(unittest.TestCase):
             hits = validate.find_privacy_violations(f"host={address}")
             self.assertTrue(any("IPv6 ULA" in desc for desc, _ in hits), address)
 
+    def test_ipv4_link_local_addresses_have_their_own_label(self):
+        address = ".".join(["169", "254", "1", "2"])
+        hits = validate.find_privacy_violations(f"host={address}")
+        self.assertTrue(any(desc == "IPv4 link-local address" for desc, _ in hits), hits)
+
+    def test_ipv6_prefixed_by_a_separator_colon_is_detected(self):
+        address = ":".join(["fd00", "", "1"])
+        hits = validate.find_privacy_violations(f"ip:{address}")
+        self.assertTrue(any("IPv6 ULA" in desc for desc, _ in hits), hits)
+
     def test_public_addresses_builds_and_web_paths_are_clean(self):
         for value in (
             "Build 1.60.1.71346",
@@ -251,6 +350,48 @@ class PrivacyTests(unittest.TestCase):
         pem_header = "-----BEGIN " + "RSA " + "PRIVATE KEY-----"
         for value in (*ssh_paths, wtf_path, pem_header):
             self.assertTrue(validate.find_privacy_violations(value), value)
+
+    def test_other_private_key_headers_are_detected(self):
+        headers = [
+            "-----BEGIN " + label + "PRIVATE KEY-----"
+            for label in ("DSA ", "ENCRYPTED ")
+        ]
+        headers.append("-----BEGIN " + "PGP " + "PRIVATE KEY BLOCK-----")
+        for value in headers:
+            self.assertTrue(validate.find_privacy_violations(value), value)
+
+    def test_public_key_paths_are_not_treated_as_private_keys(self):
+        public_key = "/".join(["~", ".ssh", "id_" + "ed25519" + ".pub"])
+        self.assertEqual(validate.find_privacy_violations(public_key), [])
+
+    def test_ssh_identity_option_paths_are_detected(self):
+        key_path = "/".join(["~", ".ssh", "deploy" + "_key"])
+        samples = [
+            "ss" + "h -i " + '"' + key_path + '"',
+            "Identity" + "File " + key_path,
+        ]
+        for value in samples:
+            hits = validate.find_privacy_violations(value)
+            self.assertTrue(any("identity-file" in desc for desc, _ in hits), (value, hits))
+        self.assertEqual(validate.find_privacy_violations("ss" + "h -i $sshKey"), [])
+        self.assertEqual(validate.find_privacy_violations("Identity" + "File <KEY_PATH>"), [])
+
+    def test_utf16_privacy_text_is_decoded_before_scanning(self):
+        text = "host=" + ".".join(["10", "0", "0", "2"])
+        for encoding, bom in (
+            ("utf-16-le", codecs.BOM_UTF16_LE),
+            ("utf-16-be", codecs.BOM_UTF16_BE),
+        ):
+            raw = bom + text.encode(encoding)
+            decoded = validate.decode_privacy_text(raw)
+            self.assertEqual(decoded, text)
+            hits = validate.find_privacy_violations(decoded)
+            self.assertTrue(any(desc == "RFC1918 private IPv4" for desc, _ in hits), encoding)
+
+    def test_unreliable_privacy_text_is_reported(self):
+        for raw in (b"\x80\x81", b"a\x00b\x00"):
+            with self.assertRaises(UnicodeError):
+                validate.decode_privacy_text(raw)
 
     def test_privacy_scan_failure_is_not_silently_ignored(self):
         errors: list[str] = []

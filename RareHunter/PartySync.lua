@@ -5,6 +5,21 @@ local PROTO_VER = "1"
 local ADDON_VER = "0.9.0" -- 必须与 RareHunter.toc 的 Version 一致（validate.py 强制）
 local MAX_ADDON_MESSAGE_BYTES = 255
 
+local function IsAddonSendSuccess(sent)
+    if sent == nil then
+        return true
+    end
+    if sent == true or sent == false then
+        return sent
+    end
+    local resultEnum = Enum and Enum.SendAddonMessageResult
+    if resultEnum and resultEnum.Success ~= nil then
+        return sent == resultEnum.Success
+    end
+    return sent == 0
+end
+ns.IsAddonSendSuccess = IsAddonSendSuccess
+
 ns.syncedPeers = {}
 
 if C_ChatInfo and C_ChatInfo.RegisterAddonMessagePrefix then
@@ -53,7 +68,7 @@ local function SendPacket(msgType, ...)
         return false
     end
     local ok, sent = pcall(C_ChatInfo.SendAddonMessage, PREFIX, payload, channel)
-    return ok and sent ~= false
+    return ok and IsAddonSendSuccess(sent)
 end
 
 function ns:SendSyncPing()

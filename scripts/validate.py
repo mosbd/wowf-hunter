@@ -21,6 +21,7 @@ Checks:
 """
 
 import argparse
+import codecs
 import hashlib
 import ipaddress
 import json
@@ -76,14 +77,25 @@ LUA51_UNSUPPORTED_NODE_TYPES = tuple(
     for name in LUA51_UNSUPPORTED_NODE_NAMES
     if lua_nodes is not None and hasattr(lua_nodes, name)
 )
+LUA51_LOOP_NODE_TYPES = tuple(
+    getattr(lua_nodes, name)
+    for name in ("While", "Repeat", "Fornum", "Forin")
+    if lua_nodes is not None and hasattr(lua_nodes, name)
+)
+LUA51_FUNCTION_NODE_TYPES = tuple(
+    getattr(lua_nodes, name)
+    for name in ("Function", "AnonymousFunction", "LocalFunction", "Method")
+    if lua_nodes is not None and hasattr(lua_nodes, name)
+)
 
 PRIVATE_IPV4_CANDIDATE = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?!\d|\.\d)")
 PRIVATE_IPV4_NETWORKS = tuple(
-    ipaddress.ip_network(network)
-    for network in (
-        "10." + "0.0.0/8",
-        "172." + "16.0.0/12",
-        "192." + "168.0.0/16",
+    (ipaddress.ip_network(network), label)
+    for network, label in (
+        ("10." + "0.0.0/8", "RFC1918 private IPv4"),
+        ("172." + "16.0.0/12", "RFC1918 private IPv4"),
+        ("192." + "168.0.0/16", "RFC1918 private IPv4"),
+        ("169." + "254.0.0/16", "IPv4 link-local address"),
     )
 )
 PRIVATE_IPV6_CANDIDATE = re.compile(r"(?i)(?<![0-9a-f:])[0-9a-f:]{2,}(?![0-9a-f:])")
@@ -94,7 +106,17 @@ _SSH_KEY_BASENAMES = ("id_" + "rsa", "id_" + "dsa", "id_" + "ecdsa", "id_" + "ed
 SSH_KEY_PATTERN = re.compile(
     r"(?i)(?<![A-Za-z0-9_-])(?:"
     + "|".join(_SSH_KEY_BASENAMES)
-    + r")(?:_[A-Za-z0-9_-]+)?(?:\.pub)?(?![A-Za-z0-9_-])"
+    + r")(?:_[A-Za-z0-9_-]+)?(?![A-Za-z0-9_-]|\.pub(?![A-Za-z0-9_-]))"
+)
+SSH_IDENTITY_PATTERN = re.compile(
+    r"""(?ix)
+    (?:
+        \bssh\b[^\n]*?\s-i\s+
+        |
+        ^[ \t]*IdentityFile[ \t]+
+    )
+    (?:"([^"\n]+)"|'([^'\n]+)'|([^\s\n]+))
+    """
 )
 PRIVACY_TEXT_PATTERNS = [
     (
@@ -103,11 +125,11 @@ PRIVACY_TEXT_PATTERNS = [
         ),
         "user-home path (possible system username)",
     ),
-    (SSH_KEY_PATTERN, "SSH key filename/path"),
+    (SSH_KEY_PATTERN, "SSH private key filename/path"),
     (re.compile(r"(?i)WTF[\\/]+Account[\\/]+[^\s`\"'<>]+"), "Battle.net WTF Account path"),
     (
-        re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
-        "PEM private key material",
+        re.compile(r"-----BEGIN (?:RSA |DSA |EC |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY(?: BLOCK)?-----"),
+        "private key material",
     ),
 ]
 
@@ -142,12 +164,45 @@ def check_lua_syntax(path: str, text: str, errors: list[str]) -> None:
                 f"[LUA51] {path}:{getattr(node, 'line', '?')} uses Lua >5.1 syntax: "
                 f"{type(node).__name__}"
             )
+        if isinstance(node, lua_nodes.Name) and getattr(node, "attribute", None) is not None:
+            errors.append(
+                f"[LUA51] {path}:{getattr(node, 'line', '?')} uses a Lua 5.4 local attribute"
+            )
+    _check_lua51_break_scopes(tree, path, errors)
 
 
 def _lua_string(value: object) -> str:
     if isinstance(value, bytes):
         return value.decode("utf-8", errors="replace")
     return str(value)
+
+
+def _lua_child_nodes(node: object):
+    for value in vars(node).values():
+        if isinstance(value, lua_nodes.Node):
+            yield value
+        elif isinstance(value, list):
+            for item in value:
+                if isinstance(item, lua_nodes.Node):
+                    yield item
+
+
+def _check_lua51_break_scopes(
+    node: object, path: str, errors: list[str], loop_depth: int = 0
+) -> None:
+    if isinstance(node, lua_nodes.Break):
+        if loop_depth <= 0:
+            errors.append(
+                f"[LUA51] {path}:{getattr(node, 'line', '?')} break outside a loop"
+            )
+        return
+    next_depth = loop_depth
+    if isinstance(node, LUA51_LOOP_NODE_TYPES):
+        next_depth += 1
+    if isinstance(node, LUA51_FUNCTION_NODE_TYPES):
+        next_depth = 0
+    for child in _lua_child_nodes(node):
+        _check_lua51_break_scopes(child, path, errors, next_depth)
 
 
 def check_version_consistency(errors: list[str], root: str | None = None) -> None:
@@ -194,14 +249,23 @@ def check_coop_data_contract(errors: list[str], root: str | None = None) -> None
     except Exception:
         return  # check_lua_syntax reports the parse failure
 
+    governed_fields = set(ACTION_FIELD_LIMITS) | set(ENUM_FIELD_VALUES)
     for node in lua_ast.walk(tree):
-        if not (
-            isinstance(node, lua_nodes.Field)
-            and isinstance(node.key, lua_nodes.Name)
-            and isinstance(node.value, lua_nodes.String)
-        ):
+        if not isinstance(node, lua_nodes.Field):
             continue
-        key = node.key.id
+        if isinstance(node.key, lua_nodes.Name):
+            key = node.key.id
+        elif isinstance(node.key, lua_nodes.String):
+            key = _lua_string(node.key.s)
+        else:
+            continue
+        if key not in governed_fields:
+            continue
+        if not isinstance(node.value, lua_nodes.String):
+            errors.append(
+                f"[CONTRACT] {rel}:{node.line} {key} must be a string literal"
+            )
+            continue
         value = _lua_string(node.value.s)
         limit = ACTION_FIELD_LIMITS.get(key)
         if limit is not None and len(value) > limit:
@@ -408,12 +472,20 @@ def check_markdown_links(errors: list[str], root: str | None = None) -> None:
         text = re.sub(r"`[^`\n]+`", "", text)
         for raw_target in _iter_markdown_link_targets(text):
             target = raw_target.strip()
-            if not target or target.startswith(("#", "http://", "https://", "mailto:", "tel:", "data:")):
+            if not target or target.startswith(
+                ("#", "//", "http://", "https://", "mailto:", "tel:", "data:")
+            ):
                 continue
-            file_part = unquote(target.split("#", 1)[0].split("?", 1)[0])
+            unescaped_target = re.sub(
+                r"""\\([!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~])""", r"\1", target
+            )
+            file_part = unquote(unescaped_target.split("#", 1)[0].split("?", 1)[0])
             if not file_part:
                 continue
-            destination = (source.parent / file_part).resolve()
+            if file_part.startswith("/"):
+                destination = (repo_root / file_part.lstrip("/")).resolve()
+            else:
+                destination = (source.parent / file_part).resolve()
             try:
                 destination.relative_to(repo_root)
             except ValueError:
@@ -457,6 +529,32 @@ def check_knowledge_governance(
     check_knowledge_manifest(errors, actual_docs, repo_root, today)
 
 
+def _is_concrete_ssh_identity(identity: str) -> bool:
+    value = identity.strip().rstrip("\"'`),.;")
+    if not value or "<" in value or ">" in value:
+        return False
+    if value.lower().endswith(".pub"):
+        return False
+    if value.startswith(("$", "%")) and "/" not in value and "\\" not in value:
+        return False
+    return True
+
+
+def decode_privacy_text(raw: bytes) -> str:
+    for bom, encoding in (
+        (codecs.BOM_UTF32_LE, "utf-32-le"),
+        (codecs.BOM_UTF32_BE, "utf-32-be"),
+        (codecs.BOM_UTF8, "utf-8"),
+        (codecs.BOM_UTF16_LE, "utf-16-le"),
+        (codecs.BOM_UTF16_BE, "utf-16-be"),
+    ):
+        if raw.startswith(bom):
+            return raw[len(bom) :].decode(encoding)
+    if b"\x00" in raw:
+        raise UnicodeError("contains NUL bytes and no supported UTF-16/UTF-32 BOM")
+    return raw.decode("utf-8")
+
+
 def find_privacy_violations(text: str) -> list[tuple[str, str]]:
     violations: list[tuple[str, str]] = []
     for match in PRIVATE_IPV4_CANDIDATE.finditer(text):
@@ -468,12 +566,19 @@ def find_privacy_violations(text: str) -> list[tuple[str, str]]:
             address = ipaddress.IPv4Address(".".join(str(octet) for octet in octets))
         except ValueError:
             continue
-        if any(address in network for network in PRIVATE_IPV4_NETWORKS):
-            violations.append(("RFC1918 private IPv4", candidate))
+        for network, label in PRIVATE_IPV4_NETWORKS:
+            if address in network:
+                violations.append((label, candidate))
+                break
     for match in PRIVATE_IPV6_CANDIDATE.finditer(text):
         candidate = match.group(0)
         address = None
-        for value in (candidate, candidate.rstrip(":")):
+        for value in (
+            candidate,
+            candidate.rstrip(":"),
+            candidate.lstrip(":"),
+            candidate.strip(":"),
+        ):
             try:
                 parsed = ipaddress.ip_address(value)
             except ValueError:
@@ -486,6 +591,10 @@ def find_privacy_violations(text: str) -> list[tuple[str, str]]:
     for pattern, description in PRIVACY_TEXT_PATTERNS:
         for match in pattern.finditer(text):
             violations.append((description, match.group(0).strip()))
+    for match in SSH_IDENTITY_PATTERN.finditer(text):
+        identity = next((group for group in match.groups() if group), "")
+        if _is_concrete_ssh_identity(identity):
+            violations.append(("SSH identity-file path", match.group(0).strip()))
     return violations
 
 
@@ -517,9 +626,14 @@ def check_privacy_hygiene(errors: list[str], root: str | None = None) -> None:
             continue
         try:
             with open(full, "rb") as f:
-                content = f.read().decode("utf-8", errors="replace")
+                raw_content = f.read()
         except OSError as exc:
             errors.append(f"[PRIVACY-SCAN] cannot read {rel}: {exc}")
+            continue
+        try:
+            content = decode_privacy_text(raw_content)
+        except UnicodeError as exc:
+            errors.append(f"[PRIVACY-SCAN] cannot decode {rel} reliably: {exc}")
             continue
         for description, evidence in find_privacy_violations(content):
             errors.append(f"[PRIVACY] {rel} contains {description}: '{evidence}'")
