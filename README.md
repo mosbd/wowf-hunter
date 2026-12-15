@@ -54,4 +54,4 @@ python -m unittest discover -s tests -v
 python scripts/validate.py --sync-from RareHunter
 ```
 
-仓库的 GitHub Actions 会在 push 和 PR 上执行同样的校验。
+仓库的 GitHub Actions 会在 `main` 的 push 与所有 PR 上执行同样的校验；`main` 的分支保护把该检查设为必需。

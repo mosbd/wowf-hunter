@@ -30,7 +30,7 @@ import shutil
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
@@ -48,6 +48,8 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ADDON_DIRS = ["RareHunter", "HunterCoop"]
 AGENTS_MAX_LINES = 95
 KNOWLEDGE_MANIFEST = "docs/knowledge-manifest.json"
+KNOWLEDGE_MAX_AGE_DAYS = 180
+KNOWLEDGE_TIMEZONE = timezone(timedelta(hours=8))
 ADDON_VERSION_SOURCES = [
     ("HunterCoop", "HunterCoop/HunterCoop.toc", "HunterCoop/CoopSync.lua"),
     ("RareHunter", "RareHunter/RareHunter.toc", "RareHunter/PartySync.lua"),
@@ -58,8 +60,24 @@ ENUM_FIELD_VALUES = {
     "kind": {"jump", "quest", "tame"},
     "grid": {"4x3", "3x2"},
 }
+LUA51_UNSUPPORTED_NODE_NAMES = (
+    "FloorDivOp",
+    "BAndOp",
+    "BOrOp",
+    "BXorOp",
+    "BShiftLOp",
+    "BShiftROp",
+    "UBNotOp",
+    "Goto",
+    "Label",
+)
+LUA51_UNSUPPORTED_NODE_TYPES = tuple(
+    getattr(lua_nodes, name)
+    for name in LUA51_UNSUPPORTED_NODE_NAMES
+    if lua_nodes is not None and hasattr(lua_nodes, name)
+)
 
-PRIVATE_IPV4_CANDIDATE = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])")
+PRIVATE_IPV4_CANDIDATE = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?!\d|\.\d)")
 PRIVATE_IPV4_NETWORKS = tuple(
     ipaddress.ip_network(network)
     for network in (
@@ -68,6 +86,16 @@ PRIVATE_IPV4_NETWORKS = tuple(
         "192." + "168.0.0/16",
     )
 )
+PRIVATE_IPV6_CANDIDATE = re.compile(r"(?i)(?<![0-9a-f:])[0-9a-f:]{2,}(?![0-9a-f:])")
+PRIVATE_IPV6_NETWORKS = tuple(
+    ipaddress.ip_network(network) for network in ("fc" + "00::/7", "fe" + "80::/10")
+)
+_SSH_KEY_BASENAMES = ("id_" + "rsa", "id_" + "dsa", "id_" + "ecdsa", "id_" + "ed25519")
+SSH_KEY_PATTERN = re.compile(
+    r"(?i)(?<![A-Za-z0-9_-])(?:"
+    + "|".join(_SSH_KEY_BASENAMES)
+    + r")(?:_[A-Za-z0-9_-]+)?(?:\.pub)?(?![A-Za-z0-9_-])"
+)
 PRIVACY_TEXT_PATTERNS = [
     (
         re.compile(
@@ -75,12 +103,7 @@ PRIVACY_TEXT_PATTERNS = [
         ),
         "user-home path (possible system username)",
     ),
-    (
-        re.compile(
-            r"(?i)(?:^|[\s`\"'(=])[^\s`\"'()<>]*[\\/](?:id_rsa|id_dsa|id_ecdsa|id_ed25519)(?:_sk)?(?:\.pub)?(?=$|[\s`\"'(),.;])"
-        ),
-        "SSH private key path",
-    ),
+    (SSH_KEY_PATTERN, "SSH key filename/path"),
     (re.compile(r"(?i)WTF[\\/]+Account[\\/]+[^\s`\"'<>]+"), "Battle.net WTF Account path"),
     (
         re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
@@ -113,6 +136,11 @@ def check_lua_syntax(path: str, text: str, errors: list[str]) -> None:
         if is_name or is_string:
             errors.append(
                 f"[ENGINE-16001] {path}:{getattr(node, 'line', '?')} forbidden event {forbidden}"
+            )
+        if isinstance(node, LUA51_UNSUPPORTED_NODE_TYPES):
+            errors.append(
+                f"[LUA51] {path}:{getattr(node, 'line', '?')} uses Lua >5.1 syntax: "
+                f"{type(node).__name__}"
             )
 
 
@@ -199,6 +227,13 @@ def _discover_docs(repo_root: str) -> list[str]:
     return sorted(found)
 
 
+def _doc_content_hash(path: str) -> str:
+    # Path.read_text performs universal-newline translation, keeping hashes stable
+    # between the Windows checkout and the Linux CI runner.
+    text = Path(path).read_text(encoding="utf-8")
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 def check_knowledge_manifest(
     errors: list[str],
     actual_docs: list[str],
@@ -219,13 +254,19 @@ def check_knowledge_manifest(
     max_age_days = manifest.get("max_age_days")
     if not isinstance(max_age_days, int) or isinstance(max_age_days, bool) or max_age_days <= 0:
         errors.append("[KNOWLEDGE-MANIFEST] max_age_days must be a positive integer")
-        max_age_days = 180
+        max_age_days = KNOWLEDGE_MAX_AGE_DAYS
+    elif max_age_days > KNOWLEDGE_MAX_AGE_DAYS:
+        errors.append(
+            f"[KNOWLEDGE-MANIFEST] max_age_days={max_age_days} exceeds the repository "
+            f"limit {KNOWLEDGE_MAX_AGE_DAYS}"
+        )
+        max_age_days = KNOWLEDGE_MAX_AGE_DAYS
     entries = manifest.get("documents")
     if not isinstance(entries, list):
         errors.append("[KNOWLEDGE-MANIFEST] documents must be a list")
         return
 
-    current_day = today or date.today()
+    current_day = today or datetime.now(KNOWLEDGE_TIMEZONE).date()
     seen: set[str] = set()
     for index, entry in enumerate(entries):
         if not isinstance(entry, dict):
@@ -240,6 +281,23 @@ def check_knowledge_manifest(
         seen.add(rel_doc)
         if rel_doc not in actual_docs:
             errors.append(f"[KNOWLEDGE-MANIFEST] entry points to unknown doc '{rel_doc}'")
+
+        expected_hash = entry.get("content_sha256")
+        if not isinstance(expected_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_hash):
+            errors.append(
+                f"[KNOWLEDGE-MANIFEST] '{rel_doc}' content_sha256 must be a lowercase SHA-256"
+            )
+        elif rel_doc in actual_docs:
+            try:
+                actual_hash = _doc_content_hash(os.path.join(repo_root, *rel_doc.split("/")))
+            except OSError as exc:
+                errors.append(f"[KNOWLEDGE-MANIFEST] cannot hash '{rel_doc}': {exc}")
+            else:
+                if actual_hash != expected_hash:
+                    errors.append(
+                        f"[KNOWLEDGE-HASH] '{rel_doc}' changed without refreshing "
+                        "content_sha256 in the manifest"
+                    )
 
         owner = entry.get("owner")
         if not isinstance(owner, str) or not owner.strip():
@@ -303,22 +361,53 @@ def check_knowledge_manifest(
         errors.append(f"[KNOWLEDGE-MANIFEST] missing metadata entry for '{rel_doc}'")
 
 
+def _iter_markdown_link_targets(text: str):
+    inline_start = re.compile(r"!?\[[^\]\n]*\]\(")
+    for match in inline_start.finditer(text):
+        i = match.end()
+        if i >= len(text):
+            continue
+        if text[i] == "<":
+            end = text.find(">", i + 1)
+            if end != -1:
+                yield text[i + 1 : end]
+                continue
+        start = i
+        depth = 1
+        while i < len(text) and text[i] not in "\r\n":
+            char = text[i]
+            if char == "\\":
+                i += 2
+                continue
+            if char == "(":
+                depth += 1
+            elif char == ")":
+                depth -= 1
+                if depth == 0:
+                    raw_target = text[start:i].strip()
+                    if raw_target:
+                        yield raw_target.split()[0]
+                    break
+            i += 1
+    reference_re = re.compile(
+        r"(?m)^[ \t]{0,3}\[[^\]\n]+\]:[ \t]*(?:<([^>\n]+)>|(\S+))"
+    )
+    for match in reference_re.finditer(text):
+        yield match.group(1) or match.group(2)
+
+
 def check_markdown_links(errors: list[str], root: str | None = None) -> None:
     repo_root = Path(REPO_ROOT if root is None else root).resolve()
     sources = [repo_root / "AGENTS.md", repo_root / "README.md"]
     sources.extend(repo_root / rel for rel in _discover_docs(str(repo_root)))
-    link_re = re.compile(r"!?\[[^\]\n]+\]\(([^)\n]+)\)")
     for source in sources:
         if not source.is_file():
             continue
         text = source.read_text(encoding="utf-8")
         text = re.sub(r"```.*?```", "", text, flags=re.DOTALL)
         text = re.sub(r"`[^`\n]+`", "", text)
-        for match in link_re.finditer(text):
-            raw_target = match.group(1).strip()
-            if raw_target.startswith("<") and raw_target.endswith(">"):
-                raw_target = raw_target[1:-1]
-            target = raw_target.split()[0] if raw_target else ""
+        for raw_target in _iter_markdown_link_targets(text):
+            target = raw_target.strip()
             if not target or target.startswith(("#", "http://", "https://", "mailto:", "tel:", "data:")):
                 continue
             file_part = unquote(target.split("#", 1)[0].split("?", 1)[0])
@@ -373,11 +462,27 @@ def find_privacy_violations(text: str) -> list[tuple[str, str]]:
     for match in PRIVATE_IPV4_CANDIDATE.finditer(text):
         candidate = match.group(0)
         try:
-            address = ipaddress.ip_address(candidate)
+            octets = [int(part, 10) for part in candidate.split(".")]
+            if any(octet > 255 for octet in octets):
+                continue
+            address = ipaddress.IPv4Address(".".join(str(octet) for octet in octets))
         except ValueError:
             continue
         if any(address in network for network in PRIVATE_IPV4_NETWORKS):
             violations.append(("RFC1918 private IPv4", candidate))
+    for match in PRIVATE_IPV6_CANDIDATE.finditer(text):
+        candidate = match.group(0)
+        address = None
+        for value in (candidate, candidate.rstrip(":")):
+            try:
+                parsed = ipaddress.ip_address(value)
+            except ValueError:
+                continue
+            if isinstance(parsed, ipaddress.IPv6Address):
+                address = parsed
+                break
+        if address is not None and any(address in network for network in PRIVATE_IPV6_NETWORKS):
+            violations.append(("IPv6 ULA/link-local address", candidate))
     for pattern, description in PRIVACY_TEXT_PATTERNS:
         for match in pattern.finditer(text):
             violations.append((description, match.group(0).strip()))

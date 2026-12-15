@@ -1,5 +1,7 @@
 import contextlib
 import io
+import json
+import shutil
 import sys
 import tempfile
 import unittest
@@ -33,6 +35,16 @@ class LuaSyntaxTests(unittest.TestCase):
             "probe.lua", 'local event = "COMBAT_LOG_EVENT_UNFILTERED"\n', errors
         )
         self.assertTrue(any(error.startswith("[ENGINE-16001]") for error in errors), errors)
+
+    def test_rejects_lua_53_only_syntax(self):
+        for source in (
+            "local x = 7 // 2\n",
+            "local x = 7 & 2\n",
+            "for i = 1, 2 do goto continue end\n",
+        ):
+            errors: list[str] = []
+            validate.check_lua_syntax("probe.lua", source, errors)
+            self.assertTrue(any(error.startswith("[LUA51]") for error in errors), errors)
 
 
 class ContractTests(unittest.TestCase):
@@ -127,13 +139,86 @@ class KnowledgeGovernanceTests(unittest.TestCase):
             validate.check_markdown_links(errors, root=temp)
             self.assertTrue(any(error.startswith("[DOC-LINK]") for error in errors), errors)
 
+    def test_reference_angle_and_parenthesized_links_are_checked(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "docs").mkdir()
+            (root / "docs" / "a b.md").write_text("# Spaced\n", encoding="utf-8")
+            (root / "docs" / "a_(b).md").write_text("# Parenthesized\n", encoding="utf-8")
+            (root / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
+            (root / "README.md").write_text(
+                "See [guide][g], [angle](<docs/a b.md>), [paren](docs/a_(b).md).\n\n"
+                "[g]: <docs/a b.md>\n",
+                encoding="utf-8",
+            )
+            errors: list[str] = []
+            validate.check_markdown_links(errors, root=temp)
+            self.assertEqual(errors, [])
+            (root / "README.md").write_text(
+                "See [missing][g].\n\n[g]: docs/missing.md\n", encoding="utf-8"
+            )
+            validate.check_markdown_links(errors, root=temp)
+            self.assertTrue(any(error.startswith("[DOC-LINK]") for error in errors), errors)
+
+    def test_changed_doc_requires_manifest_hash_refresh(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            shutil.copytree(REPO_ROOT / "docs", root / "docs")
+            with (root / "docs" / "product-vision.md").open("a", encoding="utf-8") as f:
+                f.write("\nnew unreviewed text\n")
+            errors: list[str] = []
+            validate.check_knowledge_manifest(
+                errors,
+                validate._discover_docs(temp),
+                temp,
+                today=date(2026, 12, 15),
+            )
+            self.assertTrue(any(error.startswith("[KNOWLEDGE-HASH]") for error in errors), errors)
+
+    def test_manifest_cannot_exceed_freshness_limit(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            shutil.copytree(REPO_ROOT / "docs", root / "docs")
+            manifest_path = root / "docs" / "knowledge-manifest.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["max_age_days"] = 999
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            errors: list[str] = []
+            validate.check_knowledge_manifest(
+                errors,
+                validate._discover_docs(temp),
+                temp,
+                today=date(2026, 12, 15),
+            )
+            self.assertTrue(any("exceeds" in error for error in errors), errors)
+
 
 class PrivacyTests(unittest.TestCase):
     def test_all_rfc1918_ranges_are_detected(self):
-        for octets in (["10", "0", "0", "2"], ["172", "16", "0", "2"], ["192", "168", "1", "2"]):
+        for octets in (
+            ["10", "0", "0", "2"],
+            ["172", "16", "0", "2"],
+            ["192", "168", "1", "2"],
+        ):
             address = ".".join(octets)
             hits = validate.find_privacy_violations(f"host={address}")
             self.assertTrue(any(desc == "RFC1918 private IPv4" for desc, _ in hits), address)
+
+    def test_private_ipv4_followed_by_a_period_is_detected(self):
+        address = ".".join(["192", "168", "1", "10"])
+        hits = validate.find_privacy_violations(f"host={address}.")
+        self.assertTrue(any(desc == "RFC1918 private IPv4" for desc, _ in hits), hits)
+
+    def test_leading_zero_ipv4_octets_are_detected(self):
+        address = ".".join(["192", "168", "001", "010"])
+        hits = validate.find_privacy_violations(f"host={address}")
+        self.assertTrue(any(desc == "RFC1918 private IPv4" for desc, _ in hits), hits)
+
+    def test_ipv6_private_ranges_are_detected(self):
+        for parts in (["fd00", "", "1"], ["fe80", "", "1"]):
+            address = ":".join(parts)
+            hits = validate.find_privacy_violations(f"host={address}")
+            self.assertTrue(any("IPv6 ULA" in desc for desc, _ in hits), address)
 
     def test_public_addresses_builds_and_web_paths_are_clean(self):
         for value in (
@@ -155,10 +240,16 @@ class PrivacyTests(unittest.TestCase):
             self.assertTrue(any("user-home" in desc for desc, _ in hits), path)
 
     def test_ssh_wtf_and_pem_patterns_are_detected(self):
-        ssh_path = "/".join([".ssh", "id_" + "ed25519"])
+        ssh_key = "id_" + "ed25519"
+        ssh_paths = [
+            "/".join([".ssh", ssh_key]),
+            "id_" + "rsa" + "_work",
+            ssh_key + "_github",
+            "/".join([".ssh", "id_" + "rsa" + "_deploy"]),
+        ]
         wtf_path = chr(92).join(["WTF", "Account", "123#1"])
         pem_header = "-----BEGIN " + "RSA " + "PRIVATE KEY-----"
-        for value in (ssh_path, wtf_path, pem_header):
+        for value in (*ssh_paths, wtf_path, pem_header):
             self.assertTrue(validate.find_privacy_violations(value), value)
 
     def test_privacy_scan_failure_is_not_silently_ignored(self):
