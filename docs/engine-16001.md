@@ -34,4 +34,4 @@
 2. **避免使用 `UIPanelScrollFrameTemplate`**：在 `16001` 中滚动区域与滚动条轨道存在错位，统一使用虚拟滚动行池（`rowPool`）+ `minimal-scrollbar-small-*` 细滚动条。
 3. **安全动作按钮脱战延迟更新**：`RareHunter` 索敌横幅采用普通 `Frame` 视觉层 + `SecureActionButtonTemplate` 点击层分离设计；`InCombatLockdown()` 为真时严禁调用 `SetAttribute`、`Show/Hide` 或 `SetPoint`，挂起至 `PLAYER_REGEN_ENABLED` 执行。
 4. **左栏防碰撞锚点**：列表行或左侧导航项同时包含左文字与右计数角标时，左文字必须同时设置 `SetPoint("LEFT", ...)`、`SetPoint("RIGHT", badge, "LEFT", -6, 0)` 与 `SetWordWrap(false)`，物理杜绝文字长短变化引起重叠。
-5. **无依赖双插件加载序**：客户端按目录字母序加载插件（`HunterCoop` 先于 `RareHunter`），且玩家可能单独启用其一。因此 `SuiteShell.lua` 在两个目录各保留一份完全相同的幂等副本（通过 `_shellVer` 保证全局只初始化一次），可用 `python scripts/validate.py --sync` 一键同步。
+5. **无依赖双插件加载序**：客户端按目录字母序加载插件（`HunterCoop` 先于 `RareHunter`），且玩家可能单独启用其一。因此 `SuiteShell.lua` 在两个目录各保留一份完全相同的幂等副本（通过 `_shellVer` 保证全局只初始化一次）；确认权威源后，用 `python scripts/validate.py --sync-from RareHunter` 或 `--sync-from HunterCoop` 显式同步，不再提供隐式覆盖开关。

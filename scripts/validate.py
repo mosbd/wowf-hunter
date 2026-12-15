@@ -20,6 +20,7 @@ Checks:
   8. Privacy hygiene: private LAN IPv4, user-home paths, SSH key paths, private keys and WTF IDs
 """
 
+import argparse
 import hashlib
 import ipaddress
 import json
@@ -419,8 +420,39 @@ def check_privacy_hygiene(errors: list[str], root: str | None = None) -> None:
             errors.append(f"[PRIVACY] {rel} contains {description}: '{evidence}'")
 
 
-def main() -> int:
-    sync_mode = "--sync" in sys.argv[1:]
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Validate the wowf-hunter repository.")
+    parser.add_argument(
+        "--sync-from",
+        choices=ADDON_DIRS,
+        help="explicitly copy this addon's SuiteShell.lua to the other addon before validating",
+    )
+    parser.add_argument("--sync", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args(argv)
+    if args.sync:
+        parser.error(
+            "--sync was removed because it could silently overwrite the other copy; "
+            "use --sync-from RareHunter or --sync-from HunterCoop"
+        )
+    return args
+
+
+def sync_mirror(source_addon: str, root: str | None = None) -> str:
+    """Copy SuiteShell only from an explicitly named source addon."""
+    if source_addon not in ADDON_DIRS:
+        raise ValueError(f"unknown source addon: {source_addon}")
+    repo_root = REPO_ROOT if root is None else root
+    target_addon = ADDON_DIRS[1] if source_addon == ADDON_DIRS[0] else ADDON_DIRS[0]
+    source = os.path.join(repo_root, source_addon, "SuiteShell.lua")
+    target = os.path.join(repo_root, target_addon, "SuiteShell.lua")
+    if not os.path.isfile(source):
+        raise FileNotFoundError(source)
+    shutil.copyfile(source, target)
+    return target
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
     errors: list[str] = []
     checked = 0
     if lua_ast is None:
@@ -431,15 +463,20 @@ def main() -> int:
 
     shell_a = os.path.join(REPO_ROOT, "RareHunter", "SuiteShell.lua")
     shell_b = os.path.join(REPO_ROOT, "HunterCoop", "SuiteShell.lua")
-    if sync_mode and os.path.isfile(shell_a):
-        shutil.copyfile(shell_a, shell_b)
+    if args.sync_from:
+        try:
+            target = sync_mirror(args.sync_from)
+            print(f"Synced SuiteShell.lua from {args.sync_from} -> {target}")
+        except (OSError, ValueError) as exc:
+            errors.append(f"[MIRROR-SYNC] {exc}")
 
     if not os.path.isfile(shell_a) or not os.path.isfile(shell_b):
         errors.append("[MIRROR] Missing SuiteShell.lua in RareHunter/ or HunterCoop/")
     elif sha256_file(shell_a) != sha256_file(shell_b):
         errors.append(
             "[MIRROR] RareHunter/SuiteShell.lua and HunterCoop/SuiteShell.lua differ! "
-            "Run `python scripts/validate.py --sync`."
+            "Decide which copy is authoritative, then run `python scripts/validate.py "
+            "--sync-from RareHunter` or `--sync-from HunterCoop`."
         )
 
     for addon in ADDON_DIRS:

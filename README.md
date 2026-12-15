@@ -50,6 +50,8 @@ World of Warcraft\_forever_\Interface\AddOns\HunterCoop\
 python -m pip install -r requirements-dev.txt
 python scripts/validate.py
 python -m unittest discover -s tests -v
+# 仅在明确 SuiteShell.lua 的权威源时执行镜像同步
+python scripts/validate.py --sync-from RareHunter
 ```
 
 仓库的 GitHub Actions 会在 push 和 PR 上执行同样的校验。

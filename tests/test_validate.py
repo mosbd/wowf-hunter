@@ -1,3 +1,5 @@
+import contextlib
+import io
 import sys
 import tempfile
 import unittest
@@ -164,6 +166,32 @@ class PrivacyTests(unittest.TestCase):
         with mock.patch.object(validate.subprocess, "run", side_effect=FileNotFoundError("git")):
             validate.check_privacy_hygiene(errors)
         self.assertTrue(any(error.startswith("[PRIVACY-SCAN]") for error in errors), errors)
+
+
+class MirrorSyncTests(unittest.TestCase):
+    def test_implicit_sync_switch_is_rejected(self):
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as raised:
+            validate.parse_args(["--sync"])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("--sync-from", stderr.getvalue())
+
+    def test_sync_copies_only_from_the_explicit_source(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "RareHunter").mkdir()
+            (root / "HunterCoop").mkdir()
+            rare = root / "RareHunter" / "SuiteShell.lua"
+            coop = root / "HunterCoop" / "SuiteShell.lua"
+            rare.write_text("rare", encoding="utf-8")
+            coop.write_text("coop", encoding="utf-8")
+
+            validate.sync_mirror("RareHunter", root=temp)
+            self.assertEqual(coop.read_text(encoding="utf-8"), "rare")
+
+            coop.write_text("new-coop", encoding="utf-8")
+            validate.sync_mirror("HunterCoop", root=temp)
+            self.assertEqual(rare.read_text(encoding="utf-8"), "new-coop")
 
 
 if __name__ == "__main__":

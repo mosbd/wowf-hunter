@@ -25,7 +25,7 @@ docs/                按需加载的专题知识库（见第 3 节路由表）
 
 ## 2. 全局硬性红线（任何会话均须遵守）
 
-1. **校验门禁必跑**：首次运行 `python -m pip install -r requirements-dev.txt`；每次修改后必须运行 `python scripts/validate.py`，确保 **100% GBK 字符集**（防 `▯` 缺字框）、无 BOM，并通过真实 Lua 语法解析。CI 在 push/PR 上强制执行同一门禁。
+1. **校验门禁必跑**：首次运行 `python -m pip install -r requirements-dev.txt`；每次修改后必须运行 `python scripts/validate.py`，确保 **100% GBK 字符集**（防 `▯` 缺字框）、无 BOM，并通过真实 Lua 语法解析。CI 在 push/PR 上强制执行同一门禁。镜像同步必须显式指定权威源：`python scripts/validate.py --sync-from RareHunter` 或 `--sync-from HunterCoop`；已移除会静默覆盖的 `--sync`。
 2. **`16001` 引擎禁区**：严禁使用客户端已禁用的 `COMBAT_LOG_EVENT_UNFILTERED`；外部单位/光环/Tooltip 返回值必须先经 `ns.IsSecret(val)` 判空；截取短角色名必须兼容空格后缀 `s:match("^([^-%s]+)")`。
 3. **窗体与调试隔离**：一级顶栏仅放 `[野外稀有] · [任务对齐] · [副本导游] · [设置选项]` 四个主 Tab，禁放子模块私有控件；正式界面与常规设置页严禁出现任何模拟/测试/清缓存按钮（一律收敛在 `/wh debug` 后）。
 4. **隐私安全**：严禁在任何受 Git 跟踪的文件中写入局域网 IP、SSH 私钥路径、系统用户名或战网账号目录。
@@ -35,7 +35,7 @@ docs/                按需加载的专题知识库（见第 3 节路由表）
 * **策划功能 / 调整双人交互 / 编写提示文案** -> 阅读 `docs/product-vision.md`（同屋双猎分工画像、趣味优先准则、明确否决的反模式）
 * **调用暴雪 API / 处理事件通信 / 修改 UI 框体** -> 阅读 `docs/engine-16001.md`（`16001` 混合引擎陷阱、`issecretvalue`、`NineSlice` 层级、安全按钮与 255 字节分片）
 * **新增副本地图 / 校准标点 / 挖掘 `1.60.1` 数据** -> 阅读 `docs/datamining-and-maps.md`（无 `UiMap` 副本的 4x3 / 3x2 CASC 切片拼接与 `wago.tools` 查询接口）
-* **规划下一阶段 / 扩充 35-60 级经典与《无限》新本** -> 阅读 `docs/roadmap.md`（已完成矩阵与预核实的 16 个中高阶副本 ID / 官方首领表）
+* **规划下一阶段 / 扩充 35-60 级经典与《无限》新本** -> 阅读 `docs/roadmap.md`（已完成矩阵与已整理的 16 个中高阶副本 ID / 官方首领表；`uiMapID` 须现场查询）
 * **修改副本数据包或同步协议** -> 直接阅读 `HunterCoop/CoopData.lua` 与 `HunterCoop/CoopSync.lua` 文件顶部的内联契约注释。
 
 知识文档的 owner、适用范围、核对日期、数据来源与复查期限登记在 `docs/knowledge-manifest.json`；校验脚本会拒绝缺失元数据、失效范围和超过 180 天未复核的文档。
