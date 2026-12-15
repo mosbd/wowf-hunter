@@ -3,11 +3,12 @@ local _, ns = ...
 -- ============================================================================
 -- [协议契约] HunterCoop 双机插件信道同步协议 (Prefix: "HunterCoop")
 -- 帧格式: "<PROTO_VER>\t<MSG_TYPE>\t<PAYLOAD>"
--- 硬限制: C_ChatInfo.SendAddonMessage 单包上限 255 字节；任何随列表增长的报文必须按 <=200 字节分片！
+-- 硬限制: C_ChatInfo.SendAddonMessage 单包上限 255 字节。SendMsg 统一拒发超限帧并返回 false；
+--          任何随列表增长的报文仍必须按 <=200 字节分片，变长字段用 FitValue 按字节预算截断。
 -- 报文表:
 --   HELLO / ACK : "<addonVer>;<role>"                  握手与职责同步
 --   GEAR        : "<slot>:<score>:<dps>,..."           全身槽位猎人属性评分摘要
---   QSYNC(_ADD) : "<questID>:<C|R|A>,..."              收录副本/挑战任务的完成态分片
+--   QSYNC(_ADD) : "<questID>:<C|R|A|M>,..."             收录副本/挑战任务的完成态分片
 --   QLOG_CLR/ADD: "<qid>^<prog>^<zone>^<title>|..."    当前任务日志实时进度分片
 --   QNEW        : "<qid>;<mapID>;<x>;<y>;<title>"      新接任务广播(接收端延迟2.5s判定防漏接)
 --   PETHP       : "<hasPet>;<isDead>;<pct>"            宠物实时存活与血量百分比(节流发送)
@@ -18,6 +19,28 @@ local _, ns = ...
 local PREFIX = "HunterCoop"
 local PROTO_VER = "1"
 local ADDON_VER = "0.5.0" -- 必须与 HunterCoop.toc 的 Version 一致（validate.py 强制）
+local MAX_ADDON_MESSAGE_BYTES = 255
+
+local function TruncateUtf8(text, maxBytes)
+    local s = tostring(text or "")
+    if #s <= maxBytes then
+        return s
+    end
+    local cut = math.max(0, maxBytes)
+    while cut > 0 do
+        local nextByte = s:byte(cut + 1)
+        if not nextByte or nextByte < 128 or nextByte >= 192 then
+            break
+        end
+        cut = cut - 1
+    end
+    return s:sub(1, cut)
+end
+
+local function FitValue(msgType, prefix, value)
+    local overhead = #PROTO_VER + 2 + #msgType + #prefix
+    return TruncateUtf8(value, math.max(0, MAX_ADDON_MESSAGE_BYTES - overhead))
+end
 
 ns.partnerName = nil
 ns.partnerRole = nil
@@ -79,8 +102,11 @@ local function SendMsg(msgType, payload)
         return false
     end
     local pkt = PROTO_VER .. "\t" .. msgType .. "\t" .. tostring(payload or "")
-    pcall(C_ChatInfo.SendAddonMessage, PREFIX, pkt, ch)
-    return true
+    if #pkt > MAX_ADDON_MESSAGE_BYTES then
+        return false
+    end
+    local ok, sent = pcall(C_ChatInfo.SendAddonMessage, PREFIX, pkt, ch)
+    return ok and sent ~= false
 end
 
 local STATE_TO_CODE = { completed = "C", ready = "R", active = "A", missing = "M" }
@@ -145,9 +171,7 @@ function ns:SendActiveQuestLogSync()
         local cleanTitle = tostring(e.title or "任务"):gsub("[\t\r\n|^]", " ")
         local cleanProg = tostring(e.prog or "进行中"):gsub("[\t\r\n|^]", " ")
         local token = string.format("%d^%s^%s^%s", e.id, cleanProg, cleanZone, cleanTitle)
-        if #token > 180 then
-            token = token:sub(1, 180)
-        end
+        token = TruncateUtf8(token, 180)
         if curLen + #token + 1 > 195 and #batch > 0 then
             SendMsg("QLOG_ADD", table.concat(batch, "|"))
             wipe(batch)
@@ -214,7 +238,8 @@ end
 
 function ns:SendPartnerWaypoint(uiMapID, x, y, label)
     local cleanLabel = tostring(label or "目标"):gsub("[;\t\r\n]", " ")
-    SendMsg("WP", string.format("%d;%.1f;%.1f;%s", uiMapID, x, y, cleanLabel))
+    local prefix = string.format("%d;%.1f;%.1f;", uiMapID, x, y)
+    SendMsg("WP", prefix .. FitValue("WP", prefix, cleanLabel))
 end
 
 function ns:SendStepSync(dungeonKey, stepIdx)
@@ -235,7 +260,10 @@ function ns:SendTrapTriggered(trapName, durationSec)
 end
 
 function ns:SendCoopAlert(kind, extra)
-    SendMsg("ALERT", tostring(kind) .. ";" .. tostring(extra or ""))
+    local cleanKind = tostring(kind or ""):gsub("[;\t\r\n]", " ")
+    local cleanExtra = tostring(extra or ""):gsub("[;\t\r\n]", " ")
+    local prefix = cleanKind .. ";"
+    SendMsg("ALERT", prefix .. FitValue("ALERT", prefix, cleanExtra))
 end
 
 function ns:GetPartnerSyncLabel()
@@ -543,7 +571,8 @@ syncFrame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4, arg5)
                         end
                     end
                     local cleanTitle = tostring(qTitle):gsub("[;\t\r\n]", " ")
-                    SendMsg("QNEW", string.format("%d;%d;%.1f;%.1f;%s", qid, mID, px, py, cleanTitle))
+                    local prefix = string.format("%d;%d;%.1f;%.1f;", qid, mID, px, py)
+                    SendMsg("QNEW", prefix .. FitValue("QNEW", prefix, cleanTitle))
                 end
             end
         end

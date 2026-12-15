@@ -74,5 +74,21 @@ class ContractTests(unittest.TestCase):
             self.assertTrue(any("[CONTRACT]" in error and "tank" in error for error in errors), errors)
 
 
+class ProtocolGuardTests(unittest.TestCase):
+    def test_coop_sends_are_bounded_and_report_failures(self):
+        text = (REPO_ROOT / "HunterCoop" / "CoopSync.lua").read_text(encoding="utf-8")
+        self.assertIn("if #pkt > MAX_ADDON_MESSAGE_BYTES then", text)
+        self.assertIn("return ok and sent ~= false", text)
+        self.assertIn('FitValue("QNEW"', text)
+        self.assertIn('FitValue("WP"', text)
+        self.assertIn('FitValue("ALERT"', text)
+        self.assertIn("TruncateUtf8(token, 180)", text)
+
+    def test_rare_hunter_also_guards_the_byte_limit(self):
+        text = (REPO_ROOT / "RareHunter" / "PartySync.lua").read_text(encoding="utf-8")
+        self.assertIn("if #payload > MAX_ADDON_MESSAGE_BYTES then", text)
+        self.assertIn("return ok and sent ~= false", text)
+
+
 if __name__ == "__main__":
     unittest.main()
