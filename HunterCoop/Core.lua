@@ -224,12 +224,34 @@ function ns:ScanActiveQuestLogEntries()
                     end
                 end
 
+                local isDungeonQ = (self.DUNGEON_QUEST_MAP and self.DUNGEON_QUEST_MAP[qid] ~= nil) or false
+                if not isDungeonQ and C_QuestLog.GetQuestTagInfo then
+                    local okTag, tagInfo = pcall(C_QuestLog.GetQuestTagInfo, qid)
+                    if okTag and type(tagInfo) == "table" and not ns.IsSecret(tagInfo) then
+                        local tid = tagInfo.tagID
+                        local tName = tagInfo.tagName
+                        if (not ns.IsSecret(tid) and (tid == 1 or tid == 81))
+                            or (type(tName) == "string" and not ns.IsSecret(tName) and tName:find("地下城", 1, true)) then
+                            isDungeonQ = true
+                        end
+                    end
+                end
+                if not isDungeonQ and self.DUNGEONS then
+                    for _, d in ipairs(self.DUNGEONS) do
+                        if currentHeader == d.name then
+                            isDungeonQ = true
+                            break
+                        end
+                    end
+                end
+
                 result[#result + 1] = {
                     id = qid,
                     title = cleanTitle,
                     zone = currentHeader,
                     prog = progStr,
                     ready = isComp,
+                    isDungeon = isDungeonQ,
                 }
             end
         end
@@ -524,6 +546,9 @@ coreFrame:SetScript("OnEvent", function(_, event, arg1)
             if suite.AnnounceReadyOnce then suite:AnnounceReadyOnce() end
         end
 
+        if ns.InitQuestCanvas then
+            ns:InitQuestCanvas()
+        end
         if ns.InitCoopCanvas then
             ns:InitCoopCanvas()
         end

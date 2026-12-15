@@ -3,10 +3,10 @@ local _, _ = ...
 _G.WowfHunterSuite = _G.WowfHunterSuite or {}
 local suite = _G.WowfHunterSuite
 
-if suite._shellVer and suite._shellVer >= 1 then
+if suite._shellVer and suite._shellVer >= 2 then
     return
 end
-suite._shellVer = 1
+suite._shellVer = 2
 
 suite.NAV_W = 204
 suite.MIN_W, suite.MAX_W = 780, 1280
@@ -170,6 +170,11 @@ function suite:CreateStandardNavPane(parentCanvas)
     navPane:SetWidth(self.NAV_W)
     navPane:SetPoint("TOPLEFT", parentCanvas, "TOPLEFT", 0, 0)
     navPane:SetPoint("BOTTOMLEFT", parentCanvas, "BOTTOMLEFT", 0, 0)
+    if navPane.SetClipsChildren then
+        navPane:SetClipsChildren(true)
+    end
+    navPane:EnableMouse(true)
+    navPane:EnableMouseWheel(true)
 
     local navBg = navPane:CreateTexture(nil, "BACKGROUND")
     navBg:SetAllPoints(navPane)
@@ -181,49 +186,90 @@ function suite:CreateStandardNavPane(parentCanvas)
     navBorder:SetPoint("BOTTOMRIGHT", navPane, "BOTTOMRIGHT", 0, 0)
     navBorder:SetColorTexture(0.32, 0.28, 0.20, 0.65)
 
+    local scrollChild = CreateFrame("Frame", nil, navPane)
+    scrollChild:SetPoint("TOPLEFT", navPane, "TOPLEFT", 0, 0)
+    scrollChild:SetPoint("TOPRIGHT", navPane, "TOPRIGHT", 0, 0)
+    scrollChild:SetHeight(400)
+    navPane.scrollChild = scrollChild
+
     navPane._cursorY = -10
+    navPane._contentH = 0
+    navPane._scrollY = 0
     navPane.buttons = {}
+    navPane._hdrPool = {}
+    navPane._itemPool = {}
 
-    function navPane:AddHeader(title, headerIdx, gapBefore)
-        if gapBefore and gapBefore > 0 then
-            self._cursorY = self._cursorY - gapBefore
-        end
-        local hdr = CreateFrame("Frame", nil, self)
-        hdr:SetHeight(28)
-        hdr:SetPoint("TOPLEFT", self, "TOPLEFT", 6, self._cursorY)
-        hdr:SetPoint("TOPRIGHT", self, "TOPRIGHT", -7, self._cursorY)
+    local function ApplyNavScroll(newY)
+        local viewH = navPane:GetHeight() or 420
+        local maxScroll = math.max(0, (navPane._contentH or 0) - viewH)
+        local clamped = math.max(0, math.min(maxScroll, newY or 0))
+        navPane._scrollY = clamped
+        scrollChild:ClearAllPoints()
+        scrollChild:SetPoint("TOPLEFT", navPane, "TOPLEFT", 0, clamped)
+        scrollChild:SetPoint("TOPRIGHT", navPane, "TOPRIGHT", 0, clamped)
+    end
 
-        local hBg = hdr:CreateTexture(nil, "BACKGROUND")
+    local function OnNavWheel(_, delta)
+        ApplyNavScroll((navPane._scrollY or 0) - delta * 28)
+    end
+    navPane:SetScript("OnMouseWheel", OnNavWheel)
+
+    local function StyleHeaderButton(hdr, headerIdx)
         local atlasName = "Options_CategoryHeader_" .. tostring(headerIdx or 1)
         if HasAtlas(atlasName) then
-            hBg:SetAllPoints(hdr)
-            hBg:SetAtlas(atlasName, false)
+            hdr.hBg:SetAtlas(atlasName, false)
+            if hdr.hLine then hdr.hLine:Hide() end
         else
-            hBg:SetAllPoints(hdr)
-            hBg:SetColorTexture(0.22, 0.17, 0.10, 0.72)
-            local hLine = hdr:CreateTexture(nil, "BORDER")
-            hLine:SetHeight(1)
-            hLine:SetPoint("BOTTOMLEFT", hdr, "BOTTOMLEFT", 0, 0)
-            hLine:SetPoint("BOTTOMRIGHT", hdr, "BOTTOMRIGHT", 0, 0)
-            hLine:SetColorTexture(0.45, 0.36, 0.22, 0.6)
+            hdr.hBg:SetColorTexture(0.22, 0.17, 0.10, 0.72)
+            if hdr.hLine then hdr.hLine:Show() end
         end
+    end
+
+    local function CreateHeaderWidget()
+        local hdr = CreateFrame("Button", nil, scrollChild)
+        hdr:SetHeight(28)
+        hdr:EnableMouseWheel(true)
+        hdr:SetScript("OnMouseWheel", OnNavWheel)
+
+        local hBg = hdr:CreateTexture(nil, "BACKGROUND")
+        hBg:SetAllPoints(hdr)
+        hdr.hBg = hBg
+
+        local hLine = hdr:CreateTexture(nil, "BORDER")
+        hLine:SetHeight(1)
+        hLine:SetPoint("BOTTOMLEFT", hdr, "BOTTOMLEFT", 0, 0)
+        hLine:SetPoint("BOTTOMRIGHT", hdr, "BOTTOMRIGHT", 0, 0)
+        hLine:SetColorTexture(0.45, 0.36, 0.22, 0.6)
+        hdr.hLine = hLine
+
+        local hl = hdr:CreateTexture(nil, "HIGHLIGHT")
+        hl:SetAllPoints(hdr)
+        hl:SetColorTexture(1.0, 0.88, 0.45, 0.08)
+        hdr.hl = hl
+
+        local rightTxt = hdr:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+        rightTxt:SetPoint("RIGHT", hdr, "RIGHT", -8, 0)
+        rightTxt:SetJustifyH("RIGHT")
+        rightTxt:SetTextColor(0.85, 0.78, 0.55)
+        suite.ApplySoftShadow(rightTxt)
+        hdr.rightTxt = rightTxt
 
         local lbl = hdr:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-        lbl:SetPoint("LEFT", hdr, "LEFT", 12, 0)
-        lbl:SetText(title)
+        lbl:SetPoint("LEFT", hdr, "LEFT", 10, 0)
+        lbl:SetPoint("RIGHT", rightTxt, "LEFT", -4, 0)
+        lbl:SetJustifyH("LEFT")
+        lbl:SetWordWrap(false)
         suite.ApplySoftShadow(lbl)
+        hdr.lbl = lbl
 
-        self._cursorY = self._cursorY - 32
         return hdr
     end
 
-    function navPane:AddItem(key, title, onClickFn, extra)
-        local btn = CreateFrame("Button", nil, self)
-        btn:SetHeight(22)
-        btn:SetPoint("TOPLEFT", self, "TOPLEFT", 8, self._cursorY)
-        btn:SetPoint("TOPRIGHT", self, "TOPRIGHT", -9, self._cursorY)
-        btn.key = key
-        btn.extra = extra
+    local function CreateItemWidget()
+        local btn = CreateFrame("Button", nil, scrollChild)
+        btn:SetHeight(23)
+        btn:EnableMouseWheel(true)
+        btn:SetScript("OnMouseWheel", OnNavWheel)
 
         local activeTex = btn:CreateTexture(nil, "BACKGROUND")
         activeTex:SetAllPoints(btn)
@@ -256,7 +302,6 @@ function suite:CreateStandardNavPane(parentCanvas)
         lbl:SetPoint("RIGHT", badge, "LEFT", -6, 0)
         lbl:SetJustifyH("LEFT")
         lbl:SetWordWrap(false)
-        lbl:SetText(title)
         suite.ApplySoftShadow(lbl)
         btn.label = lbl
 
@@ -272,6 +317,36 @@ function suite:CreateStandardNavPane(parentCanvas)
                 b.label:SetTextColor(1.0, 0.82, 0.0)
             end
         end)
+
+        return btn
+    end
+
+    function navPane:AddHeader(title, headerIdx, gapBefore)
+        if gapBefore and gapBefore > 0 then
+            self._cursorY = self._cursorY - gapBefore
+        end
+        local hdr = CreateHeaderWidget()
+        StyleHeaderButton(hdr, headerIdx)
+        hdr:SetPoint("TOPLEFT", scrollChild, "TOPLEFT", 6, self._cursorY)
+        hdr:SetPoint("TOPRIGHT", scrollChild, "TOPRIGHT", -7, self._cursorY)
+        hdr.lbl:SetText(title)
+        hdr.rightTxt:SetText("")
+        hdr.hl:Hide()
+        hdr:EnableMouse(false)
+
+        self._cursorY = self._cursorY - 32
+        self._contentH = math.abs(self._cursorY) + 10
+        scrollChild:SetHeight(self._contentH)
+        return hdr
+    end
+
+    function navPane:AddItem(key, title, onClickFn, extra)
+        local btn = CreateItemWidget()
+        btn:SetPoint("TOPLEFT", scrollChild, "TOPLEFT", 8, self._cursorY)
+        btn:SetPoint("TOPRIGHT", scrollChild, "TOPRIGHT", -9, self._cursorY)
+        btn.key = key
+        btn.extra = extra
+        btn.label:SetText(title)
         btn:SetScript("OnClick", function(b)
             PlaySound((SOUNDKIT and SOUNDKIT.IG_MAINMENU_OPTION_CHECKBOX_ON) or 856, "Master")
             if onClickFn then
@@ -280,7 +355,9 @@ function suite:CreateStandardNavPane(parentCanvas)
         end)
 
         self.buttons[#self.buttons + 1] = btn
-        self._cursorY = self._cursorY - 23
+        self._cursorY = self._cursorY - 24
+        self._contentH = math.abs(self._cursorY) + 10
+        scrollChild:SetHeight(self._contentH)
         return btn
     end
 
@@ -303,6 +380,102 @@ function suite:CreateStandardNavPane(parentCanvas)
                 btn.badge:SetText(bTxt ~= nil and tostring(bTxt) or "")
             end
         end
+    end
+
+    -- 动态可折叠分类树渲染器（池化复用组件，支持分组折叠/展开与滚轮滚动）
+    function navPane:RenderTree(sections, selectedKey, onSelectFn, onToggleGroupFn)
+        for _, h in ipairs(self._hdrPool) do h:Hide() end
+        for _, b in ipairs(self._itemPool) do b:Hide() end
+
+        local hIdx, bIdx = 0, 0
+        local y = -10
+
+        for sOrder, sec in ipairs(sections or {}) do
+            if sOrder > 1 then
+                y = y - 10
+            end
+            hIdx = hIdx + 1
+            local hdr = self._hdrPool[hIdx]
+            if not hdr then
+                hdr = CreateHeaderWidget()
+                self._hdrPool[hIdx] = hdr
+            end
+            StyleHeaderButton(hdr, sec.headerIdx or ((sOrder - 1) % 3 + 1))
+            hdr:ClearAllPoints()
+            hdr:SetPoint("TOPLEFT", scrollChild, "TOPLEFT", 6, y)
+            hdr:SetPoint("TOPRIGHT", scrollChild, "TOPRIGHT", -7, y)
+            hdr.lbl:SetText(sec.title or "")
+
+            if sec.collapsible then
+                hdr:EnableMouse(true)
+                hdr.hl:Show()
+                local sign = sec.collapsed and "[+]" or "[-]"
+                if sec.badge and sec.badge ~= "" then
+                    hdr.rightTxt:SetText(sec.badge .. " " .. sign)
+                else
+                    hdr.rightTxt:SetText(sign)
+                end
+                local secId = sec.id
+                local nextCol = not sec.collapsed
+                hdr:SetScript("OnClick", function()
+                    PlaySound(856, "Master")
+                    if onToggleGroupFn then
+                        onToggleGroupFn(secId, nextCol)
+                    end
+                end)
+            else
+                hdr:EnableMouse(false)
+                hdr.hl:Hide()
+                hdr.rightTxt:SetText(sec.badge or "")
+                hdr:SetScript("OnClick", nil)
+            end
+            hdr:Show()
+            y = y - 31
+
+            if not sec.collapsed then
+                for _, item in ipairs(sec.items or {}) do
+                    bIdx = bIdx + 1
+                    local btn = self._itemPool[bIdx]
+                    if not btn then
+                        btn = CreateItemWidget()
+                        self._itemPool[bIdx] = btn
+                    end
+                    btn:ClearAllPoints()
+                    btn:SetPoint("TOPLEFT", scrollChild, "TOPLEFT", 8, y)
+                    btn:SetPoint("TOPRIGHT", scrollChild, "TOPRIGHT", -9, y)
+                    btn.key = item.key
+                    btn.extra = item.extra
+                    btn.label:SetText(item.title or "")
+                    btn.badge:SetText(item.badge ~= nil and tostring(item.badge) or "")
+
+                    local isSel = (item.key == selectedKey)
+                    btn.isSelected = isSel
+                    if isSel then
+                        btn.label:SetTextColor(1, 1, 1)
+                        btn.badge:SetTextColor(1, 1, 1)
+                        btn.activeTex:Show()
+                        btn.hoverTex:Hide()
+                    else
+                        btn.label:SetTextColor(1.0, 0.82, 0.0)
+                        btn.badge:SetTextColor(0.68, 0.68, 0.74)
+                        btn.activeTex:Hide()
+                    end
+
+                    btn:SetScript("OnClick", function(clickedBtn)
+                        PlaySound((SOUNDKIT and SOUNDKIT.IG_MAINMENU_OPTION_CHECKBOX_ON) or 856, "Master")
+                        if onSelectFn then
+                            onSelectFn(clickedBtn.key, item)
+                        end
+                    end)
+                    btn:Show()
+                    y = y - 24
+                end
+            end
+        end
+
+        self._contentH = math.abs(y) + 10
+        scrollChild:SetHeight(self._contentH)
+        ApplyNavScroll(self._scrollY or 0)
     end
 
     return navPane
@@ -948,17 +1121,19 @@ function suite:EnsureShellFrame()
         topClose:SetPoint("TOPRIGHT", shellFrame, "TOPRIGHT", -2, -2)
     end
 
-    -- 一级顶栏（严格纯净：左侧仅放三个一级主 Tab，右侧仅放只读队友连接状态，零子模块控件！）
+    -- 一级顶栏（严格纯净：左侧仅放四个一级主 Tab，右侧仅放只读队友连接状态，零子模块控件！）
     shellFrame.topTabs = {}
     local TAB_DEFS = {
         { key = "rare",     label = "野外稀有" },
+        { key = "quests",   label = "任务对齐" },
         { key = "coop",     label = "副本导游" },
         { key = "settings", label = "设置选项" },
     }
     for _, td in ipairs(TAB_DEFS) do
         local btn = CreateFrame("Button", nil, shellFrame)
-        btn:SetSize(112, 26)
+        btn:SetSize(104, 26)
         btn.tabKey = td.key
+        btn.baseLabel = td.label
 
         local activeBg = btn:CreateTexture(nil, "BACKGROUND")
         activeBg:SetAllPoints(btn)
@@ -1137,12 +1312,17 @@ function suite:RefreshTopTabs()
     end
     local order = {}
     if self.rareNS then order[#order + 1] = "rare" end
-    if self.coopNS then order[#order + 1] = "coop" end
+    if self.coopNS then
+        order[#order + 1] = "quests"
+        order[#order + 1] = "coop"
+    end
     order[#order + 1] = "settings"
 
-    for k, btn in pairs(shellFrame.topTabs) do
+    for _, btn in pairs(shellFrame.topTabs) do
         btn:Hide()
     end
+
+    local mismatchCnt = (self.coopNS and self.coopNS.GetQuestMismatchCount and self.coopNS:GetQuestMismatchCount()) or 0
 
     local prevBtn = nil
     for _, key in ipairs(order) do
@@ -1153,6 +1333,11 @@ function suite:RefreshTopTabs()
                 btn:SetPoint("TOPLEFT", shellFrame, "TOPLEFT", 18, -31)
             else
                 btn:SetPoint("LEFT", prevBtn, "RIGHT", 6, 0)
+            end
+            if key == "quests" and mismatchCnt > 0 then
+                btn.txt:SetText(string.format("%s |cffffb84d(%d)|r", btn.baseLabel, mismatchCnt))
+            else
+                btn.txt:SetText(btn.baseLabel)
             end
             local isActive = (self.activeTab == key)
             btn.underline:SetShown(isActive)
@@ -1215,7 +1400,7 @@ end
 function suite:SwitchTab(tabKey, subArg)
     local f = self:EnsureShellFrame()
     if tabKey == "rare" and not self.rareNS then tabKey = "settings" end
-    if tabKey == "coop" and not self.coopNS then tabKey = "settings" end
+    if (tabKey == "coop" or tabKey == "quests") and not self.coopNS then tabKey = "settings" end
     self.activeTab = tabKey
     if tabKey == "settings" and subArg then
         self.settingsCategory = subArg
@@ -1414,6 +1599,8 @@ local function HandleUnifiedSlash(msg)
         suite:OpenSmartDefault()
     elseif cmd == "rare" or cmd == "map" then
         suite:SwitchTab("rare")
+    elseif cmd == "quests" or cmd == "q" then
+        suite:SwitchTab("quests")
     elseif cmd == "coop" or cmd == "dungeon" then
         suite:SwitchTab("coop")
     elseif cmd == "set" or cmd == "settings" or cmd == "config" then

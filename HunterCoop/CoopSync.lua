@@ -71,6 +71,14 @@ end
 local STATE_TO_CODE = { completed = "C", ready = "R", active = "A", missing = "M" }
 local CODE_TO_STATE = { C = "completed", R = "ready", A = "active", M = "missing" }
 
+local function NotifyQuestViewsChanged()
+    if ns.RefreshMainPanel then ns:RefreshMainPanel() end
+    if ns.RefreshQuestPanel then ns:RefreshQuestPanel() end
+    if _G.WowfHunterSuite and _G.WowfHunterSuite.RefreshTopTabs then
+        _G.WowfHunterSuite:RefreshTopTabs()
+    end
+end
+
 function ns:SendQuestDigestChunks()
     if not IsInGroup() then
         return
@@ -257,13 +265,13 @@ local function HandleIncoming(prefix, msg, _, sender)
         ns:SendGearSync()
         ns:SendMyPetState(true)
         if _G.WowfHunterSuite and _G.WowfHunterSuite.RefreshPeerStatusBanner then _G.WowfHunterSuite:RefreshPeerStatusBanner() end
-        if ns.RefreshMainPanel then ns:RefreshMainPanel() end
+        NotifyQuestViewsChanged()
     elseif msgType == "ACK" then
         local pVer, pRole = strsplit(";", body or "")
         ns.partnerVer = pVer or ADDON_VER
         ns.partnerRole = pRole or "sniper"
         if _G.WowfHunterSuite and _G.WowfHunterSuite.RefreshPeerStatusBanner then _G.WowfHunterSuite:RefreshPeerStatusBanner() end
-        if ns.RefreshMainPanel then ns:RefreshMainPanel() end
+        NotifyQuestViewsChanged()
     elseif msgType == "GEAR" then
         if ns.ApplyPartnerGearDigest then
             ns:ApplyPartnerGearDigest(body)
@@ -281,7 +289,7 @@ local function HandleIncoming(prefix, msg, _, sender)
                 end
             end
         end
-        if ns.RefreshMainPanel then ns:RefreshMainPanel() end
+        NotifyQuestViewsChanged()
     elseif msgType == "MPING" then
         local dKey, fStr, xStr, yStr = strsplit(";", body or "", 4)
         local fIdx, x, y = tonumber(fStr), tonumber(xStr), tonumber(yStr)
@@ -305,7 +313,7 @@ local function HandleIncoming(prefix, msg, _, sender)
                 end
             end
         end
-        if ns.RefreshMainPanel then ns:RefreshMainPanel() end
+        NotifyQuestViewsChanged()
     elseif msgType == "QNEW" then
         local qStr, mStr, xStr, yStr, qTitle = strsplit(";", body or "", 5)
         local qid = tonumber(qStr)
@@ -494,7 +502,7 @@ syncFrame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4, arg5)
             if _G.WowfHunterSuite and _G.WowfHunterSuite.RefreshPeerStatusBanner then
                 _G.WowfHunterSuite:RefreshPeerStatusBanner()
             end
-            if ns.RefreshMainPanel then ns:RefreshMainPanel() end
+            NotifyQuestViewsChanged()
         else
             C_Timer.After(1.5, function() ns:SendFullCoopSync() end)
         end
@@ -533,7 +541,7 @@ syncFrame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4, arg5)
                     ns:SendQuestDigestChunks()
                     ns:SendActiveQuestLogSync()
                 end
-                if ns.RefreshMainPanel then ns:RefreshMainPanel() end
+                NotifyQuestViewsChanged()
             end)
         end
     elseif event == "UNIT_SPELLCAST_SUCCEEDED" and (arg1 == "player" or arg1 == "pet") then

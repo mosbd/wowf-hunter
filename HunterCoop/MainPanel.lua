@@ -2,11 +2,18 @@ local _, ns = ...
 
 local coopCanvas
 local rowPool = {}
-local currentNav = "dungeon:wc" -- "dungeon:<key>" | "zonequests" | "outdoor" | "records"
+local currentNav = "dungeon:wc" -- "dungeon:<key>" | "records"
 local currentSubMode = "quests" -- "quests" | "steps"
 local scrollOffset = 0
 local currentMaxOffset = 0
 local isSyncingSlider = false
+local tierCollapsed = {} -- [tierId] = bool
+
+local DUNGEON_TIERS = {
+    { id = "tier1", title = "初阶副本 (13-24)", minLvl = 13, maxLvl = 24, keys = { "rfc", "hot", "rol", "dm", "wc" } },
+    { id = "tier2", title = "进阶副本 (18-33)", minLvl = 18, maxLvl = 33, keys = { "sfk", "bfd", "stk", "rfk", "gnom", "wet" } },
+    { id = "tier3", title = "中阶副本 (28-42)", minLvl = 28, maxLvl = 42, keys = { "dal", "sm", "rfd" } },
+}
 
 local function FormatQuestStatusPill(whoLabel, st)
     if st == "completed" then
@@ -64,63 +71,6 @@ local function OnWheel(_, delta)
     SetScroll(scrollOffset - (delta * 2))
 end
 
-local function BuildZoneQuestDiffRows()
-    local myList = ns:ScanActiveQuestLogEntries()
-    local myById = {}
-    local unionIds = {}
-    local seen = {}
-
-    for _, e in ipairs(myList) do
-        myById[e.id] = e
-        if not seen[e.id] then
-            seen[e.id] = true
-            unionIds[#unionIds + 1] = e.id
-        end
-    end
-    for qid, _ in pairs(ns.partnerActiveQuests or {}) do
-        if not seen[qid] then
-            seen[qid] = true
-            unionIds[#unionIds + 1] = qid
-        end
-    end
-
-    local curZone = GetRealZoneText() or GetZoneText() or ""
-    local rows = {}
-    for _, qid in ipairs(unionIds) do
-        local me = myById[qid]
-        local pe = ns.partnerActiveQuests and ns.partnerActiveQuests[qid] or nil
-        local zone = (me and me.zone) or (pe and pe.zone) or "任务"
-        local title = (me and me.title) or (pe and pe.title) or ("任务#" .. tostring(qid))
-        local mismatch = (ns.partnerName ~= nil) and ((me == nil and pe ~= nil) or (me ~= nil and pe == nil))
-        local inCurZone = (curZone ~= "" and zone:find(curZone, 1, true) ~= nil)
-        rows[#rows + 1] = {
-            kind = "zonequest",
-            qid = qid,
-            title = title,
-            zone = zone,
-            myEntry = me,
-            pEntry = pe,
-            mismatch = mismatch,
-            inCurZone = inCurZone,
-        }
-    end
-
-    table.sort(rows, function(a, b)
-        if a.mismatch ~= b.mismatch then
-            return a.mismatch
-        end
-        if a.inCurZone ~= b.inCurZone then
-            return a.inCurZone
-        end
-        if a.zone ~= b.zone then
-            return a.zone < b.zone
-        end
-        return a.title < b.title
-    end)
-
-    return rows
-end
-
 local function BuildDisplayRows()
     local rows = {}
     local dKey = currentNav:match("^dungeon:(.+)$")
@@ -137,14 +87,6 @@ local function BuildDisplayRows()
             local curStep = ns:GetCurrentStepIndex(d)
             for idx, st in ipairs(d.steps or {}) do
                 rows[#rows + 1] = { kind = "step", dungeonKey = d.key, stepIdx = idx, isCurrent = (idx == curStep), isDone = (idx < curStep), step = st }
-            end
-        end
-    elseif currentNav == "zonequests" then
-        return BuildZoneQuestDiffRows()
-    elseif currentNav == "outdoor" then
-        for _, z in ipairs(ns.FEATURED_OUTDOOR) do
-            for _, q in ipairs(z.quests or {}) do
-                rows[#rows + 1] = { kind = "quest", quest = q, zoneBadge = z.zoneName }
             end
         end
     elseif currentNav == "records" then
@@ -175,34 +117,86 @@ function ns:RefreshMainPanel()
     end
 
     local suite = _G.WowfHunterSuite
-    local fs, panelW, panelH, rowH = GetCoopCanvasMetrics()
+    local fs, _, panelH, rowH = GetCoopCanvasMetrics()
 
-    -- 1. 刷新内容区右上职责胶囊（取代旧版霸占一级顶栏的长横条！）
+    -- 1. 刷新内容区右上职责胶囊
     local myRole = self:GetMyRole()
     coopCanvas.rolePillBtn:SetText("我的职责：" .. self:GetRoleLabel(myRole, false))
 
-    -- 2. 刷新统一左栏选中态与角标
-    local zqCount = #BuildZoneQuestDiffRows()
-    coopCanvas.navPane:UpdateSelection(currentNav, function(key, btn)
-        if btn.extra and btn.extra.quests then
-            local haveCnt, totalCnt = 0, #(btn.extra.quests or {})
-            for _, q in ipairs(btn.extra.quests or {}) do
-                if self:GetLocalQuestState(q.id) ~= "missing" then
-                    haveCnt = haveCnt + 1
-                end
-            end
-            return string.format("%d/%d", haveCnt, totalCnt)
-        elseif key == "zonequests" then
-            return tostring(zqCount)
-        elseif key == "records" then
-            return tostring(#((self.db and self.db.clearRecords) or {}))
-        end
-        return ""
-    end)
-
+    -- 2. 刷新左栏按等级段自动展开/可点击折叠的副本章节树
+    local myLvl = UnitLevel("player") or 18
     local dKey = currentNav:match("^dungeon:(.+)$")
-    local activeDungeon = dKey and self.DUNGEON_BY_KEY[dKey] or nil
+    local treeSections = {}
+
+    for idx, tier in ipairs(DUNGEON_TIERS) do
+        local tItems = {}
+        local containsActive = false
+        for _, k in ipairs(tier.keys) do
+            local d = self.DUNGEON_BY_KEY[k]
+            if d then
+                if dKey == k then
+                    containsActive = true
+                end
+                local haveCnt, totalCnt = 0, #(d.quests or {})
+                for _, q in ipairs(d.quests or {}) do
+                    if self:GetLocalQuestState(q.id) ~= "missing" then
+                        haveCnt = haveCnt + 1
+                    end
+                end
+                tItems[#tItems + 1] = {
+                    key = "dungeon:" .. d.key,
+                    title = d.navTitle or d.name,
+                    badge = string.format("%d/%d", haveCnt, totalCnt),
+                    extra = d,
+                }
+            end
+        end
+
+        local isCol = tierCollapsed[tier.id]
+        if isCol == nil then
+            local inLvlRange = (myLvl >= (tier.minLvl - 2)) and (myLvl <= (tier.maxLvl + 2))
+            isCol = (not inLvlRange) and (not containsActive)
+        end
+
+        treeSections[#treeSections + 1] = {
+            id = tier.id,
+            title = tier.title,
+            headerIdx = idx,
+            collapsible = true,
+            collapsed = isCol,
+            items = tItems,
+        }
+    end
+
     local recCount = #((self.db and self.db.clearRecords) or {})
+    treeSections[#treeSections + 1] = {
+        id = "records_sec",
+        title = "荣誉记录",
+        headerIdx = 2,
+        collapsible = false,
+        items = {
+            { key = "records", title = "首领挑战榜", badge = tostring(recCount) },
+        },
+    }
+
+    coopCanvas.navPane:RenderTree(
+        treeSections,
+        currentNav,
+        function(pickedKey, item)
+            currentNav = pickedKey
+            if item and item.extra and item.extra.key and ns.db then
+                ns.db.activeDungeonKey = item.extra.key
+            end
+            scrollOffset = 0
+            ns:RefreshMainPanel()
+        end,
+        function(secId, nextCol)
+            tierCollapsed[secId] = nextCol
+            ns:RefreshMainPanel()
+        end
+    )
+
+    local activeDungeon = dKey and self.DUNGEON_BY_KEY[dKey] or nil
 
     -- 3. 刷新章节头与动态按钮链（严格左向锚点链，绝不与标题重叠）
     coopCanvas.openTrackerBtn:SetShown(activeDungeon ~= nil)
@@ -237,14 +231,6 @@ function ns:RefreshMainPanel()
         coopCanvas.tabSteps.underline:SetShown(not isQ)
         coopCanvas.tabSteps.activeBg:SetShown(not isQ)
         coopCanvas.tabSteps.txt:SetTextColor((not isQ) and 1 or 0.72, (not isQ) and 0.85 or 0.72, (not isQ) and 0.15 or 0.78)
-    elseif currentNav == "zonequests" then
-        coopCanvas.sectionTitle:SetText("当前任务日志对齐")
-        coopCanvas.subDesc:SetText("实时对比你与队友身上的全部普通任务与副本任务进度，漏接不一致项自动置顶高亮")
-        coopCanvas.subTabBar:Hide()
-    elseif currentNav == "outdoor" then
-        coopCanvas.sectionTitle:SetText("野外精选双人挑战")
-        coopCanvas.subDesc:SetText("跳过枯燥凑数任务，精选适合双猎人配合的精英首领、《无限》新Boss与名宠路线")
-        coopCanvas.subTabBar:Hide()
     else
         coopCanvas.sectionTitle:SetText("双猎首领挑战榜")
         coopCanvas.subDesc:SetText("记录每次首领击破的真实战斗时长、连环控场次数与双猎趣味高光头衔")
@@ -621,28 +607,9 @@ local function BuildCoopCanvas(hostBody)
     coopCanvas:EnableMouseWheel(true)
     coopCanvas:SetScript("OnMouseWheel", OnWheel)
 
-    -- 1. 统一 204px 左侧导航栏（纯业务章节，不含设置项）
+    -- 1. 统一 204px 左侧动态折叠副本章节栏
     local navPane = suite:CreateStandardNavPane(coopCanvas)
     coopCanvas.navPane = navPane
-
-    local function SelectNav(navKey, btn)
-        currentNav = navKey
-        if btn and btn.extra and btn.extra.key and ns.db then
-            ns.db.activeDungeonKey = btn.extra.key
-        end
-        scrollOffset = 0
-        ns:RefreshMainPanel()
-    end
-
-    navPane:AddHeader("副本章节", 1, 0)
-    for _, d in ipairs(ns.DUNGEONS) do
-        navPane:AddItem("dungeon:" .. d.key, d.navTitle or d.name, SelectNav, d)
-    end
-
-    navPane:AddHeader("同图与挑战", 2, 12)
-    navPane:AddItem("zonequests", "当前任务对齐", SelectNav)
-    navPane:AddItem("outdoor",    "精选双人挑战", SelectNav)
-    navPane:AddItem("records",    "首领挑战榜",   SelectNav)
 
     -- 2. 右侧内容区头部（职责胶囊 + 副本动作按钮全部收纳在内容区内，不侵占顶栏！）
     local headerBlock = CreateFrame("Frame", nil, coopCanvas)

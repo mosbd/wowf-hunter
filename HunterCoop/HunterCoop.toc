@@ -13,4 +13,5 @@ LootCompare.lua
 RouteTracker.lua
 NameplateBadges.lua
 TacticalHUD.lua
+QuestPanel.lua
 MainPanel.lua
