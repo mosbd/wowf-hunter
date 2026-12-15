@@ -6,3 +6,8 @@ deploy.ps1
 *.bak
 .DS_Store
 Thumbs.db
+
+# Python development caches
+__pycache__/
+*.py[cod]
+.venv/
