@@ -117,6 +117,21 @@ local function AnalyzeUnionQuests()
         local isProgGap = connected and (me ~= nil and pe ~= nil) and (mReady ~= pReady)
         local inCurZone = ZoneMatchesCurrent(zone, curZone)
         local isDungeon = IsDungeonCategoryZone(zone, qid, me)
+        local ignored = ns.IsQuestIgnored and ns:IsQuestIgnored(qid) or false
+        local myDone = ns.IsLocalQuestCompleted and ns:IsLocalQuestCompleted(qid) or false
+        local partnerDone = ns.IsPartnerQuestCompleted and ns:IsPartnerQuestCompleted(qid) or false
+        local myPushable = me and (me.pushable ~= false)
+        if me and ns.IsQuestPushable then
+            myPushable = ns:IsQuestPushable(qid)
+            me.pushable = myPushable
+        end
+        local partnerPushable = (pe == nil) or (pe.pushable ~= false)
+        local unshareable = (me ~= nil and myPushable == false) or (pe ~= nil and partnerPushable == false)
+        local shareFail = ns.GetQuestShareFail and ns:GetQuestShareFail(qid) or nil
+        local suppressMiss = ignored or myDone or partnerDone or unshareable
+            or (shareFail and shareFail.permanent)
+            or (ns.ShouldSuppressMissedQuest and ns:ShouldSuppressMissedQuest(qid, pe))
+        local treatAsMissed = isMissingOne and not suppressMiss
 
         local item = {
             kind = "livequest",
@@ -125,10 +140,16 @@ local function AnalyzeUnionQuests()
             zone = zone,
             myEntry = me,
             pEntry = pe,
-            mismatch = isMissingOne,
-            progGap = isProgGap,
+            mismatch = treatAsMissed,
+            rawMissing = isMissingOne,
+            progGap = isProgGap and not ignored,
             inCurZone = inCurZone,
             isDungeon = isDungeon,
+            ignored = ignored,
+            unshareable = unshareable,
+            myDone = myDone,
+            partnerDone = partnerDone,
+            shareFail = shareFail,
         }
 
         allItems[#allItems + 1] = item
@@ -137,14 +158,17 @@ local function AnalyzeUnionQuests()
             zoneOrder[#zoneOrder + 1] = zone
         end
         byZone[zone].items[#byZone[zone].items + 1] = item
-        if isMissingOne then
+        if treatAsMissed then
             byZone[zone].mismatchCnt = byZone[zone].mismatchCnt + 1
             missedItems[#missedItems + 1] = item
-            if me ~= nil and pe == nil then
-                pushableMissed[#pushableMissed + 1] = item
+            if me ~= nil and pe == nil and myPushable ~= false then
+                local fail = shareFail
+                if not fail or not fail.permanent then
+                    pushableMissed[#pushableMissed + 1] = item
+                end
             end
         end
-        if isMissingOne or isProgGap then
+        if treatAsMissed or (isProgGap and not ignored) then
             diffItems[#diffItems + 1] = item
         end
         if inCurZone then
@@ -193,6 +217,8 @@ local function AnalyzeUnionQuests()
         pushableMissed = pushableMissed,
     }
 end
+
+ns.AnalyzeUnionQuests = AnalyzeUnionQuests
 
 function ns:GetQuestMismatchCount()
     if not self.partnerName then
@@ -284,7 +310,7 @@ local function BuildQuestDisplayRows(analysis)
             AppendGroupWithCollapse(
                 rows,
                 "cur_pinned_miss",
-                "|cffffb84d待同步漏接提醒（一人已接 / 一人未接）|r",
+                string.format("|cffffb84d漏接 %d|r", #analysis.missedItems),
                 analysis.missedItems,
                 false
             )
@@ -323,9 +349,7 @@ local function BuildQuestDisplayRows(analysis)
             local zg = analysis.byZone[zName]
             if zg and #zg.items > 0 then
                 local defFold = (not zg.inCur) and (zg.mismatchCnt == 0)
-                local hdrLabel = zg.mismatchCnt > 0
-                    and string.format("%s  |cffffb84d(含 %d 项未对齐)|r", zName, zg.mismatchCnt)
-                    or zName
+                local hdrLabel = zName
                 AppendGroupWithCollapse(rows, "all_zone:" .. zName, hdrLabel, zg.items, defFold)
             end
         end
@@ -437,40 +461,30 @@ function ns:RefreshQuestPanel()
         questCanvas.syncNowBtn:SetPoint("TOPRIGHT", questCanvas.headerBlock, "TOPRIGHT", 0, -1)
     end
 
-    local totalUnion = #analysis.allItems
-    local missCnt = #analysis.missedItems
-    local syncedCnt = math.max(0, totalUnion - missCnt)
-    local summaryLine = ns.partnerName
-        and string.format("双机共 %d 项已接任务  ·  |cff5ce67e已对齐 %d 项|r  ·  %s",
-            totalUnion, syncedCnt,
-            missCnt > 0 and string.format("|cffffb84d漏接缺口 %d 项|r", missCnt) or "|cff5ce67e零漏接|r")
-        or string.format("当前单人任务日志共 %d 项（与身旁队友组队后自动实时比对双方进度）", totalUnion)
+    if questCanvas.subDesc then
+        questCanvas.subDesc:SetText("")
+        questCanvas.subDesc:Hide()
+    end
 
     local zPicked = currentCategory:match("^zone:(.+)$")
     if zPicked then
-        questCanvas.sectionTitle:SetText("区域任务 · " .. zPicked)
-        questCanvas.subDesc:SetText(summaryLine)
+        questCanvas.sectionTitle:SetText(zPicked)
     elseif currentCategory == "curzone" then
         local cz = (analysis.curZone ~= "" and analysis.curZone) or "当前区域"
-        questCanvas.sectionTitle:SetText("当前区域 · " .. cz)
-        questCanvas.subDesc:SetText(summaryLine)
+        questCanvas.sectionTitle:SetText(cz)
     elseif currentCategory == "mismatch" then
-        questCanvas.sectionTitle:SetText("漏接与进度差异排雷")
-        questCanvas.subDesc:SetText("仅展示“一人已接一人未接”或“一人已可交另一人未满”的任务，防止交任务或跑图掉队")
+        questCanvas.sectionTitle:SetText("漏接与差异")
     elseif currentCategory == "dungeon" then
-        questCanvas.sectionTitle:SetText("已接副本关联任务")
-        questCanvas.subDesc:SetText("汇总两人任务日志里所有地下城任务，进本前一眼确认有没有人少接")
+        questCanvas.sectionTitle:SetText("副本关联任务")
     elseif currentCategory == "outdoor" then
-        questCanvas.sectionTitle:SetText("野外精选双人挑战")
-        questCanvas.subDesc:SetText("按你当前等级自动展开适级挑战（《无限》新Boss、越级精英悬赏与猎人名宠进修路线）")
+        questCanvas.sectionTitle:SetText("精选双人挑战")
     else
-        questCanvas.sectionTitle:SetText("全部已接任务（按区折叠）")
-        questCanvas.subDesc:SetText("默认展开当前区域与含差异区域，点击任意区域标题条可自由折叠/展开")
+        questCanvas.sectionTitle:SetText("全部已接任务")
     end
 
     -- 3. 刷新右侧虚拟滚动列表
     local items = BuildQuestDisplayRows(analysis)
-    local listH = math.max(120, panelH - 63 - 45 - 56 - 16)
+    local listH = math.max(120, panelH - 63 - 45 - 38 - 16)
     local visibleRows = math.max(3, math.floor(listH / rowH))
     currentMaxOffset = math.max(0, #items - visibleRows)
     if scrollOffset > currentMaxOffset then
@@ -528,7 +542,7 @@ function ns:RefreshQuestPanel()
         local row = rowPool[slot]
         if not row then
             row = CreateFrame("Button", nil, listContainer)
-            row:RegisterForClicks("LeftButtonUp")
+            row:RegisterForClicks("LeftButtonUp", "RightButtonUp")
             row:EnableMouseWheel(true)
             row:SetScript("OnMouseWheel", OnQuestWheel)
 
@@ -588,13 +602,15 @@ function ns:RefreshQuestPanel()
                 if d.kind == "livequest" then
                     GameTooltip:AddLine("|cffffd100" .. tostring(d.title) .. "|r")
                     GameTooltip:AddLine("所属区域：" .. tostring(d.zone or "任务"), 0.85, 0.88, 0.94)
-                    GameTooltip:AddLine(" ")
-                    if d.myEntry and not d.pEntry and ns.partnerName then
-                        GameTooltip:AddLine("左键：直接向身旁队友推送【共享任务】", 0.45, 0.95, 0.62)
-                    elseif not d.myEntry and d.pEntry then
-                        GameTooltip:AddLine("左键：在小队提醒队友共享，或导航去刚接取点", 0.65, 0.85, 1.0)
-                    else
-                        GameTooltip:AddLine("左键：尝试向小队共享该任务", 0.45, 0.95, 0.62)
+                    if d.unshareable then
+                        GameTooltip:AddLine("[不可共享] 需各自找 NPC 接取", 0.72, 0.72, 0.76, true)
+                    elseif d.partnerDone then
+                        GameTooltip:AddLine("对方已完成", 0.72, 0.72, 0.76)
+                    elseif d.shareFail and d.shareFail.reason then
+                        GameTooltip:AddLine(tostring(d.shareFail.reason), 0.95, 0.72, 0.35)
+                    end
+                    if d.ignored then
+                        GameTooltip:AddLine("已忽略漏接提醒", 0.62, 0.62, 0.68)
                     end
                 elseif d.kind == "featured" then
                     local q = d.quest
@@ -603,15 +619,12 @@ function ns:RefreshQuestPanel()
                     if q.tip then
                         GameTooltip:AddLine("要点：" .. q.tip, 0.72, 0.90, 1.0, true)
                     end
-                    GameTooltip:AddLine(" ")
-                    GameTooltip:AddLine("左键：开启 3D 菱形导航", 0.45, 0.95, 0.62)
-                    GameTooltip:AddLine("Shift+左键：同步 3D 路标给队友", 0.65, 0.85, 1.0)
                 end
                 GameTooltip:Show()
             end)
             row:SetScript("OnLeave", function() GameTooltip:Hide() end)
 
-            row:SetScript("OnClick", function(rSelf)
+            row:SetScript("OnClick", function(rSelf, button)
                 local d = rSelf.itemData
                 if not d then return end
                 if d.kind == "group_hdr" then
@@ -619,21 +632,28 @@ function ns:RefreshQuestPanel()
                     PlaySound(856, "Master")
                     ns:RefreshQuestPanel()
                 elseif d.kind == "livequest" then
-                    if d.myEntry then
-                        if C_QuestLog and C_QuestLog.SetSelectedQuest and QuestLogPushQuest then
-                            pcall(C_QuestLog.SetSelectedQuest, d.qid)
-                            local okPush = pcall(QuestLogPushQuest)
-                            if okPush then
-                                ns:Print("已向队友推送共享任务：《" .. tostring(d.title) .. "》")
+                    if button == "RightButton" then
+                        if ns.ToggleQuestIgnored then
+                            ns:ToggleQuestIgnored(d.qid)
+                            ns:RefreshQuestPanel()
+                            if _G.WowfHunterSuite and _G.WowfHunterSuite.RefreshTopTabs then
+                                _G.WowfHunterSuite:RefreshTopTabs()
                             end
+                        end
+                        return
+                    end
+                    if d.unshareable or d.ignored or d.partnerDone then
+                        if (not d.myEntry) and ns.lastMissedQuest and ns.lastMissedQuest.qid == d.qid then
+                            ns:NavigateToMissedQuest()
+                        end
+                        return
+                    end
+                    if d.myEntry then
+                        if ns.TryPushQuestToPartner then
+                            ns:TryPushQuestToPartner(d.qid, d.title)
                         end
                     elseif ns.lastMissedQuest and ns.lastMissedQuest.qid == d.qid then
                         ns:NavigateToMissedQuest()
-                    elseif IsInGroup() then
-                        local sendFn = (C_ChatInfo and C_ChatInfo.SendChatMessage) or SendChatMessage
-                        if sendFn then
-                            pcall(sendFn, "[双猎助手] 请在任务日志把《" .. tostring(d.title) .. "》点一下共享任务给我！", "PARTY")
-                        end
                     end
                 elseif d.kind == "featured" and d.quest and d.quest.mapID and d.quest.x and d.quest.y then
                     ns:SetCoopWaypoint(d.quest.mapID, d.quest.x, d.quest.y, d.quest.name, IsShiftKeyDown(), nil)
@@ -668,8 +688,8 @@ function ns:RefreshQuestPanel()
             row.line1Left:SetPoint("LEFT", row, "LEFT", 14, 0)
             row.line1Left:SetPoint("RIGHT", row.foldBadge, "LEFT", -10, 0)
 
-            local sign = item.collapsed and "|cff9ec5e8[+] 点击展开|r" or "|cffb8b8c4[-] 点击收起|r"
-            row.line1Left:SetText(string.format("|cffffd100%s|r  |cffc8c8d2(%d项)|r", item.title or "分组", item.count or 0))
+            local sign = item.collapsed and "|cff9ec5e8[+]|r" or "|cffb8b8c4[-]|r"
+            row.line1Left:SetText(string.format("|cffffd100%s|r  |cffc8c8d2(%d)|r", item.title or "分组", item.count or 0))
             row.foldBadge:SetText(sign)
 
         elseif item.kind == "livequest" then
@@ -684,10 +704,18 @@ function ns:RefreshQuestPanel()
             row.line2:SetFont(STANDARD_TEXT_FONT, math.max(11, fs - 2), "")
 
             row.line1Left:ClearAllPoints()
-            row.line1Left:SetPoint("TOPLEFT", row, "TOPLEFT", 12, -6)
+            row.line1Left:SetPoint("LEFT", row, "LEFT", 12, 0)
             row.line1Left:SetPoint("RIGHT", row.myCol, "LEFT", -10, 0)
+            row.line2:Hide()
+            row.myCol:ClearAllPoints()
+            row.myCol:SetPoint("RIGHT", row.pCol, "LEFT", -8, 0)
+            row.pCol:ClearAllPoints()
+            row.pCol:SetPoint("RIGHT", row, "RIGHT", -10, 0)
 
-            if item.mismatch then
+            if item.ignored or item.unshareable or item.partnerDone or item.myDone then
+                row.bg:SetColorTexture(0.18, 0.18, 0.20, 0.22)
+                row.leftAccent:Hide()
+            elseif item.mismatch then
                 row.bg:SetColorTexture(0.42, 0.22, 0.05, 0.32)
                 row.leftAccent:SetColorTexture(1.0, 0.68, 0.15, 0.95)
                 row.leftAccent:Show()
@@ -703,27 +731,38 @@ function ns:RefreshQuestPanel()
             local showZonePrefix = (currentCategory == "mismatch" or currentCategory == "dungeon")
             local dTag = item.isDungeon and "|cff7ec8ff[副本]|r " or ""
             local zTag = showZonePrefix and ("|cff8e8e96[" .. tostring(item.zone or "区域") .. "]|r ") or ""
-            row.line1Left:SetText(string.format("%s%s|cffffd100%s|r", dTag, zTag, item.title or "任务"))
-            row.myCol:SetText(FormatLiveProgPill("我", item.myEntry, true))
-            row.pCol:SetText(FormatLiveProgPill(pLabel, item.pEntry, self.partnerName ~= nil))
-
-            if item.mismatch then
-                if item.myEntry and not item.pEntry then
-                    row.line2:SetText("|cffffb84d队友尚未接取此任务 · 左键直接向队友推送【共享任务】|r")
-                else
-                    row.line2:SetText("|cffffb84d你尚未接取此任务 · 左键请求队友共享或开启 3D 导航找 NPC|r")
-                end
-            elseif item.progGap then
-                row.line2:SetText("|cff88d8ff一人已达标可交，另一人尚差目标怪 · 注意等队友打满再撤离|r")
+            local extraTag = ""
+            local titleColor = "|cffffd100"
+            if item.ignored then
+                extraTag = "|cff8e8e96[已忽略]|r "
+                titleColor = "|cff9a9aa4"
+            elseif item.unshareable then
+                extraTag = "|cff8e8e96[不可共享]|r "
+                titleColor = "|cff9a9aa4"
+            elseif item.partnerDone then
+                extraTag = "|cff8e8e96[对方已完成]|r "
+                titleColor = "|cff9a9aa4"
+            elseif item.shareFail and item.shareFail.reason then
+                extraTag = "|cffc8a060[" .. tostring(item.shareFail.reason) .. "]|r "
+            end
+            row.line1Left:SetText(string.format("%s%s%s%s%s|r", dTag, zTag, extraTag, titleColor, item.title or "任务"))
+            if item.myDone then
+                row.myCol:SetText(string.format("%s 我:|cff5ce67e已完成|r", ns.ICONS.READY))
             else
-                row.line2:SetText("|cff9298a4双人同向推进中 · 左键可尝试向小队共享该任务|r")
+                row.myCol:SetText(FormatLiveProgPill("我", item.myEntry, true))
+            end
+            if item.partnerDone then
+                row.pCol:SetText(string.format("%s %s:|cff5ce67e已完成|r", ns.ICONS.READY, pLabel))
+            else
+                row.pCol:SetText(FormatLiveProgPill(pLabel, item.pEntry, self.partnerName ~= nil))
             end
 
         elseif item.kind == "featured" then
             local q = item.quest
             local mySt = self:GetLocalQuestState(q.id)
             local pSt = self:GetPartnerQuestState(q.id)
-            local mismatch = (pSt ~= nil) and ((mySt == "missing" and pSt ~= "missing") or (mySt ~= "missing" and pSt == "missing"))
+            local mismatch = (pSt ~= nil) and (mySt ~= "completed") and (pSt ~= "completed")
+                and ((mySt == "missing" and pSt ~= "missing") or (mySt ~= "missing" and pSt == "missing"))
 
             row.foldBadge:Hide()
             row.myCol:Show()
@@ -738,6 +777,11 @@ function ns:RefreshQuestPanel()
             row.line1Left:ClearAllPoints()
             row.line1Left:SetPoint("TOPLEFT", row, "TOPLEFT", 12, -6)
             row.line1Left:SetPoint("RIGHT", row.myCol, "LEFT", -10, 0)
+            row.myCol:ClearAllPoints()
+            row.myCol:SetPoint("TOPRIGHT", row.pCol, "TOPLEFT", -8, 0)
+            row.pCol:ClearAllPoints()
+            row.pCol:SetPoint("TOPRIGHT", row, "TOPRIGHT", -10, -7)
+            row.line2:Show()
 
             if mismatch then
                 row.bg:SetColorTexture(0.42, 0.22, 0.05, 0.30)
@@ -758,11 +802,7 @@ function ns:RefreshQuestPanel()
     end
 
     if suite and suite.SetFooterText then
-        if currentCategory == "outdoor" then
-            suite:SetFooterText("左键挑战条目：开启 3D 菱形导航    ·    Shift+左键：同步导航路标给队友")
-        else
-            suite:SetFooterText("左键未对齐任务：一键推送【共享任务】给队友或开启导航    ·    点击分组条可折叠/展开")
-        end
+        suite:SetFooterText("")
     end
 end
 
@@ -779,7 +819,7 @@ local function BuildQuestCanvas(hostBody)
 
     -- 2. 右侧内容区头部
     local headerBlock = CreateFrame("Frame", nil, questCanvas)
-    headerBlock:SetHeight(48)
+    headerBlock:SetHeight(28)
     headerBlock:SetPoint("TOPLEFT", navPane, "TOPRIGHT", 18, -6)
     headerBlock:SetPoint("TOPRIGHT", questCanvas, "TOPRIGHT", -6, -6)
     questCanvas.headerBlock = headerBlock
@@ -788,19 +828,14 @@ local function BuildQuestCanvas(hostBody)
     pushMissedBtn:SetPoint("TOPRIGHT", headerBlock, "TOPRIGHT", 0, -1)
     pushMissedBtn:SetScript("OnClick", function(btn)
         local target = btn._pushItem
-        if target and target.qid and C_QuestLog and C_QuestLog.SetSelectedQuest and QuestLogPushQuest then
-            pcall(C_QuestLog.SetSelectedQuest, target.qid)
-            local ok = pcall(QuestLogPushQuest)
-            if ok then
-                ns:Print("已向队友发起共享任务：《" .. tostring(target.title) .. "》")
-            end
+        if target and target.qid and ns.TryPushQuestToPartner then
+            ns:TryPushQuestToPartner(target.qid, target.title)
         end
     end)
     pushMissedBtn:SetScript("OnEnter", function(btn)
         GameTooltip:SetOwner(btn, "ANCHOR_TOP")
-        GameTooltip:AddLine("一键共享队友漏接的任务", 1, 0.82, 0)
         if btn._pushItem then
-            GameTooltip:AddLine("点击向队友推送：《" .. tostring(btn._pushItem.title) .. "》", 0.85, 0.94, 1.0, true)
+            GameTooltip:AddLine(tostring(btn._pushItem.title), 1, 0.82, 0)
         end
         GameTooltip:Show()
     end)
@@ -828,14 +863,7 @@ local function BuildQuestCanvas(hostBody)
     ns.ApplySoftShadow(sectionTitle)
     questCanvas.sectionTitle = sectionTitle
 
-    local subDesc = headerBlock:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    subDesc:SetPoint("BOTTOMLEFT", headerBlock, "BOTTOMLEFT", 2, 2)
-    subDesc:SetPoint("BOTTOMRIGHT", headerBlock, "BOTTOMRIGHT", -4, 2)
-    subDesc:SetJustifyH("LEFT")
-    subDesc:SetWordWrap(false)
-    subDesc:SetTextColor(0.76, 0.78, 0.84)
-    ns.ApplySoftShadow(subDesc)
-    questCanvas.subDesc = subDesc
+    questCanvas.subDesc = nil
 
     local sectionLine = questCanvas:CreateTexture(nil, "BORDER")
     sectionLine:SetHeight(1)

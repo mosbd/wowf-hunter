@@ -922,6 +922,21 @@ local function BuildSettingsCanvas(hostBody)
     MakeDbgBtn(178, -202, 142, "打印双机通信快照", function()
         suite:PrintDiagnostics()
     end)
+    MakeDbgBtn(328, -202, 142, "清空首领战绩", function()
+        if suite.coopNS and suite.coopNS.db and suite.coopNS.db.clearRecords then
+            wipe(suite.coopNS.db.clearRecords)
+            if suite.coopNS.RefreshMainPanel then suite.coopNS:RefreshMainPanel() end
+            suite:Print("首领挑战榜记录已清空。")
+        end
+    end)
+    MakeDbgBtn(18, -234, 142, "清空狩猎纪念册", function()
+        if suite.rareNS and suite.rareNS.db and suite.rareNS.db.history then
+            wipe(suite.rareNS.db.history)
+            if suite.rareNS.RefreshZoneGuide then suite.rareNS:RefreshZoneGuide() end
+            if suite.rareNS.RefreshWorldMapPins then suite.rareNS:RefreshWorldMapPins(true) end
+            suite:Print("狩猎纪念册记录已清空。")
+        end
+    end)
 
     resetPageBtn:SetScript("OnClick", function()
         local cat = suite.settingsCategory
@@ -1026,7 +1041,7 @@ function suite:RefreshSettingsCanvas()
     end
     isRefreshingSettings = false
 
-    self:SetFooterText("拖拽右下角可自由调整窗口尺寸  ·  窗口位置、宽高与字号在全模块间自动共享")
+    self:SetFooterText("")
 end
 
 -- ============================================================================

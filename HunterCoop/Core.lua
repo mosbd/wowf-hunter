@@ -129,6 +129,7 @@ local DEFAULTS = {
     clearRecords = {},       -- 通关与Boss击杀纪念记录
     hudPos = {},             -- 三大协同浮窗拖拽记忆坐标
     knownQuests = {},        -- [playerShortName] = { [qid] = { title, zone, isDungeon } } 穿透原生任务栏折叠
+    ignoredQuests = {},      -- [questID] = true  玩家手动忽略的漏接提醒（可右键恢复）
 }
 
 ns.registeredHuds = {}
@@ -258,6 +259,8 @@ function ns:BuildQuestLogEntry(qid, rawTitle, zoneHeader, fallbackIsDungeon)
         or (self.DUNGEON_QUEST_MAP and self.DUNGEON_QUEST_MAP[qid])
         or "任务"
 
+    local isPushable = self:IsQuestPushable(qid)
+
     local isDungeonQ = (fallbackIsDungeon == true)
         or ((self.DUNGEON_QUEST_MAP and self.DUNGEON_QUEST_MAP[qid] ~= nil) or false)
     if not isDungeonQ and C_QuestLog and C_QuestLog.GetQuestTagInfo then
@@ -287,6 +290,7 @@ function ns:BuildQuestLogEntry(qid, rawTitle, zoneHeader, fallbackIsDungeon)
         prog = progStr,
         ready = isComp,
         isDungeon = isDungeonQ,
+        pushable = isPushable,
     }
 end
 
@@ -477,6 +481,293 @@ function ns:GetLocalQuestState(questID)
     return "missing"
 end
 
+-- ============================================================================
+-- 任务共享资格 / 漏接判定 / 忽略列表（供任务对齐面板与防漏接提醒共用）
+-- ============================================================================
+ns.questShareFails = ns.questShareFails or {} -- [questID] = { kind, reason, permanent }
+ns.pendingShareQuest = nil
+
+local SHARE_FAIL_LABELS = {
+    unshareable = "不可共享",
+    ineligible = "缺前置/不满足条件",
+    already_done = "对方已完成",
+    onquest = "对方已接",
+    busy = "对方忙碌",
+    declined = "对方拒绝",
+    log_full = "对方任务日志已满",
+    dead = "对方已死亡",
+    too_far = "距离过远",
+}
+
+local SHARE_FAIL_PERMANENT = {
+    unshareable = true,
+    ineligible = true,
+    already_done = true,
+    onquest = true,
+}
+
+-- 1.60.1 实机 GlobalStrings：不存在 ERR_QUEST_PUSH_NOT_ELIGIBLE_S；
+-- “对方不满足条件”对应 ERR_QUEST_PUSH_INVALID_S（zhCN: 无法与%s共享任务）。
+local SHARE_MSG_SPECS = {
+    { key = "ERR_QUEST_PUSH_SUCCESS_S", kind = "success", fallback = "已与%s共享任务", fallbackEn = "Sharing quest with %s" },
+    { key = "ERR_QUEST_PUSH_ACCEPTED_S", kind = "accepted", fallback = "%s接受了你的任务", fallbackEn = "%s has accepted your quest" },
+    { key = "ERR_QUEST_PUSH_INVALID_S", kind = "ineligible", fallback = "无法与%s共享任务", fallbackEn = "%s is not eligible for that quest" },
+    { key = "ERR_QUEST_PUSH_ALREADY_DONE_S", kind = "already_done", fallback = "%s已经完成这个任务了", fallbackEn = "%s has completed that quest" },
+    { key = "ERR_QUEST_PUSH_ONQUEST_S", kind = "onquest", fallback = "%s已经有这个任务了", fallbackEn = "%s is already on that quest" },
+    { key = "ERR_QUEST_PUSH_BUSY_S", kind = "busy", fallback = "%s很忙", fallbackEn = "%s is busy" },
+    { key = "ERR_QUEST_PUSH_NOT_ALLOWED_S", kind = "unshareable", fallback = "无法共享该任务", fallbackEn = "That quest cannot be shared" },
+    { key = "ERR_QUEST_PUSH_DECLINED_S", kind = "declined", fallback = "%s拒绝了你的任务", fallbackEn = "%s has declined your quest" },
+    { key = "ERR_QUEST_PUSH_LOG_FULL_S", kind = "log_full", fallback = "%s的任务记录已满", fallbackEn = "%s's quest log is full" },
+    { key = "ERR_QUEST_PUSH_DEAD_S", kind = "dead", fallback = "%s死了", fallbackEn = "%s is dead" },
+    { key = "ERR_QUEST_PUSH_TIMER_EXPIRED_S", kind = "expired", fallback = "任务共享已过期", fallbackEn = "Quest sharing timer has expired" },
+    { key = "ERR_QUEST_PUSH_NOT_IN_PARTY_S", kind = "not_in_party", fallback = "你不在一个小队中", fallbackEn = "You are not in a party" },
+    { key = "ERR_QUEST_PUSH_TOO_FAR_S", kind = "too_far", fallback = "%s距离太远", fallbackEn = "%s is too far away" },
+}
+
+local function StripTrailingPunct(s)
+    return (tostring(s or ""):gsub("[%s%.!。！]+$", ""))
+end
+
+local function MatchGlobalFormat(msg, fmt)
+    if type(msg) ~= "string" or type(fmt) ~= "string" or fmt == "" then
+        return false
+    end
+    local cleanMsg = StripTrailingPunct(msg)
+    local cleanFmt = StripTrailingPunct(fmt)
+    if not cleanFmt:find("%s", 1, true) then
+        return cleanMsg == cleanFmt
+    end
+    local prefix, suffix = cleanFmt:match("^(.-)%%s(.*)$")
+    if prefix == nil then
+        return false
+    end
+    if prefix ~= "" and cleanMsg:sub(1, #prefix) ~= prefix then
+        return false
+    end
+    if suffix ~= "" then
+        if #cleanMsg < (#prefix + #suffix) then
+            return false
+        end
+        if cleanMsg:sub(-#suffix) ~= suffix then
+            return false
+        end
+    elseif #cleanMsg < #prefix then
+        return false
+    end
+    return true
+end
+
+function ns.ClassifyQuestShareMessage(msg)
+    if not msg or ns.IsSecret(msg) or type(msg) ~= "string" or msg == "" then
+        return nil
+    end
+    for _, spec in ipairs(SHARE_MSG_SPECS) do
+        local globalFmt = _G[spec.key]
+        if type(globalFmt) == "string" and MatchGlobalFormat(msg, globalFmt) then
+            return spec.kind, SHARE_FAIL_LABELS[spec.kind]
+        end
+        if MatchGlobalFormat(msg, spec.fallback) or MatchGlobalFormat(msg, spec.fallbackEn) then
+            return spec.kind, SHARE_FAIL_LABELS[spec.kind]
+        end
+    end
+    return nil
+end
+
+function ns:IsQuestPushable(questID)
+    if not questID then
+        return false
+    end
+    if C_QuestLog and C_QuestLog.IsPushableQuest then
+        local ok, pushable = pcall(C_QuestLog.IsPushableQuest, questID)
+        if ok and not ns.IsSecret(pushable) then
+            return pushable == true
+        end
+    end
+    return true
+end
+
+function ns:IsQuestIgnored(questID)
+    if not questID or not self.db or type(self.db.ignoredQuests) ~= "table" then
+        return false
+    end
+    return self.db.ignoredQuests[questID] == true or self.db.ignoredQuests[tostring(questID)] == true
+end
+
+function ns:SetQuestIgnored(questID, ignored)
+    if not questID then
+        return false
+    end
+    self.db = self.db or _G.HunterCoopDB or {}
+    self.db.ignoredQuests = self.db.ignoredQuests or {}
+    if ignored then
+        self.db.ignoredQuests[questID] = true
+        self.db.ignoredQuests[tostring(questID)] = nil
+    else
+        self.db.ignoredQuests[questID] = nil
+        self.db.ignoredQuests[tostring(questID)] = nil
+    end
+    return true
+end
+
+function ns:ToggleQuestIgnored(questID)
+    local nextVal = not self:IsQuestIgnored(questID)
+    self:SetQuestIgnored(questID, nextVal)
+    return nextVal
+end
+
+function ns:GetQuestShareFail(questID)
+    if not questID then
+        return nil
+    end
+    return self.questShareFails and self.questShareFails[questID] or nil
+end
+
+function ns:RecordQuestShareFail(questID, kind, reason)
+    if not questID or not kind then
+        return
+    end
+    self.questShareFails = self.questShareFails or {}
+    self.questShareFails[questID] = {
+        kind = kind,
+        reason = reason or SHARE_FAIL_LABELS[kind] or kind,
+        permanent = SHARE_FAIL_PERMANENT[kind] == true,
+    }
+end
+
+function ns:ClearQuestShareFail(questID)
+    if self.questShareFails and questID then
+        self.questShareFails[questID] = nil
+    end
+end
+
+function ns:IsPartnerQuestCompleted(questID)
+    if not questID then
+        return false
+    end
+    local st = self.partnerQuests and self.partnerQuests[questID]
+    return st == "completed"
+end
+
+function ns:IsLocalQuestCompleted(questID)
+    return self:GetLocalQuestState(questID) == "completed"
+end
+
+function ns:GetQuestShareFailLabel(questID)
+    local fail = self:GetQuestShareFail(questID)
+    return fail and fail.reason or nil
+end
+
+function ns:ShouldSuppressMissedQuest(questID, partnerEntry)
+    if not questID then
+        return true
+    end
+    if self:IsQuestIgnored(questID) then
+        return true
+    end
+    if self:IsLocalQuestCompleted(questID) or self:IsPartnerQuestCompleted(questID) then
+        return true
+    end
+    local fail = self:GetQuestShareFail(questID)
+    if fail and fail.permanent then
+        return true
+    end
+    if partnerEntry and partnerEntry.pushable == false then
+        return true
+    end
+    if C_QuestLog and C_QuestLog.IsOnQuest then
+        local okOn, onQ = pcall(C_QuestLog.IsOnQuest, questID)
+        if okOn and onQ == true and not self:IsQuestPushable(questID) then
+            return true
+        end
+    end
+    return false
+end
+
+function ns:ShouldAlertMissedQuest(questID)
+    if not questID then
+        return false
+    end
+    if self:GetLocalQuestState(questID) ~= "missing" then
+        return false
+    end
+    local pe = self.partnerActiveQuests and self.partnerActiveQuests[questID] or nil
+    if self:ShouldSuppressMissedQuest(questID, pe) then
+        return false
+    end
+    return true
+end
+
+function ns:BeginPendingQuestShare(questID, title)
+    self.pendingShareQuest = {
+        qid = questID,
+        title = title,
+        at = (GetTime and GetTime()) or 0,
+    }
+end
+
+function ns:HandleQuestShareSystemMessage(msg)
+    local kind, reason = ns.ClassifyQuestShareMessage(msg)
+    if not kind then
+        return false
+    end
+    local pending = self.pendingShareQuest
+    if kind == "success" or kind == "accepted" then
+        if pending and pending.qid then
+            self:ClearQuestShareFail(pending.qid)
+        end
+        self.pendingShareQuest = nil
+        if self.RefreshQuestPanel then
+            self:RefreshQuestPanel()
+        end
+        return true
+    end
+    if pending and pending.qid then
+        if kind ~= "expired" and kind ~= "not_in_party" then
+            self:RecordQuestShareFail(pending.qid, kind, reason)
+        end
+        self.pendingShareQuest = nil
+        if self.RefreshQuestPanel then
+            self:RefreshQuestPanel()
+        end
+        if self.RefreshMainPanel then
+            self:RefreshMainPanel()
+        end
+        if _G.WowfHunterSuite and _G.WowfHunterSuite.RefreshTopTabs then
+            _G.WowfHunterSuite:RefreshTopTabs()
+        end
+    end
+    return true
+end
+
+function ns:TryPushQuestToPartner(questID, title)
+    if not questID then
+        return false
+    end
+    if not self:IsQuestPushable(questID) then
+        self:RecordQuestShareFail(questID, "unshareable", SHARE_FAIL_LABELS.unshareable)
+        if self.RefreshQuestPanel then
+            self:RefreshQuestPanel()
+        end
+        return false
+    end
+    local fail = self:GetQuestShareFail(questID)
+    if fail and fail.permanent then
+        return false
+    end
+    if not (C_QuestLog and C_QuestLog.SetSelectedQuest and QuestLogPushQuest) then
+        return false
+    end
+    pcall(C_QuestLog.SetSelectedQuest, questID)
+    self:BeginPendingQuestShare(questID, title)
+    local okPush = pcall(QuestLogPushQuest)
+    return okPush == true
+end
+
+function ns:IsSuiteDebugMode()
+    local suite = _G.WowfHunterSuite
+    return suite and suite.GetShared and suite:GetShared("debugMode", false) == true
+end
+
 -- 开启暴雪原生 3D 菱形导航（可选同步推给队友）
 function ns:SetCoopWaypoint(uiMapID, x, y, label, shareToPartner, fromPeer)
     if not uiMapID or not x or not y then
@@ -640,7 +931,13 @@ SLASH_HUNTERCOOP2 = "/huntercoop"
 SlashCmdList["HUNTERCOOP"] = HandleSlash
 
 local function SanitizeCoopDB(db)
-    if not db or type(db.clearRecords) ~= "table" then
+    if not db then
+        return
+    end
+    if type(db.ignoredQuests) ~= "table" then
+        db.ignoredQuests = {}
+    end
+    if type(db.clearRecords) ~= "table" then
         return
     end
     for i = #db.clearRecords, 1, -1 do
