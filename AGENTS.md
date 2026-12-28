@@ -13,7 +13,8 @@ HunterCoop/          双人任务对齐、14大副本多层平面图与闭环路
   SuiteShell.lua     与 RareHunter/SuiteShell.lua 字节级完全一致的幂等镜像（兼容字母序加载与独立运行）
   CoopData.lua       副本章节、地图切片ID、任务链、路牌步骤、寻宝点与“指哪讲哪”词库（顶部含 Schema 契约）
   CoopSync.lua       双机实时握手、任务/装备/宠血/假死/地图打点同步协议（顶部含分片与报文契约）
-  QuestPanel.lua     独立【任务对齐】主页签（智能视图 + 漏接置顶 + 动态区域分类）
+  QuestPrereqData.lua 任务前置提示表与 Questie 只读钩子（仅收录已核实任务链）
+  QuestPanel.lua     独立【任务对齐】主页签（当前区域 / 全局对齐 / 可交任务 / 副本 / 全部）
   MainPanel.lua      【副本导游】主页签（按初/进/中阶可折叠导航 + 任务/跑图双子视图）
   RouteTracker.lua   屏幕侧边路牌 + WorldMapFrame 副本地图拼接画布与 Alt+左键双机打点
   TacticalHUD.lua    顶部通知卡、指哪讲哪双人对照卡、双猎战术坞与快捷键代理

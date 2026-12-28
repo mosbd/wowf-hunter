@@ -2,10 +2,11 @@ local _, ns = ...
 
 local questCanvas
 local rowPool = {}
-local currentCategory = "curzone" -- "curzone" | "mismatch" | "dungeon" | "all" | "outdoor" | "zone:<name>"
+local currentCategory = "curzone" -- "curzone" | "mismatch" | "turnin" | "dungeon" | "all" | "zone:<name>"
 local scrollOffset = 0
 local currentMaxOffset = 0
 local isSyncingSlider = false
+local questContextMenu
 
 -- 记录折叠状态：左栏“按区域分类”大组 + 右表内联分组头
 local navZoneGroupCollapsed = false
@@ -43,25 +44,29 @@ local function FormatMismatchEmptyText()
         return "尚未连接到队友（组队后自动实时核对漏接任务）"
     end
     if not st.synced then
-        return "正在同步队友任务日志，完成后会显示真实漏接与差异"
+        return "正在同步队友任务日志，完成后会显示真实全局对齐结果"
     end
     return "太棒了！你们两人的任务接取与完成状态 100% 同步！"
 end
 ns.FormatMismatchEmptyText = FormatMismatchEmptyText
 
-local function FitSyncNowBtnWidth(btn, label)
+local function FitButtonWidth(btn, minW)
     if not btn then
         return
     end
-    local minW = (label == "刷新同步") and 88 or 120
     local fsObj = btn.GetFontString and btn:GetFontString() or btn.Text
     local textW = (fsObj and fsObj.GetStringWidth and fsObj:GetStringWidth()) or 0
-    local width = math.max(minW, math.ceil((textW or 0) + 26))
+    local width = math.max(minW or 88, math.ceil((textW or 0) + 26))
     if btn.SetWidth then
         btn:SetWidth(width)
     elseif btn.SetSize then
         btn:SetSize(width, 22)
     end
+end
+
+local function FitSyncNowBtnWidth(btn, label)
+    local minW = (label == "刷新同步") and 88 or 120
+    FitButtonWidth(btn, minW)
 end
 
 local function FormatLiveProgPill(whoLabel, entry, isConnected, partnerSyncPending)
@@ -80,19 +85,6 @@ local function FormatLiveProgPill(whoLabel, entry, isConnected, partnerSyncPendi
     return string.format("%s %s:|cffffd100%s|r", ns.ICONS.READY, whoLabel, entry.prog or "已接")
 end
 ns.FormatLiveProgPill = FormatLiveProgPill
-
-local function FormatStaticQuestPill(whoLabel, st)
-    if st == "completed" then
-        return string.format("%s %s:|cff5ce67e已完成|r", ns.ICONS.READY, whoLabel)
-    elseif st == "ready" then
-        return string.format("%s %s:|cff5ce67e可交!|r", ns.ICONS.READY, whoLabel)
-    elseif st == "active" then
-        return string.format("%s %s:|cffffd100已接|r", ns.ICONS.READY, whoLabel)
-    elseif st == "missing" then
-        return string.format("%s %s:|cffff6666未接|r", ns.ICONS.NOTREADY, whoLabel)
-    end
-    return string.format("%s |cff888892%s:待连线|r", ns.ICONS.WAITING, whoLabel)
-end
 
 local function ZoneMatchesCurrent(questZone, curZone)
     if not questZone or not curZone or curZone == "" then
@@ -120,6 +112,122 @@ local function IsDungeonCategoryZone(zoneName, qid, myEntry)
     return false
 end
 
+local function EntryReady(entry)
+    return entry and (entry.ready or entry.prog == "可交!") or false
+end
+
+local function FormatAlignBadge(mismatchCnt, total)
+    total = total or 0
+    mismatchCnt = mismatchCnt or 0
+    if mismatchCnt > 0 then
+        return string.format("|cffffb84d!%d|r/%d", mismatchCnt, total)
+    end
+    return tostring(total)
+end
+ns.FormatAlignBadge = FormatAlignBadge
+
+local function FormatQuestCapText(myCount, partnerCount, partnerSynced)
+    local text = string.format("我 %d/40", myCount or 0)
+    if partnerSynced then
+        text = text .. string.format(" · 队友 %d/40", partnerCount or 0)
+    end
+    return text
+end
+ns.FormatQuestCapText = FormatQuestCapText
+
+local function IntraZoneRank(item)
+    if item.ignored then
+        return 50
+    end
+    if item.mismatch then
+        if item.pushableMiss then
+            return 10
+        end
+        return 20
+    end
+    if item.bothReady then
+        return 30
+    end
+    if item.oneReady then
+        return 40
+    end
+    return 45
+end
+
+local function SortIntraZoneItems(list)
+    table.sort(list, function(a, b)
+        local ra, rb = IntraZoneRank(a), IntraZoneRank(b)
+        if ra ~= rb then
+            return ra < rb
+        end
+        if a.title ~= b.title then
+            return tostring(a.title or "") < tostring(b.title or "")
+        end
+        return (a.qid or 0) < (b.qid or 0)
+    end)
+end
+
+local function ZoneQuestCount(analysis, zoneName)
+    local zg = analysis.byZone and analysis.byZone[zoneName]
+    return zg and #zg.items or 0
+end
+
+local function ZoneMismatchCount(analysis, zoneName)
+    local zg = analysis.byZone and analysis.byZone[zoneName]
+    return zg and zg.mismatchCnt or 0
+end
+
+local function SortCrossZoneItems(list, analysis, rankFn, zoneCountFn)
+    table.sort(list, function(a, b)
+        local ra, rb = rankFn(a), rankFn(b)
+        if ra ~= rb then
+            return ra < rb
+        end
+        if a.inCurZone ~= b.inCurZone then
+            return a.inCurZone
+        end
+        local ca, cb = zoneCountFn(analysis, a.zone), zoneCountFn(analysis, b.zone)
+        if ca ~= cb then
+            return ca > cb
+        end
+        local ma, mb = ZoneMismatchCount(analysis, a.zone), ZoneMismatchCount(analysis, b.zone)
+        if ma ~= mb then
+            return ma > mb
+        end
+        if a.zone ~= b.zone then
+            return tostring(a.zone or "") < tostring(b.zone or "")
+        end
+        return (a.qid or 0) < (b.qid or 0)
+    end)
+end
+
+local function MismatchRank(item)
+    if item.mismatch then
+        if item.myEntry and not item.pEntry and item.pushableMiss then
+            return 11
+        end
+        if item.pEntry and not item.myEntry and item.partnerPushableMiss then
+            return 12
+        end
+        return 20
+    end
+    return 30
+end
+
+local function TurninRank(item)
+    if item.bothReady then
+        return 10
+    end
+    if item.turninCleanup then
+        return 20
+    end
+    return 30
+end
+
+local function TurninZoneCount(analysis, zoneName)
+    return analysis.turninZoneCount and analysis.turninZoneCount[zoneName] or 0
+end
+
 -- 汇总并分类你与队友当前的全部已接任务
 local function AnalyzeUnionQuests()
     local myList = ns:ScanActiveQuestLogEntries()
@@ -145,6 +253,7 @@ local function AnalyzeUnionQuests()
     local connected = (ns.partnerName ~= nil)
     local syncSt = ReadQuestSyncStatus()
     local partnerSyncPending = connected and not syncSt.synced
+    local partnerSynced = connected and syncSt.synced
 
     local allItems = {}
     local byZone = {}
@@ -152,8 +261,12 @@ local function AnalyzeUnionQuests()
     local curZoneItems = {}
     local missedItems = {}
     local diffItems = {}
+    local mismatchItems = {}
     local dungeonItems = {}
+    local turninItems = {}
     local pushableMissed = {}
+    local turninZoneCount = {}
+    local curZoneMismatchCnt = 0
 
     for _, qid in ipairs(unionIds) do
         local me = myById[qid]
@@ -173,8 +286,8 @@ local function AnalyzeUnionQuests()
         if (not hint or hint == "") and ns.GetQuestObjectiveHint then
             hint = ns:GetQuestObjectiveHint(qid)
         end
-        local pReady = pe and (pe.ready or pe.prog == "可交!") or false
-        local mReady = me and (me.ready or me.prog == "可交!") or false
+        local pReady = EntryReady(pe)
+        local mReady = EntryReady(me)
 
         local isMissingOne = connected and (not partnerSyncPending) and ((me == nil and pe ~= nil) or (me ~= nil and pe == nil))
         local isProgGap = connected and (not partnerSyncPending) and (me ~= nil and pe ~= nil) and (mReady ~= pReady)
@@ -191,10 +304,23 @@ local function AnalyzeUnionQuests()
         local partnerPushable = (pe == nil) or (pe.pushable ~= false)
         local unshareable = (me ~= nil and myPushable == false) or (pe ~= nil and partnerPushable == false)
         local shareFail = ns.GetQuestShareFail and ns:GetQuestShareFail(qid) or nil
-        local suppressMiss = ignored or myDone or partnerDone or unshareable
-            or (shareFail and shareFail.permanent)
-            or (ns.ShouldSuppressMissedQuest and ns:ShouldSuppressMissedQuest(qid, pe))
-        local treatAsMissed = isMissingOne and not suppressMiss
+        local prereqBlocked = (shareFail and (shareFail.prereqBlocked or shareFail.kind == "ineligible")) or false
+        local missingSideDone = (me == nil and myDone) or (pe == nil and partnerDone)
+        local unaligned = isMissingOne and (not ignored) and (not missingSideDone)
+        local pushableMiss = unaligned and me ~= nil and pe == nil and myPushable ~= false and (not prereqBlocked) and (not unshareable)
+        local partnerPushableMiss = unaligned and pe ~= nil and me == nil and partnerPushable ~= false and (not prereqBlocked) and (not unshareable)
+        local bothReady = (me ~= nil and pe ~= nil and mReady and pReady)
+        local oneReady = (mReady ~= pReady) and (
+            (me ~= nil and pe ~= nil)
+            or (mReady and partnerDone)
+            or (pReady and myDone)
+            or (mReady and pe == nil)
+            or (pReady and me == nil)
+        )
+        local turninCleanup = (mReady and partnerDone and not pReady) or (pReady and myDone and not mReady)
+        local treatAsMissed = unaligned and (not unshareable) and (not prereqBlocked)
+            and not (shareFail and shareFail.permanent)
+            and not (ns.ShouldSuppressMissedQuest and ns:ShouldSuppressMissedQuest(qid, pe) and not unaligned)
 
         local item = {
             kind = "livequest",
@@ -205,16 +331,25 @@ local function AnalyzeUnionQuests()
             zone = zone,
             myEntry = me,
             pEntry = pe,
-            mismatch = treatAsMissed,
+            mismatch = unaligned,
             rawMissing = isMissingOne,
             progGap = isProgGap and not ignored,
             inCurZone = inCurZone,
             isDungeon = isDungeon,
             ignored = ignored,
             unshareable = unshareable,
+            prereqBlocked = prereqBlocked,
             myDone = myDone,
             partnerDone = partnerDone,
             shareFail = shareFail,
+            pushableMiss = pushableMiss,
+            partnerPushableMiss = partnerPushableMiss,
+            bothReady = bothReady,
+            oneReady = oneReady,
+            turninCleanup = turninCleanup,
+            mReady = mReady,
+            pReady = pReady,
+            treatAsMissed = treatAsMissed,
         }
 
         allItems[#allItems + 1] = item
@@ -223,17 +358,21 @@ local function AnalyzeUnionQuests()
             zoneOrder[#zoneOrder + 1] = zone
         end
         byZone[zone].items[#byZone[zone].items + 1] = item
-        if treatAsMissed then
+        if unaligned then
             byZone[zone].mismatchCnt = byZone[zone].mismatchCnt + 1
+            mismatchItems[#mismatchItems + 1] = item
             missedItems[#missedItems + 1] = item
-            if me ~= nil and pe == nil and myPushable ~= false then
+            if inCurZone then
+                curZoneMismatchCnt = curZoneMismatchCnt + 1
+            end
+            if pushableMiss then
                 local fail = shareFail
                 if not fail or not fail.permanent then
                     pushableMissed[#pushableMissed + 1] = item
                 end
             end
         end
-        if treatAsMissed or (isProgGap and not ignored) then
+        if unaligned or (isProgGap and not ignored) then
             diffItems[#diffItems + 1] = item
         end
         if inCurZone then
@@ -241,6 +380,10 @@ local function AnalyzeUnionQuests()
         end
         if isDungeon then
             dungeonItems[#dungeonItems + 1] = item
+        end
+        if mReady or pReady then
+            turninItems[#turninItems + 1] = item
+            turninZoneCount[zone] = (turninZoneCount[zone] or 0) + 1
         end
     end
 
@@ -260,33 +403,7 @@ local function AnalyzeUnionQuests()
         end
     end
 
-    local function SortQuestItems(list)
-        table.sort(list, function(a, b)
-            if a.mismatch ~= b.mismatch then return a.mismatch end
-            if a.progGap ~= b.progGap then return a.progGap end
-            if a.title ~= b.title then return a.title < b.title end
-            return a.qid < b.qid
-        end)
-    end
-
-    SortQuestItems(allItems)
-    SortQuestItems(curZoneItems)
-    SortQuestItems(missedItems)
-    SortQuestItems(diffItems)
-    SortQuestItems(dungeonItems)
-    for _, zGroup in pairs(byZone) do
-        SortQuestItems(zGroup.items)
-    end
-
-    table.sort(zoneOrder, function(za, zb)
-        local ga, gb = byZone[za], byZone[zb]
-        if ga.inCur ~= gb.inCur then return ga.inCur end
-        local ma, mb = (ga.mismatchCnt > 0), (gb.mismatchCnt > 0)
-        if ma ~= mb then return ma end
-        return za < zb
-    end)
-
-    return {
+    local analysis = {
         curZone = curZone,
         allItems = allItems,
         byZone = byZone,
@@ -294,9 +411,61 @@ local function AnalyzeUnionQuests()
         curZoneItems = curZoneItems,
         missedItems = missedItems,
         diffItems = diffItems,
+        mismatchItems = mismatchItems,
         dungeonItems = dungeonItems,
+        turninItems = turninItems,
         pushableMissed = pushableMissed,
+        turninZoneCount = turninZoneCount,
+        curZoneMismatchCnt = curZoneMismatchCnt,
+        myQuestCount = #myList,
+        partnerQuestCount = 0,
+        partnerSynced = partnerSynced,
     }
+    local partnerCount = 0
+    for _ in pairs(ns.partnerActiveQuests or {}) do
+        partnerCount = partnerCount + 1
+    end
+    analysis.partnerQuestCount = partnerCount
+
+    if ns.FindSuspectedPrereqQuests then
+        for _, item in ipairs(allItems) do
+            if item.mismatch or item.prereqBlocked then
+                item.prereqSuspects = ns:FindSuspectedPrereqQuests(item, analysis)
+            end
+        end
+    end
+
+    SortIntraZoneItems(allItems)
+    SortIntraZoneItems(curZoneItems)
+    SortIntraZoneItems(missedItems)
+    SortIntraZoneItems(dungeonItems)
+    for _, zGroup in pairs(byZone) do
+        SortIntraZoneItems(zGroup.items)
+    end
+    SortCrossZoneItems(mismatchItems, analysis, MismatchRank, ZoneQuestCount)
+    SortCrossZoneItems(diffItems, analysis, MismatchRank, ZoneQuestCount)
+    SortCrossZoneItems(turninItems, analysis, TurninRank, TurninZoneCount)
+    SortIntraZoneItems(pushableMissed)
+
+    table.sort(zoneOrder, function(za, zb)
+        local ga, gb = byZone[za], byZone[zb]
+        if ga.inCur ~= gb.inCur then
+            return ga.inCur
+        end
+        local ca, cb = #ga.items, #gb.items
+        if ca ~= cb then
+            return ca > cb
+        end
+        if ga.mismatchCnt ~= gb.mismatchCnt then
+            return ga.mismatchCnt > gb.mismatchCnt
+        end
+        return za < zb
+    end)
+
+    analysis.curZoneBadge = FormatAlignBadge(curZoneMismatchCnt, #curZoneItems)
+    analysis.mismatchBadge = (#mismatchItems > 0) and ("|cffffb84d" .. tostring(#mismatchItems) .. "|r") or "0"
+    analysis.turninBadge = (#turninItems > 0) and ("|cffffb84d" .. tostring(#turninItems) .. "|r") or "0"
+    return analysis
 end
 
 ns.AnalyzeUnionQuests = AnalyzeUnionQuests
@@ -306,7 +475,7 @@ function ns:GetQuestMismatchCount()
         return 0
     end
     local data = AnalyzeUnionQuests()
-    return #(data.missedItems or {})
+    return #(data.mismatchItems or data.missedItems or {})
 end
 
 function ns:IsQuestCanvasVisible()
@@ -366,14 +535,10 @@ local function AppendGroupWithCollapse(outRows, groupId, titleText, items, defau
     end
 end
 
-local function ParseBracketRange(zoneTitle)
-    local lo, hi = tostring(zoneTitle or ""):match("(%d+)[^%d]+(%d+)级")
-    return tonumber(lo) or 1, tonumber(hi) or 60
-end
-
-local function BuildQuestDisplayRows(analysis)
+function ns.BuildQuestDisplayRows(analysis, category)
     local rows = {}
-    local targetZone = currentCategory:match("^zone:(.+)$")
+    category = category or currentCategory
+    local targetZone = category:match("^zone:(.+)$")
 
     if targetZone then
         local zg = analysis.byZone[targetZone]
@@ -385,69 +550,407 @@ local function BuildQuestDisplayRows(analysis)
         return rows
     end
 
-    if currentCategory == "curzone" then
-        -- 默认视角：若有漏接任务，自动在最顶部醒目置顶提醒！
-        if #analysis.missedItems > 0 then
-            AppendGroupWithCollapse(
-                rows,
-                "cur_pinned_miss",
-                string.format("|cffffb84d漏接 %d|r", #analysis.missedItems),
-                analysis.missedItems,
-                false
-            )
-        end
-        local czLabel = (analysis.curZone ~= "" and analysis.curZone) or "当前区域"
-        if #analysis.curZoneItems > 0 then
-            local nonDupCur = {}
-            local missedSet = {}
-            for _, m in ipairs(analysis.missedItems) do missedSet[m.qid] = true end
-            for _, c in ipairs(analysis.curZoneItems) do
-                if not missedSet[c.qid] then
-                    nonDupCur[#nonDupCur + 1] = c
-                end
-            end
-            if #nonDupCur > 0 then
-                if #analysis.missedItems > 0 then
-                    AppendGroupWithCollapse(rows, "cur_zone_list", "当前所在区域 · " .. czLabel, nonDupCur, false)
-                else
-                    for _, c in ipairs(nonDupCur) do
-                        rows[#rows + 1] = c
-                    end
-                end
-            end
-        end
-    elseif currentCategory == "mismatch" then
-        for _, it in ipairs(analysis.diffItems) do
+    if category == "curzone" then
+        for _, it in ipairs(analysis.curZoneItems or {}) do
             rows[#rows + 1] = it
         end
-    elseif currentCategory == "dungeon" then
-        for _, it in ipairs(analysis.dungeonItems) do
+    elseif category == "mismatch" then
+        for _, it in ipairs(analysis.mismatchItems or analysis.diffItems or {}) do
             rows[#rows + 1] = it
         end
-    elseif currentCategory == "all" then
-        -- 全部任务视图：按区域可折叠分组，默认仅展开“当前区域”与“含漏接差异的区域”，远方旧任务自动折叠！
+    elseif category == "turnin" then
+        for _, it in ipairs(analysis.turninItems or {}) do
+            rows[#rows + 1] = it
+        end
+    elseif category == "dungeon" then
+        local grouped = {}
+        local order = {}
+        for _, it in ipairs(analysis.dungeonItems or {}) do
+            local zName = it.zone or "副本任务"
+            if not grouped[zName] then
+                grouped[zName] = {}
+                order[#order + 1] = zName
+            end
+            grouped[zName][#grouped[zName] + 1] = it
+        end
+        table.sort(order, function(za, zb)
+            local ga, gb = analysis.byZone[za], analysis.byZone[zb]
+            local inA = ga and ga.inCur
+            local inB = gb and gb.inCur
+            if inA ~= inB then
+                return inA
+            end
+            return za < zb
+        end)
+        for _, zName in ipairs(order) do
+            SortIntraZoneItems(grouped[zName])
+            AppendGroupWithCollapse(rows, "dungeon_zone:" .. zName, zName, grouped[zName], false)
+        end
+    elseif category == "all" then
         for _, zName in ipairs(analysis.zoneOrder) do
             local zg = analysis.byZone[zName]
             if zg and #zg.items > 0 then
                 local defFold = (not zg.inCur) and (zg.mismatchCnt == 0)
-                local hdrLabel = zName
-                AppendGroupWithCollapse(rows, "all_zone:" .. zName, hdrLabel, zg.items, defFold)
+                AppendGroupWithCollapse(rows, "all_zone:" .. zName, zName, zg.items, defFold)
             end
-        end
-    elseif currentCategory == "outdoor" then
-        local myLvl = UnitLevel("player") or 18
-        for idx, z in ipairs(ns.FEATURED_OUTDOOR or {}) do
-            local lo, hi = ParseBracketRange(z.zoneName)
-            local inRange = (myLvl >= (lo - 3)) and (myLvl <= (hi + 5))
-            local fItems = {}
-            for _, q in ipairs(z.quests or {}) do
-                fItems[#fItems + 1] = { kind = "featured", quest = q, zoneBadge = z.zoneName }
-            end
-            AppendGroupWithCollapse(rows, "outdoor:" .. tostring(idx), z.zoneName, fItems, not inRange)
         end
     end
 
     return rows
+end
+
+local function SafeQuestCall(fn, ...)
+    if type(fn) ~= "function" then
+        return nil
+    end
+    local ok, a, b, c = pcall(fn, ...)
+    if not ok then
+        return nil
+    end
+    if a ~= nil and ns.IsSecret(a) then
+        return nil
+    end
+    return a, b, c
+end
+
+function ns:OpenQuestDetails(qid)
+    qid = tonumber(qid)
+    if not qid then
+        return false
+    end
+    if C_QuestLog and C_QuestLog.SetSelectedQuest then
+        pcall(C_QuestLog.SetSelectedQuest, qid)
+    end
+    if QuestMapFrame_OpenToQuestDetails then
+        local ok = pcall(QuestMapFrame_OpenToQuestDetails, qid)
+        if ok then
+            return true
+        end
+    end
+    if ShowUIPanel and QuestLogFrame then
+        pcall(ShowUIPanel, QuestLogFrame)
+        local idx = nil
+        if C_QuestLog and C_QuestLog.GetLogIndexForQuestID then
+            idx = SafeQuestCall(C_QuestLog.GetLogIndexForQuestID, qid)
+        elseif GetQuestLogIndexByID then
+            idx = SafeQuestCall(GetQuestLogIndexByID, qid)
+        end
+        if idx and SelectQuestLogEntry then
+            pcall(SelectQuestLogEntry, idx)
+        end
+        return true
+    end
+    return false
+end
+
+local function IsQuestWatchedSafe(qid)
+    if C_QuestLog and C_QuestLog.IsQuestWatched then
+        local watched = SafeQuestCall(C_QuestLog.IsQuestWatched, qid)
+        if watched ~= nil then
+            return watched == true
+        end
+    end
+    if IsQuestWatched then
+        local idx = nil
+        if GetQuestLogIndexByID then
+            idx = SafeQuestCall(GetQuestLogIndexByID, qid)
+        end
+        if idx then
+            local watched = SafeQuestCall(IsQuestWatched, idx)
+            return watched == true
+        end
+    end
+    return false
+end
+
+function ns:ToggleQuestWatchByID(qid)
+    qid = tonumber(qid)
+    if not qid then
+        return false
+    end
+    local onQuest = false
+    if C_QuestLog and C_QuestLog.IsOnQuest then
+        onQuest = SafeQuestCall(C_QuestLog.IsOnQuest, qid) == true
+    end
+    if not onQuest then
+        return false
+    end
+    local watched = IsQuestWatchedSafe(qid)
+    if watched then
+        if C_QuestLog and C_QuestLog.RemoveQuestWatch then
+            pcall(C_QuestLog.RemoveQuestWatch, qid)
+        elseif RemoveQuestWatch then
+            local idx = GetQuestLogIndexByID and SafeQuestCall(GetQuestLogIndexByID, qid)
+            if idx then
+                pcall(RemoveQuestWatch, idx)
+            end
+        end
+    else
+        if C_QuestLog and C_QuestLog.AddQuestWatch then
+            pcall(C_QuestLog.AddQuestWatch, qid)
+        elseif AddQuestWatch then
+            local idx = GetQuestLogIndexByID and SafeQuestCall(GetQuestLogIndexByID, qid)
+            if idx then
+                pcall(AddQuestWatch, idx)
+            end
+        end
+    end
+    if QuestWatch_Update then
+        pcall(QuestWatch_Update)
+    end
+    return true
+end
+
+function ns:ConfirmAbandonQuest(qid, title)
+    qid = tonumber(qid)
+    if not qid then
+        return false
+    end
+    if C_QuestLog and C_QuestLog.SetSelectedQuest then
+        pcall(C_QuestLog.SetSelectedQuest, qid)
+    end
+    if C_QuestLog and C_QuestLog.SetAbandonQuest then
+        pcall(C_QuestLog.SetAbandonQuest)
+    elseif SetAbandonQuest then
+        pcall(SetAbandonQuest)
+    end
+    if StaticPopup_Show then
+        local shown = StaticPopup_Show("ABANDON_QUEST", title or "")
+        return shown ~= nil or true
+    end
+    return false
+end
+
+function ns:CollectZoneTrackQuestIDs(targetZoneName, analysis)
+    analysis = analysis or AnalyzeUnionQuests()
+    local sharedProgress, sharedReady, myOnly = {}, {}, {}
+    for _, item in ipairs(analysis.allItems or {}) do
+        if item.myEntry and ZoneMatchesCurrent(item.zone, targetZoneName) then
+            local mReady = item.mReady
+            local pReady = item.pReady
+            if item.pEntry then
+                if mReady and pReady then
+                    sharedReady[#sharedReady + 1] = item.qid
+                else
+                    sharedProgress[#sharedProgress + 1] = item.qid
+                end
+            else
+                myOnly[#myOnly + 1] = item.qid
+            end
+        end
+    end
+    local function byId(a, b)
+        return a < b
+    end
+    table.sort(sharedProgress, byId)
+    table.sort(sharedReady, byId)
+    table.sort(myOnly, byId)
+    local ordered = {}
+    for _, qid in ipairs(sharedProgress) do
+        ordered[#ordered + 1] = qid
+    end
+    for _, qid in ipairs(sharedReady) do
+        ordered[#ordered + 1] = qid
+    end
+    for _, qid in ipairs(myOnly) do
+        ordered[#ordered + 1] = qid
+    end
+    return ordered
+end
+
+local function ClearAllQuestWatches()
+    if C_QuestLog and C_QuestLog.GetNumQuestWatches and C_QuestLog.GetQuestIDForQuestWatchIndex and C_QuestLog.RemoveQuestWatch then
+        local guard = 0
+        while guard < 80 do
+            guard = guard + 1
+            local n = SafeQuestCall(C_QuestLog.GetNumQuestWatches)
+            if type(n) ~= "number" or n <= 0 then
+                break
+            end
+            local qid = SafeQuestCall(C_QuestLog.GetQuestIDForQuestWatchIndex, 1)
+            if not qid then
+                break
+            end
+            pcall(C_QuestLog.RemoveQuestWatch, qid)
+        end
+        return
+    end
+    if GetNumQuestWatches and GetQuestIndexForWatch and RemoveQuestWatch then
+        local guard = 0
+        while guard < 80 do
+            guard = guard + 1
+            local n = SafeQuestCall(GetNumQuestWatches)
+            if type(n) ~= "number" or n <= 0 then
+                break
+            end
+            local idx = SafeQuestCall(GetQuestIndexForWatch, 1)
+            if not idx then
+                break
+            end
+            pcall(RemoveQuestWatch, idx)
+        end
+    end
+end
+
+function ns:TrackOnlyZoneQuests(targetZoneName, analysis)
+    if not targetZoneName or targetZoneName == "" then
+        return {}
+    end
+    analysis = analysis or AnalyzeUnionQuests()
+    ClearAllQuestWatches()
+    local ordered = self:CollectZoneTrackQuestIDs(targetZoneName, analysis)
+    for _, qid in ipairs(ordered) do
+        if C_QuestLog and C_QuestLog.AddQuestWatch then
+            pcall(C_QuestLog.AddQuestWatch, qid)
+        elseif AddQuestWatch and GetQuestLogIndexByID then
+            local idx = SafeQuestCall(GetQuestLogIndexByID, qid)
+            if idx then
+                pcall(AddQuestWatch, idx)
+            end
+        end
+    end
+    if QuestWatch_Update then
+        pcall(QuestWatch_Update)
+    end
+    return ordered
+end
+
+local function HideQuestContextMenu()
+    if questContextMenu then
+        questContextMenu:Hide()
+    end
+end
+
+local function EnsureQuestContextMenu()
+    if questContextMenu then
+        return questContextMenu
+    end
+    local menu = CreateFrame("Frame", "HunterCoopQuestContextMenu", UIParent)
+    menu:SetFrameStrata("DIALOG")
+    menu:SetClampedToScreen(true)
+    menu:SetSize(148, 28)
+    menu:Hide()
+    menu:EnableMouse(true)
+    local bg = menu:CreateTexture(nil, "BACKGROUND")
+    bg:SetAllPoints(menu)
+    bg:SetColorTexture(0.07, 0.07, 0.09, 0.96)
+    menu.bg = bg
+    local border = menu:CreateTexture(nil, "BORDER")
+    border:SetPoint("TOPLEFT", menu, "TOPLEFT", 0, 0)
+    border:SetPoint("BOTTOMRIGHT", menu, "BOTTOMRIGHT", 0, 0)
+    border:SetColorTexture(0.42, 0.34, 0.18, 0.55)
+    menu.buttons = {}
+    menu:SetScript("OnHide", function()
+        menu.itemData = nil
+    end)
+    questContextMenu = menu
+    return menu
+end
+
+local function ShowQuestContextMenu(item, anchor)
+    if not item or item.kind ~= "livequest" then
+        return
+    end
+    local menu = EnsureQuestContextMenu()
+    menu.itemData = item
+    local actions = {}
+    if item.myEntry then
+        actions[#actions + 1] = { key = "details", label = "打开任务详情" }
+        if IsQuestWatchedSafe(item.qid) then
+            actions[#actions + 1] = { key = "unwatch", label = "取消追踪" }
+        else
+            actions[#actions + 1] = { key = "watch", label = "追踪任务" }
+        end
+    end
+    if item.ignored then
+        actions[#actions + 1] = { key = "unignore", label = "恢复提醒" }
+    else
+        actions[#actions + 1] = { key = "ignore", label = "忽略提醒" }
+    end
+    if item.myEntry then
+        actions[#actions + 1] = { key = "abandon", label = "放弃任务" }
+    end
+
+    for _, btn in ipairs(menu.buttons) do
+        btn:Hide()
+    end
+    local rowH = 22
+    for i, act in ipairs(actions) do
+        local btn = menu.buttons[i]
+        if not btn then
+            btn = CreateFrame("Button", nil, menu)
+            btn:SetHeight(rowH)
+            local fs = btn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+            fs:SetPoint("LEFT", btn, "LEFT", 10, 0)
+            fs:SetJustifyH("LEFT")
+            btn.label = fs
+            local hl = btn:CreateTexture(nil, "HIGHLIGHT")
+            hl:SetAllPoints(btn)
+            hl:SetColorTexture(1.0, 0.92, 0.65, 0.10)
+            btn:SetScript("OnClick", function(selfBtn)
+                local d = menu.itemData
+                local key = selfBtn.actionKey
+                HideQuestContextMenu()
+                if not d then
+                    return
+                end
+                if key == "details" then
+                    ns:OpenQuestDetails(d.qid)
+                elseif key == "watch" or key == "unwatch" then
+                    ns:ToggleQuestWatchByID(d.qid)
+                elseif key == "ignore" or key == "unignore" then
+                    if ns.ToggleQuestIgnored then
+                        ns:ToggleQuestIgnored(d.qid)
+                    end
+                    ns:RefreshQuestPanel()
+                    if _G.WowfHunterSuite and _G.WowfHunterSuite.RefreshTopTabs then
+                        _G.WowfHunterSuite:RefreshTopTabs()
+                    end
+                elseif key == "abandon" then
+                    ns:ConfirmAbandonQuest(d.qid, d.title)
+                end
+            end)
+            menu.buttons[i] = btn
+        end
+        btn.actionKey = act.key
+        btn.label:SetText(act.label)
+        btn:ClearAllPoints()
+        btn:SetPoint("TOPLEFT", menu, "TOPLEFT", 2, -2 - ((i - 1) * rowH))
+        btn:SetPoint("TOPRIGHT", menu, "TOPRIGHT", -2, -2 - ((i - 1) * rowH))
+        btn:Show()
+    end
+    menu:SetHeight(math.max(26, 4 + (#actions * rowH)))
+    menu:ClearAllPoints()
+    if anchor then
+        menu:SetPoint("TOPLEFT", anchor, "BOTTOMLEFT", 8, -2)
+    else
+        menu:SetPoint("CENTER", UIParent, "CENTER", 0, 0)
+    end
+    menu:Show()
+end
+
+local function HandleLiveQuestLeftClick(d)
+    local me = d.myEntry
+    local pe = d.pEntry
+    local pushable = (not d.unshareable) and (not d.prereqBlocked)
+    if me and not pe and (not d.partnerDone) and pushable then
+        if ns.ShareQuestByID then
+            ns:ShareQuestByID(d.qid, d.title)
+        elseif ns.TryPushQuestToPartner then
+            ns:TryPushQuestToPartner(d.qid, d.title)
+        end
+        return
+    end
+    if (not me) and pe and (not d.myDone) and pushable then
+        if ns.SendQuestShareRequest then
+            ns:SendQuestShareRequest(d.qid, d.title)
+        end
+        if ns.Print then
+            ns:Print(string.format("已请求队友共享《%s》", tostring(d.title or "任务")))
+        end
+        return
+    end
+    ns:OpenQuestDetails(d.qid)
 end
 
 function ns:RefreshQuestPanel()
@@ -455,44 +958,33 @@ function ns:RefreshQuestPanel()
         return
     end
 
+    HideQuestContextMenu()
+
     local suite = _G.WowfHunterSuite
     local fs, _, panelH, rowH = GetQuestCanvasMetrics()
     local analysis = AnalyzeUnionQuests()
 
-    -- 若当前选中的具体区域在交完任务后已清空，平滑退回“当前所在区域”
     local selZone = currentCategory:match("^zone:(.+)$")
     if selZone and not analysis.byZone[selZone] then
         currentCategory = "curzone"
         scrollOffset = 0
     end
 
-    -- 1. 构建左栏两段式分类导航树（智能视图 + 动态区域分类）
-    local totalFeatured = 0
-    for _, z in ipairs(ns.FEATURED_OUTDOOR or {}) do
-        totalFeatured = totalFeatured + #(z.quests or {})
-    end
-
-    local diffCnt = #analysis.diffItems
-    local diffBadge = (diffCnt > 0) and ("|cffffb84d" .. tostring(diffCnt) .. "|r") or "0"
-
     local smartItems = {
-        { key = "curzone",  title = "当前所在区域", badge = tostring(#analysis.curZoneItems) },
-        { key = "mismatch", title = "漏接与差异",   badge = diffBadge },
-        { key = "dungeon",  title = "副本关联任务", badge = tostring(#analysis.dungeonItems) },
-        { key = "all",      title = "全部已接任务", badge = tostring(#analysis.allItems) },
-        { key = "outdoor",  title = "精选双人挑战", badge = tostring(totalFeatured) },
+        { key = "curzone",  title = "当前区域", badge = analysis.curZoneBadge },
+        { key = "mismatch", title = "全局对齐", badge = analysis.mismatchBadge },
+        { key = "turnin",   title = "可交任务", badge = analysis.turninBadge },
+        { key = "dungeon",  title = "副本任务", badge = tostring(#analysis.dungeonItems) },
+        { key = "all",      title = "全部任务", badge = tostring(#analysis.allItems) },
     }
 
     local zoneItems = {}
     for _, zName in ipairs(analysis.zoneOrder) do
         local zg = analysis.byZone[zName]
-        local zBadge = (zg.mismatchCnt > 0)
-            and string.format("|cffffb84d!%d|r/%d", zg.mismatchCnt, #zg.items)
-            or tostring(#zg.items)
         zoneItems[#zoneItems + 1] = {
             key = "zone:" .. zName,
             title = zName,
-            badge = zBadge,
+            badge = FormatAlignBadge(zg.mismatchCnt, #zg.items),
         }
     end
 
@@ -527,7 +1019,6 @@ function ns:RefreshQuestPanel()
         end
     )
 
-    -- 2. 刷新右侧头部标题、统计摘要与快捷推送按钮
     local syncLabel = FormatQuestSyncButtonLabel()
     questCanvas.syncNowBtn:SetText(syncLabel)
     FitSyncNowBtnWidth(questCanvas.syncNowBtn, syncLabel)
@@ -537,6 +1028,7 @@ function ns:RefreshQuestPanel()
         questCanvas.pushMissedBtn:SetText(string.format("推送漏接(%d)", #pushList))
         questCanvas.pushMissedBtn._pushItem = pushList[1]
         questCanvas.pushMissedBtn:Show()
+        FitButtonWidth(questCanvas.pushMissedBtn, 112)
         questCanvas.syncNowBtn:ClearAllPoints()
         questCanvas.syncNowBtn:SetPoint("RIGHT", questCanvas.pushMissedBtn, "LEFT", -6, 0)
     else
@@ -546,29 +1038,43 @@ function ns:RefreshQuestPanel()
         questCanvas.syncNowBtn:SetPoint("TOPRIGHT", questCanvas.headerBlock, "TOPRIGHT", 0, -1)
     end
 
-    if questCanvas.subDesc then
-        questCanvas.subDesc:SetText("")
-        questCanvas.subDesc:Hide()
+    local zPicked = currentCategory:match("^zone:(.+)$")
+    local showTrack = (currentCategory == "curzone") or (zPicked ~= nil)
+    if showTrack then
+        local trackLabel = (currentCategory == "curzone") and "仅追踪本区" or "仅追踪此区"
+        questCanvas.trackZoneBtn:SetText(trackLabel)
+        FitButtonWidth(questCanvas.trackZoneBtn, 96)
+        questCanvas.trackZoneBtn._zoneName = (currentCategory == "curzone") and analysis.curZone or zPicked
+        questCanvas.trackZoneBtn:Show()
+        questCanvas.trackZoneBtn:ClearAllPoints()
+        questCanvas.trackZoneBtn:SetPoint("RIGHT", questCanvas.syncNowBtn, "LEFT", -6, 0)
+        questCanvas.sectionTitle:ClearAllPoints()
+        questCanvas.sectionTitle:SetPoint("TOPLEFT", questCanvas.headerBlock, "TOPLEFT", 2, -1)
+        questCanvas.sectionTitle:SetPoint("RIGHT", questCanvas.trackZoneBtn, "LEFT", -10, 0)
+    else
+        questCanvas.trackZoneBtn:Hide()
+        questCanvas.sectionTitle:ClearAllPoints()
+        questCanvas.sectionTitle:SetPoint("TOPLEFT", questCanvas.headerBlock, "TOPLEFT", 2, -1)
+        questCanvas.sectionTitle:SetPoint("RIGHT", questCanvas.syncNowBtn, "LEFT", -10, 0)
     end
 
-    local zPicked = currentCategory:match("^zone:(.+)$")
+    local capText = FormatQuestCapText(analysis.myQuestCount, analysis.partnerQuestCount, analysis.partnerSynced)
     if zPicked then
-        questCanvas.sectionTitle:SetText(zPicked)
+        questCanvas.sectionTitle:SetText(zPicked .. "  |cffb8b8c4" .. capText .. "|r")
     elseif currentCategory == "curzone" then
         local cz = (analysis.curZone ~= "" and analysis.curZone) or "当前区域"
-        questCanvas.sectionTitle:SetText(cz)
+        questCanvas.sectionTitle:SetText(cz .. "  |cffb8b8c4" .. capText .. "|r")
     elseif currentCategory == "mismatch" then
-        questCanvas.sectionTitle:SetText("漏接与差异")
+        questCanvas.sectionTitle:SetText("全局对齐  |cffb8b8c4" .. capText .. "|r")
+    elseif currentCategory == "turnin" then
+        questCanvas.sectionTitle:SetText("可交任务  |cffb8b8c4" .. capText .. "|r")
     elseif currentCategory == "dungeon" then
-        questCanvas.sectionTitle:SetText("副本关联任务")
-    elseif currentCategory == "outdoor" then
-        questCanvas.sectionTitle:SetText("精选双人挑战")
+        questCanvas.sectionTitle:SetText("副本任务  |cffb8b8c4" .. capText .. "|r")
     else
-        questCanvas.sectionTitle:SetText("全部已接任务")
+        questCanvas.sectionTitle:SetText("全部任务  |cffb8b8c4" .. capText .. "|r")
     end
 
-    -- 3. 刷新右侧虚拟滚动列表
-    local items = BuildQuestDisplayRows(analysis)
+    local items = ns.BuildQuestDisplayRows(analysis, currentCategory)
     local listH = math.max(120, panelH - 63 - 45 - 38 - 16)
     local visibleRows = math.max(3, math.floor(listH / rowH))
     currentMaxOffset = math.max(0, #items - visibleRows)
@@ -602,9 +1108,11 @@ function ns:RefreshQuestPanel()
 
     if #items == 0 then
         if currentCategory == "curzone" then
-            questCanvas.emptyText:SetText("当前所在区域暂无已接任务（可在左侧点选具体地图区域或【全部已接任务】查看）")
+            questCanvas.emptyText:SetText("当前区域暂无已接任务（可在左侧点选具体地图区域或【全部任务】查看）")
         elseif currentCategory == "mismatch" then
             questCanvas.emptyText:SetText(FormatMismatchEmptyText())
+        elseif currentCategory == "turnin" then
+            questCanvas.emptyText:SetText("当前没有可交任务")
         elseif currentCategory == "dungeon" then
             questCanvas.emptyText:SetText("任务日志中暂无已接的副本任务（可切到顶部【副本导游】查看战前接任务清单）")
         else
@@ -692,7 +1200,9 @@ function ns:RefreshQuestPanel()
                         GameTooltip:AddLine("目标：" .. tostring(d.hint), 0.78, 0.90, 1.0, true)
                     end
                     GameTooltip:AddLine("所属区域：" .. tostring(d.zone or "任务"), 0.85, 0.88, 0.94)
-                    if d.unshareable then
+                    if d.prereqBlocked then
+                        GameTooltip:AddLine("[卡前置] 对方尚未满足接取条件", 0.95, 0.72, 0.35, true)
+                    elseif d.unshareable then
                         GameTooltip:AddLine("[不可共享] 需各自找 NPC 接取", 0.72, 0.72, 0.76, true)
                     elseif d.myDone then
                         GameTooltip:AddLine("你已交过此阶段", 0.45, 0.95, 0.62)
@@ -701,16 +1211,31 @@ function ns:RefreshQuestPanel()
                     elseif d.shareFail and d.shareFail.reason then
                         GameTooltip:AddLine(tostring(d.shareFail.reason), 0.95, 0.72, 0.35)
                     end
+                    local suspects = d.prereqSuspects
+                    if suspects then
+                        for i = 1, math.min(3, #suspects) do
+                            local s = suspects[i]
+                            GameTooltip:AddLine(
+                                string.format("疑似前置: 《%s》(#%s)", tostring(s.title or "任务"), tostring(s.qid or "?")),
+                                0.95, 0.82, 0.45,
+                                true
+                            )
+                        end
+                    end
+                    if ns.GetQuestPrereqInfo then
+                        local info = ns:GetQuestPrereqInfo(d.qid)
+                        if info then
+                            local preLabel = info.prereqTitle or (info.prereqId and ("#" .. tostring(info.prereqId))) or "前置任务"
+                            GameTooltip:AddLine("已知前置：" .. tostring(preLabel), 0.78, 0.90, 1.0, true)
+                            if info.giverNpc then
+                                GameTooltip:AddLine("接取：" .. tostring(info.giverNpc) .. " · " .. tostring(info.zone or ""), 0.85, 0.88, 0.94)
+                            end
+                        end
+                    end
                     if d.ignored then
                         GameTooltip:AddLine("已忽略漏接提醒", 0.62, 0.62, 0.68)
                     end
-                elseif d.kind == "featured" then
-                    local q = d.quest
-                    GameTooltip:AddLine("|cffffd100" .. tostring(q.name) .. "|r")
-                    GameTooltip:AddLine(string.format("位置：%s (%s %.1f, %.1f)", q.giver or "?", q.loc or "", q.x or 0, q.y or 0), 0.9, 0.9, 0.95)
-                    if q.tip then
-                        GameTooltip:AddLine("要点：" .. q.tip, 0.72, 0.90, 1.0, true)
-                    end
+                    GameTooltip:AddLine("左键 主操作  Shift+左键 追踪  右键 菜单", 0.62, 0.62, 0.68)
                 end
                 GameTooltip:Show()
             end)
@@ -719,36 +1244,21 @@ function ns:RefreshQuestPanel()
             row:SetScript("OnClick", function(rSelf, button)
                 local d = rSelf.itemData
                 if not d then return end
+                HideQuestContextMenu()
                 if d.kind == "group_hdr" then
                     inlineCollapsed[d.groupId] = not d.collapsed
                     PlaySound(856, "Master")
                     ns:RefreshQuestPanel()
                 elseif d.kind == "livequest" then
                     if button == "RightButton" then
-                        if ns.ToggleQuestIgnored then
-                            ns:ToggleQuestIgnored(d.qid)
-                            ns:RefreshQuestPanel()
-                            if _G.WowfHunterSuite and _G.WowfHunterSuite.RefreshTopTabs then
-                                _G.WowfHunterSuite:RefreshTopTabs()
-                            end
-                        end
+                        ShowQuestContextMenu(d, rSelf)
                         return
                     end
-                    if d.unshareable or d.ignored or d.partnerDone or d.myDone then
-                        if (not d.myEntry) and ns.lastMissedQuest and ns.lastMissedQuest.qid == d.qid then
-                            ns:NavigateToMissedQuest()
-                        end
+                    if IsShiftKeyDown and IsShiftKeyDown() then
+                        ns:ToggleQuestWatchByID(d.qid)
                         return
                     end
-                    if d.myEntry then
-                        if ns.TryPushQuestToPartner then
-                            ns:TryPushQuestToPartner(d.qid, d.title)
-                        end
-                    elseif ns.lastMissedQuest and ns.lastMissedQuest.qid == d.qid then
-                        ns:NavigateToMissedQuest()
-                    end
-                elseif d.kind == "featured" and d.quest and d.quest.mapID and d.quest.x and d.quest.y then
-                    ns:SetCoopWaypoint(d.quest.mapID, d.quest.x, d.quest.y, d.quest.name, IsShiftKeyDown(), nil)
+                    HandleLiveQuestLeftClick(d)
                 end
             end)
 
@@ -788,23 +1298,45 @@ function ns:RefreshQuestPanel()
             row.foldBadge:Hide()
             row.myCol:Show()
             row.pCol:Show()
-            row.line2:Show()
 
             row.line1Left:SetFont(STANDARD_TEXT_FONT, fs, "")
             row.myCol:SetFont(STANDARD_TEXT_FONT, math.max(11, fs - 1), "")
             row.pCol:SetFont(STANDARD_TEXT_FONT, math.max(11, fs - 1), "")
             row.line2:SetFont(STANDARD_TEXT_FONT, math.max(11, fs - 2), "")
 
-            row.line1Left:ClearAllPoints()
-            row.line1Left:SetPoint("LEFT", row, "LEFT", 12, 0)
-            row.line1Left:SetPoint("RIGHT", row.myCol, "LEFT", -10, 0)
-            row.line2:Hide()
-            row.myCol:ClearAllPoints()
-            row.myCol:SetPoint("RIGHT", row.pCol, "LEFT", -8, 0)
-            row.pCol:ClearAllPoints()
-            row.pCol:SetPoint("RIGHT", row, "RIGHT", -10, 0)
+            local suspectLine = nil
+            if ns.FormatSuspectedPrereqLine then
+                suspectLine = ns:FormatSuspectedPrereqLine(item.prereqSuspects)
+            end
+            if (not suspectLine) and item.prereqBlocked and ns.GetQuestPrereqInfo then
+                local info = ns:GetQuestPrereqInfo(item.qid)
+                if info then
+                    local preLabel = info.prereqTitle or (info.prereqId and ("#" .. tostring(info.prereqId))) or nil
+                    if preLabel then
+                        suspectLine = "前置: " .. tostring(preLabel)
+                    end
+                end
+            end
 
-            if item.ignored or item.unshareable or item.partnerDone or item.myDone then
+            row.line1Left:ClearAllPoints()
+            row.myCol:ClearAllPoints()
+            row.pCol:ClearAllPoints()
+            if suspectLine then
+                row.line1Left:SetPoint("TOPLEFT", row, "TOPLEFT", 12, -6)
+                row.line1Left:SetPoint("RIGHT", row.myCol, "LEFT", -10, 0)
+                row.myCol:SetPoint("TOPRIGHT", row.pCol, "TOPLEFT", -8, 0)
+                row.pCol:SetPoint("TOPRIGHT", row, "TOPRIGHT", -10, -7)
+                row.line2:Show()
+                row.line2:SetText("|cffffb84d" .. suspectLine .. "|r")
+            else
+                row.line1Left:SetPoint("LEFT", row, "LEFT", 12, 0)
+                row.line1Left:SetPoint("RIGHT", row.myCol, "LEFT", -10, 0)
+                row.myCol:SetPoint("RIGHT", row.pCol, "LEFT", -8, 0)
+                row.pCol:SetPoint("RIGHT", row, "RIGHT", -10, 0)
+                row.line2:Hide()
+            end
+
+            if item.ignored or item.unshareable or item.prereqBlocked or item.partnerDone or item.myDone then
                 row.bg:SetColorTexture(0.18, 0.18, 0.20, 0.22)
                 row.leftAccent:Hide()
             elseif item.mismatch then
@@ -820,13 +1352,16 @@ function ns:RefreshQuestPanel()
                 row.leftAccent:Hide()
             end
 
-            local showZonePrefix = (currentCategory == "mismatch" or currentCategory == "dungeon")
+            local showZonePrefix = (currentCategory == "mismatch" or currentCategory == "dungeon" or currentCategory == "turnin")
             local dTag = item.isDungeon and "|cff7ec8ff[副本]|r " or ""
             local zTag = showZonePrefix and ("|cff8e8e96[" .. tostring(item.zone or "区域") .. "]|r ") or ""
             local extraTag = ""
             local titleColor = "|cffffd100"
             if item.ignored then
                 extraTag = "|cff8e8e96[已忽略]|r "
+                titleColor = "|cff9a9aa4"
+            elseif item.prereqBlocked then
+                extraTag = "|cffc8a060[卡前置]|r "
                 titleColor = "|cff9a9aa4"
             elseif item.unshareable then
                 extraTag = "|cff8e8e96[不可共享]|r "
@@ -848,46 +1383,6 @@ function ns:RefreshQuestPanel()
             else
                 row.pCol:SetText(FormatLiveProgPill(pLabel, item.pEntry, self.partnerName ~= nil, partnerSyncPending))
             end
-
-        elseif item.kind == "featured" then
-            local q = item.quest
-            local mySt = self:GetLocalQuestState(q.id)
-            local pSt = self:GetPartnerQuestState(q.id)
-            local mismatch = (pSt ~= nil) and (mySt ~= "completed") and (pSt ~= "completed")
-                and ((mySt == "missing" and pSt ~= "missing") or (mySt ~= "missing" and pSt == "missing"))
-
-            row.foldBadge:Hide()
-            row.myCol:Show()
-            row.pCol:Show()
-            row.line2:Show()
-
-            row.line1Left:SetFont(STANDARD_TEXT_FONT, fs, "")
-            row.myCol:SetFont(STANDARD_TEXT_FONT, math.max(11, fs - 1), "")
-            row.pCol:SetFont(STANDARD_TEXT_FONT, math.max(11, fs - 1), "")
-            row.line2:SetFont(STANDARD_TEXT_FONT, math.max(11, fs - 2), "")
-
-            row.line1Left:ClearAllPoints()
-            row.line1Left:SetPoint("TOPLEFT", row, "TOPLEFT", 12, -6)
-            row.line1Left:SetPoint("RIGHT", row.myCol, "LEFT", -10, 0)
-            row.myCol:ClearAllPoints()
-            row.myCol:SetPoint("TOPRIGHT", row.pCol, "TOPLEFT", -8, 0)
-            row.pCol:ClearAllPoints()
-            row.pCol:SetPoint("TOPRIGHT", row, "TOPRIGHT", -10, -7)
-            row.line2:Show()
-
-            if mismatch then
-                row.bg:SetColorTexture(0.42, 0.22, 0.05, 0.30)
-                row.leftAccent:SetColorTexture(1.0, 0.68, 0.15, 0.95)
-                row.leftAccent:Show()
-            else
-                row.bg:SetColorTexture(1, 1, 1, (idx % 2 == 0) and 0.035 or 0.012)
-                row.leftAccent:Hide()
-            end
-
-            row.line1Left:SetText(string.format("|cffffd100%s|r  |cff9a9aa4— %s (%s)|r", q.name or "", q.giver or "", q.loc or ""))
-            row.myCol:SetText(FormatStaticQuestPill("我", mySt))
-            row.pCol:SetText(FormatStaticQuestPill(pLabel, pSt))
-            row.line2:SetText("|cffb8b8c2" .. (q.tip or "") .. "|r")
         end
 
         row:Show()
@@ -905,11 +1400,9 @@ local function BuildQuestCanvas(hostBody)
     questCanvas:EnableMouseWheel(true)
     questCanvas:SetScript("OnMouseWheel", OnQuestWheel)
 
-    -- 1. 统一 204px 左侧动态任务分类树
     local navPane = suite:CreateStandardNavPane(questCanvas)
     questCanvas.navPane = navPane
 
-    -- 2. 右侧内容区头部
     local headerBlock = CreateFrame("Frame", nil, questCanvas)
     headerBlock:SetHeight(28)
     headerBlock:SetPoint("TOPLEFT", navPane, "TOPRIGHT", 18, -6)
@@ -947,6 +1440,20 @@ local function BuildQuestCanvas(hostBody)
     end)
     questCanvas.syncNowBtn = syncNowBtn
 
+    local trackZoneBtn = suite.CreateNativeButton(headerBlock, 96, 22, "仅追踪本区")
+    trackZoneBtn:SetPoint("RIGHT", syncNowBtn, "LEFT", -6, 0)
+    trackZoneBtn:SetScript("OnClick", function(btn)
+        PlaySound(856, "Master")
+        local analysis = AnalyzeUnionQuests()
+        local zoneName = btn._zoneName or analysis.curZone
+        ns:TrackOnlyZoneQuests(zoneName, analysis)
+        if ns.Print then
+            ns:Print("已按本区任务重排追踪列表")
+        end
+    end)
+    trackZoneBtn:Hide()
+    questCanvas.trackZoneBtn = trackZoneBtn
+
     local sectionTitle = headerBlock:CreateFontString(nil, "OVERLAY", "GameFontHighlightLarge")
     sectionTitle:SetPoint("TOPLEFT", headerBlock, "TOPLEFT", 2, -1)
     sectionTitle:SetPoint("RIGHT", syncNowBtn, "LEFT", -10, 0)
@@ -963,7 +1470,6 @@ local function BuildQuestCanvas(hostBody)
     sectionLine:SetPoint("TOPRIGHT", headerBlock, "BOTTOMRIGHT", 0, -2)
     sectionLine:SetColorTexture(0.32, 0.28, 0.20, 0.42)
 
-    -- 3. 虚拟滚动列表
     local listPane = CreateFrame("Frame", nil, questCanvas)
     listPane:SetPoint("TOPLEFT", sectionLine, "BOTTOMLEFT", 0, -6)
     listPane:SetPoint("BOTTOMRIGHT", questCanvas, "BOTTOMRIGHT", -4, 4)

@@ -81,8 +81,19 @@ def _load_core():
 
 def _load_quest_panel(lua):
     loader = lua.eval("function(path, ns) assert(loadfile(path))(nil, ns) end")
+    loader(str(REPO_ROOT / "HunterCoop" / "QuestPrereqData.lua"), lua.globals().ns)
     loader(str(REPO_ROOT / "HunterCoop" / "QuestPanel.lua"), lua.globals().ns)
     return lua.globals().ns
+
+
+def _lua_items(tbl):
+    if tbl is None:
+        return []
+    return [tbl[i] for i in range(1, len(tbl) + 1)]
+
+
+def _lua_ids(tbl):
+    return [int(item.qid) for item in _lua_items(tbl)]
 
 
 class QuestShareClassificationTests(unittest.TestCase):
@@ -119,8 +130,9 @@ class QuestShareClassificationTests(unittest.TestCase):
         fail = ns.GetQuestShareFail(ns, 42)
         self.assertIsNotNone(fail)
         self.assertEqual(fail.kind, "ineligible")
-        self.assertEqual(fail.reason, "缺前置/不满足条件")
+        self.assertEqual(fail.reason, "卡前置")
         self.assertTrue(fail.permanent)
+        self.assertTrue(fail.prereqBlocked)
 
         lua.execute("ns.pendingShareQuest = nil")
         ns.HandleQuestShareSystemMessage(ns, "无法共享该任务")
@@ -186,17 +198,17 @@ class QuestIgnoreAndAlignTests(unittest.TestCase):
         analysis = ns.AnalyzeUnionQuests()
         missed = {int(item.qid) for item in analysis.missedItems.values()}
         pushable = {int(item.qid) for item in analysis.pushableMissed.values()}
-        self.assertEqual(missed, {3003, 3006})
+        self.assertEqual(missed, {3001, 3003, 3004, 3006})
         self.assertEqual(pushable, {3006})
-        self.assertEqual(ns.GetQuestMismatchCount(ns), 2)
+        self.assertEqual(ns.GetQuestMismatchCount(ns), 4)
 
         by_id = {int(item.qid): item for item in analysis.allItems.values()}
         self.assertTrue(by_id[3001].unshareable)
-        self.assertFalse(by_id[3001].mismatch)
+        self.assertTrue(by_id[3001].mismatch)
         self.assertTrue(by_id[3002].partnerDone)
         self.assertFalse(by_id[3002].mismatch)
         self.assertTrue(by_id[3004].unshareable)
-        self.assertFalse(by_id[3004].mismatch)
+        self.assertTrue(by_id[3004].mismatch)
         self.assertTrue(by_id[3005].ignored)
         self.assertFalse(by_id[3005].mismatch)
 
@@ -848,6 +860,7 @@ def _load_sync_and_panel(lua_setup=""):
     loader(str(REPO_ROOT / "HunterCoop" / "Core.lua"), lua.globals().ns)
     lua.execute("ns.db = HunterCoopDB")
     loader(str(REPO_ROOT / "HunterCoop" / "CoopSync.lua"), lua.globals().ns)
+    loader(str(REPO_ROOT / "HunterCoop" / "QuestPrereqData.lua"), lua.globals().ns)
     loader(str(REPO_ROOT / "HunterCoop" / "QuestPanel.lua"), lua.globals().ns)
     if lua_setup:
         lua.execute(lua_setup)
@@ -947,7 +960,7 @@ class QuestSyncIndicatorTests(unittest.TestCase):
         self.assertIn("同步中...", pill)
         self.assertNotIn("未接", pill)
         self.assertEqual(ns.FormatQuestSyncButtonLabel(), "同步中...")
-        self.assertEqual(ns.FormatMismatchEmptyText(), "正在同步队友任务日志，完成后会显示真实漏接与差异")
+        self.assertEqual(ns.FormatMismatchEmptyText(), "正在同步队友任务日志，完成后会显示真实全局对齐结果")
         self.assertNotIn("100% 同步", ns.FormatMismatchEmptyText())
 
         lua.execute(
@@ -996,7 +1009,7 @@ class QuestSyncIndicatorTests(unittest.TestCase):
 
         lua.execute('ns.partnerName = "郝漂亮"')
         self.assertEqual(ns.FormatQuestSyncButtonLabel(), "同步中...")
-        self.assertEqual(ns.FormatMismatchEmptyText(), "正在同步队友任务日志，完成后会显示真实漏接与差异")
+        self.assertEqual(ns.FormatMismatchEmptyText(), "正在同步队友任务日志，完成后会显示真实全局对齐结果")
 
         lua.execute(
             """
@@ -1054,5 +1067,293 @@ class QuestSyncIndicatorTests(unittest.TestCase):
         self.assertFalse(st.synced)
 
 
+def _load_align_stack(lua_setup=""):
+    lua, ns = _load_core()
+    loader = lua.eval("function(path, ns) assert(loadfile(path))(nil, ns) end")
+    loader(str(REPO_ROOT / "HunterCoop" / "CoopData.lua"), lua.globals().ns)
+    lua.execute("if ns.InitDataIndices then ns:InitDataIndices() end")
+    loader(str(REPO_ROOT / "HunterCoop" / "QuestPrereqData.lua"), lua.globals().ns)
+    lua.execute("if ns.RebuildQuestPrereqHints then ns:RebuildQuestPrereqHints() end")
+    loader(str(REPO_ROOT / "HunterCoop" / "QuestPanel.lua"), lua.globals().ns)
+    if lua_setup:
+        lua.execute(lua_setup)
+    return lua, lua.globals().ns
+
+
+class QuestAlignRedesignTests(unittest.TestCase):
+    def test_curzone_excludes_other_zone_misses_and_badge_matches_count(self):
+        lua, ns = _load_align_stack(
+            """
+            ns.partnerName = "郝漂亮"
+            ns.lastPartnerQuestSyncAt = 100
+            ns.partnerActiveQuests = {
+                [8101] = { id = 8101, title = "本区共享", prog = "进行中", zone = "贫瘠之地", pushable = true },
+                [8102] = { id = 8102, title = "外区漏接", prog = "进行中", zone = "杜隆塔尔", pushable = true },
+            }
+            ns.ScanActiveQuestLogEntries = function()
+                return {
+                    { id = 8101, title = "本区共享", prog = "进行中", zone = "贫瘠之地", pushable = true },
+                    { id = 8103, title = "本区独有", prog = "进行中", zone = "贫瘠之地", pushable = true },
+                }
+            end
+            onquest_ids[8101] = true
+            onquest_ids[8103] = true
+            """
+        )
+        analysis = ns.AnalyzeUnionQuests()
+        cur_ids = set(_lua_ids(analysis.curZoneItems))
+        self.assertEqual(cur_ids, {8101, 8103})
+        self.assertNotIn(8102, cur_ids)
+        self.assertEqual(int(analysis.curZoneMismatchCnt), 1)
+        self.assertEqual(ns.FormatAlignBadge(analysis.curZoneMismatchCnt, len(cur_ids)), "|cffffb84d!1|r/2")
+        self.assertEqual(analysis.curZoneBadge, "|cffffb84d!1|r/2")
+        rows = ns.BuildQuestDisplayRows(analysis, "curzone")
+        self.assertEqual(set(_lua_ids(rows)), {8101, 8103})
+        self.assertNotIn(8102, set(_lua_ids(rows)))
+
+    def test_zone_order_current_then_count_then_mismatch_then_name(self):
+        lua, ns = _load_align_stack(
+            """
+            ns.partnerName = "郝漂亮"
+            ns.lastPartnerQuestSyncAt = 100
+            ns.partnerActiveQuests = {
+                [8201] = { id = 8201, title = "当前共享", prog = "进行中", zone = "贫瘠之地", pushable = true },
+                [8202] = { id = 8202, title = "石爪漏接", prog = "进行中", zone = "石爪山脉", pushable = true },
+            }
+            ns.ScanActiveQuestLogEntries = function()
+                return {
+                    { id = 8201, title = "当前共享", prog = "进行中", zone = "贫瘠之地", pushable = true },
+                    { id = 8211, title = "贫瘠额外", prog = "进行中", zone = "贫瘠之地", pushable = true },
+                    { id = 8221, title = "银松甲", prog = "进行中", zone = "银松森林", pushable = true },
+                    { id = 8222, title = "银松乙", prog = "进行中", zone = "银松森林", pushable = true },
+                    { id = 8223, title = "银松丙", prog = "进行中", zone = "银松森林", pushable = true },
+                    { id = 8231, title = "希尔斯甲", prog = "进行中", zone = "希尔斯布莱德丘陵", pushable = true },
+                    { id = 8232, title = "希尔斯乙", prog = "进行中", zone = "希尔斯布莱德丘陵", pushable = true },
+                    { id = 8241, title = "西部荒野甲", prog = "进行中", zone = "西部荒野", pushable = true },
+                    { id = 8242, title = "西部荒野乙", prog = "进行中", zone = "西部荒野", pushable = true },
+                }
+            end
+            """
+        )
+        analysis = ns.AnalyzeUnionQuests()
+        order = [analysis.zoneOrder[i] for i in range(1, len(analysis.zoneOrder) + 1)]
+        self.assertEqual(order[0], "贫瘠之地")
+        self.assertEqual(order[1], "银松森林")
+        self.assertEqual(order[2], "希尔斯布莱德丘陵")
+        self.assertEqual(order[3], "西部荒野")
+        self.assertEqual(order[4], "石爪山脉")
+
+    def test_turnin_three_tiers_and_sort(self):
+        lua, ns = _load_align_stack(
+            """
+            ns.partnerName = "郝漂亮"
+            ns.lastPartnerQuestSyncAt = 100
+            ns.partnerTurnedInQuests = { [8303] = true }
+            ns.partnerActiveQuests = {
+                [8301] = { id = 8301, title = "双方可交外区", prog = "可交!", zone = "银松森林", pushable = true, ready = true },
+                [8302] = { id = 8302, title = "双方可交本区", prog = "可交!", zone = "贫瘠之地", pushable = true, ready = true },
+                [8304] = { id = 8304, title = "仅我可交", prog = "进行中", zone = "贫瘠之地", pushable = true },
+                [8305] = { id = 8305, title = "外区仅队友可交", prog = "可交!", zone = "石爪山脉", pushable = true, ready = true },
+            }
+            ns.ScanActiveQuestLogEntries = function()
+                return {
+                    { id = 8301, title = "双方可交外区", prog = "可交!", zone = "银松森林", pushable = true, ready = true },
+                    { id = 8302, title = "双方可交本区", prog = "可交!", zone = "贫瘠之地", pushable = true, ready = true },
+                    { id = 8303, title = "补交清尾", prog = "可交!", zone = "贫瘠之地", pushable = true, ready = true },
+                    { id = 8304, title = "仅我可交", prog = "可交!", zone = "贫瘠之地", pushable = true, ready = true },
+                    { id = 8306, title = "进行中不算", prog = "进行中", zone = "贫瘠之地", pushable = true },
+                }
+            end
+            completed_ids[8303] = false
+            """
+        )
+        analysis = ns.AnalyzeUnionQuests()
+        ids = _lua_ids(analysis.turninItems)
+        self.assertEqual(ids, [8302, 8301, 8303, 8304, 8305])
+        by_id = {int(item.qid): item for item in analysis.turninItems.values()}
+        self.assertTrue(by_id[8302].bothReady)
+        self.assertTrue(by_id[8301].bothReady)
+        self.assertTrue(by_id[8303].turninCleanup)
+        self.assertTrue(by_id[8304].oneReady)
+        self.assertNotIn(8306, set(ids))
+        self.assertEqual(analysis.turninBadge, "|cffffb84d5|r")
+
+    def test_mismatch_sort_shareable_then_blocked_then_progress_gap(self):
+        lua, ns = _load_align_stack(
+            """
+            ns.partnerName = "郝漂亮"
+            ns.lastPartnerQuestSyncAt = 100
+            ns.partnerActiveQuests = {
+                [8402] = { id = 8402, title = "队友可推给我", prog = "进行中", zone = "贫瘠之地", pushable = true },
+                [8404] = { id = 8404, title = "进度差", prog = "可交!", zone = "贫瘠之地", pushable = true, ready = true },
+                [8405] = { id = 8405, title = "外区可共享漏接", prog = "进行中", zone = "石爪山脉", pushable = true },
+            }
+            ns.ScanActiveQuestLogEntries = function()
+                return {
+                    { id = 8401, title = "我可推给队友", prog = "进行中", zone = "贫瘠之地", pushable = true },
+                    { id = 8403, title = "不可共享漏接", prog = "进行中", zone = "贫瘠之地", pushable = false },
+                    { id = 8404, title = "进度差", prog = "进行中", zone = "贫瘠之地", pushable = true },
+                }
+            end
+            pushable_ids[8403] = false
+            """
+        )
+        analysis = ns.AnalyzeUnionQuests()
+        ids = _lua_ids(analysis.mismatchItems)
+        self.assertEqual(ids[:2], [8401, 8402])
+        self.assertEqual(ids[2], 8405)
+        self.assertEqual(ids[3], 8403)
+        self.assertIn(8404, _lua_ids(analysis.diffItems))
+        self.assertEqual(_lua_ids(analysis.diffItems)[-1], 8404)
+
+    def test_track_only_zone_quests_symmetric_shared_order(self):
+        lua, ns = _load_align_stack()
+        lua.execute(
+            """
+            watched = {}
+            C_QuestLog.GetNumQuestWatches = function() return #watched end
+            C_QuestLog.GetQuestIDForQuestWatchIndex = function(i) return watched[i] end
+            C_QuestLog.RemoveQuestWatch = function(qid)
+                for i = #watched, 1, -1 do
+                    if watched[i] == qid then table.remove(watched, i) end
+                end
+            end
+            C_QuestLog.AddQuestWatch = function(qid) watched[#watched + 1] = qid end
+            C_QuestLog.IsOnQuest = function(qid) return onquest_ids[qid] == true end
+            """
+        )
+        lua.execute(
+            """
+            ns.partnerName = "郝漂亮"
+            ns.lastPartnerQuestSyncAt = 100
+            ns.partnerActiveQuests = {
+                [8501] = { id = 8501, title = "共享进行", prog = "进行中", zone = "贫瘠之地", pushable = true },
+                [8502] = { id = 8502, title = "共享可交", prog = "可交!", zone = "贫瘠之地", pushable = true, ready = true },
+                [8504] = { id = 8504, title = "队友独有", prog = "进行中", zone = "贫瘠之地", pushable = true },
+            }
+            ns.ScanActiveQuestLogEntries = function()
+                return {
+                    { id = 8502, title = "共享可交", prog = "可交!", zone = "贫瘠之地", pushable = true, ready = true },
+                    { id = 8501, title = "共享进行", prog = "进行中", zone = "贫瘠之地", pushable = true },
+                    { id = 8503, title = "我独有", prog = "进行中", zone = "贫瘠之地", pushable = true },
+                    { id = 8599, title = "外区任务", prog = "进行中", zone = "杜隆塔尔", pushable = true },
+                }
+            end
+            """
+        )
+        analysis_a = ns.AnalyzeUnionQuests()
+        order_a = [int(qid) for qid in ns.CollectZoneTrackQuestIDs(ns, "贫瘠之地", analysis_a).values()]
+        self.assertEqual(order_a, [8501, 8502, 8503])
+
+        lua.execute(
+            """
+            ns.partnerActiveQuests = {
+                [8501] = { id = 8501, title = "共享进行", prog = "进行中", zone = "贫瘠之地", pushable = true },
+                [8502] = { id = 8502, title = "共享可交", prog = "可交!", zone = "贫瘠之地", pushable = true, ready = true },
+                [8503] = { id = 8503, title = "我独有", prog = "进行中", zone = "贫瘠之地", pushable = true },
+            }
+            ns.ScanActiveQuestLogEntries = function()
+                return {
+                    { id = 8501, title = "共享进行", prog = "进行中", zone = "贫瘠之地", pushable = true },
+                    { id = 8502, title = "共享可交", prog = "可交!", zone = "贫瘠之地", pushable = true, ready = true },
+                    { id = 8504, title = "队友独有", prog = "进行中", zone = "贫瘠之地", pushable = true },
+                }
+            end
+            """
+        )
+        analysis_b = ns.AnalyzeUnionQuests()
+        order_b = [int(qid) for qid in ns.CollectZoneTrackQuestIDs(ns, "贫瘠之地", analysis_b).values()]
+        self.assertEqual(order_b, [8501, 8502, 8504])
+        self.assertEqual(order_a[:2], order_b[:2])
+        watched = [int(qid) for qid in ns.TrackOnlyZoneQuests(ns, "贫瘠之地", analysis_b).values()]
+        self.assertEqual(watched, [8501, 8502, 8504])
+        self.assertEqual([int(x) for x in lua.eval("watched").values()], [8501, 8502, 8504])
+
+    def test_find_suspected_prereq_same_title_and_same_zone_completed(self):
+        lua, ns = _load_align_stack(
+            """
+            ns.partnerName = "郝漂亮"
+            ns.lastPartnerQuestSyncAt = 100
+            ns.partnerActiveQuests = {
+                [527] = { id = 527, title = "希尔斯布莱德之战", prog = "进行中", zone = "希尔斯布莱德丘陵", pushable = true },
+                [8602] = { id = 8602, title = "旧丘陵任务", prog = "进行中", zone = "希尔斯布莱德丘陵", pushable = true },
+            }
+            ns.ScanActiveQuestLogEntries = function()
+                return {
+                    { id = 528, title = "希尔斯布莱德之战", prog = "进行中", zone = "希尔斯布莱德丘陵", pushable = true },
+                    { id = 8601, title = "新丘陵任务", prog = "进行中", zone = "希尔斯布莱德丘陵", pushable = true },
+                }
+            end
+            completed_ids[8602] = true
+            """
+        )
+        analysis = ns.AnalyzeUnionQuests()
+        by_id = {int(item.qid): item for item in analysis.allItems.values()}
+        suspects_528 = _lua_items(ns.FindSuspectedPrereqQuests(ns, by_id[528], analysis))
+        self.assertGreaterEqual(len(suspects_528), 1)
+        self.assertEqual(int(suspects_528[0].qid), 527)
+        suspects_8601 = _lua_items(ns.FindSuspectedPrereqQuests(ns, by_id[8601], analysis))
+        suspect_ids = {int(s.qid) for s in suspects_8601}
+        self.assertIn(8602, suspect_ids)
+        line = ns.FormatSuspectedPrereqLine(ns, by_id[528].prereqSuspects)
+        self.assertIn("疑似前置", line)
+        self.assertIn("#527", line)
+
+        lua.execute(
+            """
+            ns.partnerActiveQuests = {
+                [528] = { id = 528, title = "希尔斯布莱德之战", prog = "进行中", zone = "希尔斯布莱德丘陵", pushable = true },
+            }
+            ns.ScanActiveQuestLogEntries = function()
+                return {
+                    { id = 527, title = "希尔斯布莱德之战", prog = "进行中", zone = "希尔斯布莱德丘陵", pushable = true },
+                }
+            end
+            """
+        )
+        analysis = ns.AnalyzeUnionQuests()
+        by_id = {int(item.qid): item for item in analysis.allItems.values()}
+        suspects = _lua_items(ns.FindSuspectedPrereqQuests(ns, by_id[528], analysis))
+        self.assertEqual(int(suspects[0].qid), 527)
+
+    def test_qreq_share_request_protocol_prints_and_refreshes(self):
+        lua = _load_sync()
+        lua.execute(
+            """
+            printed = {}
+            refreshed = 0
+            ns.Print = function(_, msg) printed[#printed + 1] = msg end
+            ns.RefreshQuestPanel = function() refreshed = refreshed + 1 end
+            ns.partnerName = "郝漂亮"
+            _on_event(nil, "CHAT_MSG_ADDON", "HunterCoop", "1\\tQREQ\\t5722^寻找背包", "PARTY", "郝漂亮")
+            """
+        )
+        printed = list(lua.eval("printed").values())
+        self.assertTrue(any("[队友请求共享]" in str(msg) and "寻找背包" in str(msg) for msg in printed), printed)
+        self.assertGreaterEqual(int(lua.eval("refreshed")), 1)
+
+        lua.execute(
+            """
+            wipe(sent_packets)
+            ns.partnerName = "郝漂亮"
+            ns:SendQuestShareRequest(5722, "寻找背包")
+            fire_all_timers(20)
+            """
+        )
+        sent = list(lua.eval("sent_packets").values())
+        self.assertTrue(any(pkt.startswith("1\tQREQ\t5722^寻找背包") for pkt in sent), sent)
+
+    def test_builtin_prereq_hints_reuse_verified_coopdata_chains(self):
+        lua, ns = _load_align_stack()
+        info = ns.GetQuestPrereqInfo(ns, 5728)
+        self.assertIsNotNone(info)
+        self.assertEqual(int(info.prereqId), 5727)
+        self.assertEqual(info.giverNpc, "萨尔")
+        drink = ns.GetQuestPrereqInfo(ns, 1491)
+        self.assertEqual(int(drink.prereqId), 865)
+        self.assertEqual(drink.prereqTitle, "迅猛龙角")
+
+
 if __name__ == "__main__":
     unittest.main()
+

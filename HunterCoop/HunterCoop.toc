@@ -8,6 +8,7 @@
 Core.lua
 SuiteShell.lua
 CoopData.lua
+QuestPrereqData.lua
 CoopSync.lua
 LootCompare.lua
 RouteTracker.lua

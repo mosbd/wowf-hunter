@@ -41,6 +41,8 @@
    * 经典旧世大量任务链复用同一标题、不同 `questID`（如希尔斯布莱德之战 `527/528/529/532/539/541`）。比对集合里标题撞车时，用 `#questID` + `C_QuestLog.GetQuestObjectives` 第一条 `text`（去掉 `0/6` 进度尾巴）区分阶段；目标短词走独立 `QHINT` 报文，避免改写 `QLOG_*` 第 5 段 `P|N` 导致旧端把不可共享任务误判为可共享。
    * Lua 模式按字节匹配，全角冒号 `：` 不能写进 `[]` 字符类，否则会拆开 UTF-8 字节；去掉目标进度尾巴时要对 ASCII `:` 与全角 `：` 分别做整字面量匹配。
    * 任务已交后会离开日志，`IsOnQuest` 为假，但 `C_QuestLog.IsQuestFlaggedCompleted(questID)` 仍为真。对队友当前任意已接 `questID` 都要查该标记（先 `ns.IsSecret`），显示 `已交` 而非 `未接`；并用 `QDONE` 把结果回告队友。`QSYNC` 只覆盖副本/挑战追踪表，不能代替野外任务链的已交回告。
+   * 原生追踪栏用 `C_QuestLog.GetNumQuestWatches` / `GetQuestIDForQuestWatchIndex` / `AddQuestWatch` / `RemoveQuestWatch`，必要时回退旧全局函数；调用返回值先走 `ns.IsSecret`。放弃任务必须 `SetSelectedQuest` + `SetAbandonQuest` 后弹出暴雪 `ABANDON_QUEST` 确认框，禁止插件直接删任务。
+   * 队友缺任务时的共享请求走插件报文 `QREQ`（`<qid>^<title>`），接收端只在本地聊天框提示 `[队友请求共享]`，不发小队公开频道。共享失败若判定为资格/前置不足，记 `prereqBlocked` 并显示 `卡前置`。
 
 ## 3. UI 布局与模板实测经验
 

@@ -225,6 +225,7 @@ def check_coop_sync_protocol(errors: list[str], root: str | None = None) -> None
         "st.lastAt = GetTime()",
         'HasBulkTag("QLOG_SNAP")',
         'HasBulkTag("QSYNC")',
+        "QREQ",
     )
     for needle in required:
         if needle not in text:
@@ -233,6 +234,35 @@ def check_coop_sync_protocol(errors: list[str], root: str | None = None) -> None
         errors.append("[SYNC-PROTOCOL] CoopSync.lua still uses a hard 8.0s C_Timer staging timeout")
     if "curLen + #token + 1 > 180" in text or "curLen + #tok + 1 > 180 and #parts" in text:
         errors.append("[SYNC-PROTOCOL] QLOG_DAT/QSYNC_DAT chunk packing still uses the 180-byte threshold")
+
+
+def check_quest_align_contract(errors: list[str], root: str | None = None) -> None:
+    """Keep the redesigned quest-align sidebar and toc load order from regressing."""
+    repo_root = REPO_ROOT if root is None else root
+    panel_path = os.path.join(repo_root, "HunterCoop", "QuestPanel.lua")
+    toc_path = os.path.join(repo_root, "HunterCoop", "HunterCoop.toc")
+    prereq_path = os.path.join(repo_root, "HunterCoop", "QuestPrereqData.lua")
+    if not os.path.isfile(prereq_path):
+        errors.append("[QUEST-ALIGN] missing HunterCoop/QuestPrereqData.lua")
+    try:
+        with open(panel_path, "r", encoding="utf-8") as handle:
+            panel = handle.read()
+        with open(toc_path, "r", encoding="utf-8") as handle:
+            toc = handle.read()
+    except OSError as exc:
+        errors.append(f"[QUEST-ALIGN] cannot read quest align sources: {exc}")
+        return
+    for banned in ("cur_pinned_miss", "精选双人挑战", 'currentCategory == "outdoor"'):
+        if banned in panel:
+            errors.append(f"[QUEST-ALIGN] QuestPanel.lua still contains retired view marker: {banned}")
+    for required in ('title = "当前区域"', 'title = "全局对齐"', 'title = "可交任务"', 'title = "副本任务"', 'title = "全部任务"', "仅追踪本区"):
+        if required not in panel:
+            errors.append(f"[QUEST-ALIGN] QuestPanel.lua missing required label: {required}")
+    toc_files = [line.strip() for line in toc.splitlines() if line.strip() and not line.strip().startswith("#")]
+    if "QuestPrereqData.lua" not in toc_files or "QuestPanel.lua" not in toc_files:
+        errors.append("[QUEST-ALIGN] HunterCoop.toc must list QuestPrereqData.lua and QuestPanel.lua")
+    elif toc_files.index("QuestPrereqData.lua") > toc_files.index("QuestPanel.lua"):
+        errors.append("[QUEST-ALIGN] QuestPrereqData.lua must load before QuestPanel.lua")
 
 
 def check_version_consistency(errors: list[str], root: str | None = None) -> None:
@@ -975,6 +1005,7 @@ def main(argv: list[str] | None = None) -> int:
 
     check_version_consistency(errors)
     check_coop_sync_protocol(errors)
+    check_quest_align_contract(errors)
     check_coop_data_contract(errors)
     check_knowledge_governance(errors)
     check_markdown_links(errors)
