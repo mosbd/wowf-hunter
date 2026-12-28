@@ -548,7 +548,7 @@ ns.pendingShareQuest = nil
 
 local SHARE_FAIL_LABELS = {
     unshareable = "不可共享",
-    ineligible = "缺前置/不满足条件",
+    ineligible = "卡前置",
     already_done = "对方已完成",
     onquest = "对方已接",
     busy = "对方忙碌",
@@ -629,6 +629,9 @@ function ns.ClassifyQuestShareMessage(msg)
             return spec.kind, SHARE_FAIL_LABELS[spec.kind]
         end
     end
+    if msg:find("QUEST_PUSH_NOT_ELIGIBLE", 1, true) then
+        return "ineligible", SHARE_FAIL_LABELS.ineligible
+    end
     return nil
 end
 
@@ -690,6 +693,7 @@ function ns:RecordQuestShareFail(questID, kind, reason)
         kind = kind,
         reason = reason or SHARE_FAIL_LABELS[kind] or kind,
         permanent = SHARE_FAIL_PERMANENT[kind] == true,
+        prereqBlocked = (kind == "ineligible"),
     }
 end
 
@@ -799,6 +803,10 @@ function ns:HandleQuestShareSystemMessage(msg)
         end
     end
     return true
+end
+
+function ns:ShareQuestByID(questID, title)
+    return self:TryPushQuestToPartner(questID, title)
 end
 
 function ns:TryPushQuestToPartner(questID, title)

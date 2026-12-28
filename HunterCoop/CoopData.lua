@@ -968,6 +968,9 @@ function ns:InitDataIndices()
             end
         end
     end
+    if self.RebuildQuestPrereqHints then
+        self:RebuildQuestPrereqHints()
+    end
 end
 
 function ns:GetMobBrief(npcID, name)

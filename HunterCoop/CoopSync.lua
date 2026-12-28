@@ -25,6 +25,7 @@ local _, ns = ...
 --   QDONE / QDONE_ADD : "<qid>,..."  回告：对端当前已接任务中，我已 IsQuestFlaggedCompleted 的任意 questID
 --                      首包 QDONE 整表替换，超长时后续 QDONE_ADD 追加；空 QDONE 表示我对对端当前任务均未交过
 --   QNEW              : "<qid>;<mapID>;<x>;<y>;<title>"      新接任务广播(接收端延迟2.5s判定防漏接)
+--   QREQ              : "<qid>^<title>"                      请求队友共享其已接、我尚未接的可共享任务（插件信道，不发小队公开喊话）
 --   PETHP             : "<hasPet>;<isDead>;<pct>"            宠物实时存活与血量百分比(节流覆盖发送)
 --   FD / TRAP / CTRL  : 假死卸仇 / 陷阱倒计时 / 蛛网震荡控场联动(高优即时通道)
 --   WP / STEP / MPING / ALERT : 3D路标 / 副本步骤推进 / 副本地图Alt打点 / 猎豹与救宠急报(高优即时通道)
@@ -863,6 +864,16 @@ function ns:TriggerManualQuestSync()
     NotifyQuestViewsChanged()
 end
 
+function ns:SendQuestShareRequest(questID, title)
+    local qid = tonumber(questID)
+    if not qid then
+        return false
+    end
+    local cleanTitle = TruncateUtf8(tostring(title or ("任务#" .. tostring(qid))):gsub("[\t\r\n^]", " "), 96)
+    local payload = tostring(qid) .. "^" .. FitValue("QREQ", tostring(qid) .. "^", cleanTitle)
+    return SendUrgent("QREQ", payload)
+end
+
 function ns:SendPartnerWaypoint(uiMapID, x, y, label)
     local cleanLabel = tostring(label or "目标"):gsub("[;\t\r\n]", " ")
     local prefix = string.format("%d;%.1f;%.1f;", uiMapID, x, y)
@@ -1154,6 +1165,21 @@ local function HandleIncoming(prefix, msg, _, sender)
             end
             ns:SendTurnedInQuestAck(false)
             NotifyQuestViewsChanged()
+        end
+    elseif msgType == "QREQ" then
+        if isPrimaryPartner then
+            local qStr, qTitle = strsplit("^", body or "", 2)
+            local qid = tonumber(qStr)
+            if qid then
+                local title = (qTitle and qTitle ~= "") and qTitle or ("任务#" .. tostring(qid))
+                if ns.IsSecret(title) then
+                    title = "任务#" .. tostring(qid)
+                end
+                if ns.Print then
+                    ns:Print(string.format("|cffffd100[队友请求共享]|r 《%s》  请在任务对齐面板左键共享给对方", tostring(title)))
+                end
+                NotifyQuestViewsChanged()
+            end
         end
     elseif msgType == "QNEW" then
         local qStr, mStr, xStr, yStr, qTitle = strsplit(";", body or "", 5)
