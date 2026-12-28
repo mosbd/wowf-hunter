@@ -43,6 +43,10 @@
    * 任务已交后会离开日志，`IsOnQuest` 为假，但 `C_QuestLog.IsQuestFlaggedCompleted(questID)` 仍为真。对队友当前任意已接 `questID` 都要查该标记（先 `ns.IsSecret`），显示 `已交` 而非 `未接`；并用 `QDONE` 把结果回告队友。`QSYNC` 只覆盖副本/挑战追踪表，不能代替野外任务链的已交回告。
    * 原生追踪栏用 `C_QuestLog.GetNumQuestWatches` / `GetQuestIDForQuestWatchIndex` / `AddQuestWatch` / `RemoveQuestWatch`，必要时回退旧全局函数；是否已追踪以 `C_QuestLog.GetQuestWatchType(questID)` 非空为准（`0` 自动追踪也算已追踪）。调用返回值先走 `ns.IsSecret`。放弃任务必须 `SetSelectedQuest` + `SetAbandonQuest` 后弹出暴雪 `ABANDON_QUEST` 确认框，禁止插件直接删任务。
    * 队友缺任务时的共享请求走插件报文 `QREQ`（`<qid>^<title>`），接收端只在本地聊天框提示 `[队友请求共享]`，不发小队公开频道。共享失败若判定为资格/前置不足，记 `prereqBlocked` 并显示 `卡前置`。
+10. **任务标签 `C_QuestLog.GetQuestTagInfo` 不可把精英当成副本**
+   * `Enum.QuestTag.Group = 1` 是精英/组队任务（zhCN 常显示 `精英`），**不是**地下城。野外精英任务如《苦楚药剂》会被误标 `[副本]` 并挤进【副本任务】筛选。
+   * 副本/团队判定只认 `Dungeon=81`、`Heroic=85`、`Raid=62`、`Raid10=88`、`Raid25=89`，或 `tagName` 含 `地下城` / `团队` / `Dungeon` / `Raid`。`tagID == 1` 与 `精英` / `组队` 一律排除。
+   * `knownQuests[].isDungeon` 必须允许被新扫描结果覆盖；登录时按实时标签自愈，避免旧缓存把野外精英任务永远标成副本。
 
 ## 3. UI 布局与模板实测经验
 

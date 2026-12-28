@@ -263,6 +263,19 @@ def check_quest_align_contract(errors: list[str], root: str | None = None) -> No
         errors.append("[QUEST-ALIGN] HunterCoop.toc must list QuestPrereqData.lua and QuestPanel.lua")
     elif toc_files.index("QuestPrereqData.lua") > toc_files.index("QuestPanel.lua"):
         errors.append("[QUEST-ALIGN] QuestPrereqData.lua must load before QuestPanel.lua")
+    core_path = os.path.join(repo_root, "HunterCoop", "Core.lua")
+    try:
+        with open(core_path, "r", encoding="utf-8") as handle:
+            core = handle.read()
+    except OSError as exc:
+        errors.append(f"[QUEST-ALIGN] cannot read HunterCoop/Core.lua: {exc}")
+        return
+    if "function ns.IsDungeonQuestTag" not in core:
+        errors.append("[QUEST-ALIGN] Core.lua must classify dungeon tags via ns.IsDungeonQuestTag")
+    if re.search(r"tid\s*==\s*1\s*or\s*tid\s*==\s*81", core):
+        errors.append("[QUEST-ALIGN] QuestTag Group/Elite (1) must not be classified as dungeon")
+    if "prev.isDungeon == true" in core and "isDungeon == true) or (prev" in core:
+        errors.append("[QUEST-ALIGN] knownQuests.isDungeon must not stick via OR with the previous cache")
 
 
 def check_version_consistency(errors: list[str], root: str | None = None) -> None:
