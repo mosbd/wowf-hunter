@@ -947,6 +947,8 @@ class QuestSyncIndicatorTests(unittest.TestCase):
         self.assertIn("同步中...", pill)
         self.assertNotIn("未接", pill)
         self.assertEqual(ns.FormatQuestSyncButtonLabel(), "同步中...")
+        self.assertEqual(ns.FormatMismatchEmptyText(), "正在同步队友任务日志，完成后会显示真实漏接与差异")
+        self.assertNotIn("100% 同步", ns.FormatMismatchEmptyText())
 
         lua.execute(
             """
@@ -977,6 +979,7 @@ class QuestSyncIndicatorTests(unittest.TestCase):
         pill = ns.FormatLiveProgPill("郝漂亮", None, True, False)
         self.assertIn("未接", pill)
         self.assertEqual(ns.FormatQuestSyncButtonLabel(), "刷新同步")
+        self.assertNotIn("正在同步", ns.FormatMismatchEmptyText())
 
     def test_sync_button_label_tracks_receiving_sending_and_idle(self):
         lua, ns = _load_sync_and_panel(
@@ -989,9 +992,11 @@ class QuestSyncIndicatorTests(unittest.TestCase):
             """
         )
         self.assertEqual(ns.FormatQuestSyncButtonLabel(), "刷新同步")
+        self.assertEqual(ns.FormatMismatchEmptyText(), "尚未连接到队友（组队后自动实时核对漏接任务）")
 
         lua.execute('ns.partnerName = "郝漂亮"')
         self.assertEqual(ns.FormatQuestSyncButtonLabel(), "同步中...")
+        self.assertEqual(ns.FormatMismatchEmptyText(), "正在同步队友任务日志，完成后会显示真实漏接与差异")
 
         lua.execute(
             """
@@ -1014,6 +1019,7 @@ class QuestSyncIndicatorTests(unittest.TestCase):
             """
         )
         self.assertEqual(ns.FormatQuestSyncButtonLabel(), "刷新同步")
+        self.assertEqual(ns.FormatMismatchEmptyText(), "太棒了！你们两人的任务接取与完成状态 100% 同步！")
 
         lua.execute("ns:TriggerManualQuestSync()")
         self.assertEqual(ns.FormatQuestSyncButtonLabel(), "同步中...")

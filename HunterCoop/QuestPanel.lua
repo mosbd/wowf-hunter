@@ -37,6 +37,18 @@ local function FormatQuestSyncButtonLabel(st)
 end
 ns.FormatQuestSyncButtonLabel = FormatQuestSyncButtonLabel
 
+local function FormatMismatchEmptyText()
+    local st = ReadQuestSyncStatus()
+    if not st.connected then
+        return "尚未连接到队友（组队后自动实时核对漏接任务）"
+    end
+    if not st.synced then
+        return "正在同步队友任务日志，完成后会显示真实漏接与差异"
+    end
+    return "太棒了！你们两人的任务接取与完成状态 100% 同步！"
+end
+ns.FormatMismatchEmptyText = FormatMismatchEmptyText
+
 local function FitSyncNowBtnWidth(btn, label)
     if not btn then
         return
@@ -592,7 +604,7 @@ function ns:RefreshQuestPanel()
         if currentCategory == "curzone" then
             questCanvas.emptyText:SetText("当前所在区域暂无已接任务（可在左侧点选具体地图区域或【全部已接任务】查看）")
         elseif currentCategory == "mismatch" then
-            questCanvas.emptyText:SetText(ns.partnerName and "太棒了！你们两人的任务接取与完成状态 100% 同步！" or "尚未连接到队友（组队后自动实时核对漏接任务）")
+            questCanvas.emptyText:SetText(FormatMismatchEmptyText())
         elseif currentCategory == "dungeon" then
             questCanvas.emptyText:SetText("任务日志中暂无已接的副本任务（可切到顶部【副本导游】查看战前接任务清单）")
         else
