@@ -185,6 +185,7 @@ local function HasBulkTag(tag)
     return false
 end
 
+local NotifyQuestViewsChanged
 local PumpSendQueue
 local function SchedulePump(delaySec)
     if pumpScheduled then
@@ -213,7 +214,11 @@ PumpSendQueue = function()
         SchedulePump(0.95)
         return
     end
+    local poppedTag = head.tag
     table.remove(q, 1)
+    if poppedTag == "QLOG_SNAP" and not HasBulkTag("QLOG_SNAP") then
+        NotifyQuestViewsChanged()
+    end
     if #highQueue > 0 then
         SchedulePump(0.08)
     elseif #bulkQueue > 0 then
@@ -284,7 +289,7 @@ local function FormatQlogToken(e)
     return token
 end
 
-local function NotifyQuestViewsChanged()
+NotifyQuestViewsChanged = function()
     if ns.RefreshMainPanel then ns:RefreshMainPanel() end
     if ns.RefreshQuestPanel then ns:RefreshQuestPanel() end
     if _G.WowfHunterSuite and _G.WowfHunterSuite.RefreshTopTabs then
@@ -431,6 +436,9 @@ local function ScheduleStagingWatch(stagingTable, shortSender, seq, isPrimaryPar
             stagingTable[shortSender] = nil
             if isPrimaryPartner then
                 ScheduleSelfHealAsk()
+            end
+            if stagingTable == qlogStaging then
+                NotifyQuestViewsChanged()
             end
         else
             ScheduleStagingWatch(stagingTable, shortSender, seq, isPrimaryPartner)
@@ -611,6 +619,7 @@ function ns:SendActiveQuestLogSync(forceFull)
         EnqueueBulk("QLOG_SNAP", "QLOG_DAT", seqPrefix .. table.concat(batch, "|"))
     end
     EnqueueBulk("QLOG_SNAP", "QLOG_END", seqPrefix .. tostring(total))
+    NotifyQuestViewsChanged()
     self:SendQuestHintSync(true)
 end
 
@@ -831,15 +840,18 @@ end
 function ns:TriggerManualQuestSync()
     if not IsInGroup() then
         self:RequestQuestSyncIfNeeded()
+        NotifyQuestViewsChanged()
         return
     end
     local now = GetTime()
     if (now - lastManualSyncAt) < 3.0 then
+        NotifyQuestViewsChanged()
         return
     end
     lastManualSyncAt = now
     if not self.partnerName or not IsShortNameInGroup(self.partnerName) then
         self:SendFullCoopSync()
+        NotifyQuestViewsChanged()
         return
     end
     self:SendActiveQuestLogSync(true)
@@ -848,6 +860,7 @@ function ns:TriggerManualQuestSync()
     lastQaskSentAt = now
     ClearBulkByTags("QASK")
     EnqueueBulk("QASK", "QASK", "")
+    NotifyQuestViewsChanged()
 end
 
 function ns:SendPartnerWaypoint(uiMapID, x, y, label)
@@ -894,6 +907,18 @@ function ns:GetPartnerQuestState(questID)
         return nil
     end
     return self.partnerQuests[questID] or "missing"
+end
+
+function ns:GetQuestSyncStatus()
+    local recvStage = self.partnerName and qlogStaging[self.partnerName] or nil
+    return {
+        connected = (self.partnerName ~= nil),
+        synced = (self.lastPartnerQuestSyncAt ~= nil),
+        receiving = (recvStage ~= nil),
+        received = recvStage and recvStage.count or 0,
+        total = recvStage and recvStage.total or 0,
+        sending = HasBulkTag("QLOG_SNAP"),
+    }
 end
 
 local function ApplyQlogBatchItems(targetMap, rawItems)
@@ -1037,6 +1062,9 @@ local function HandleIncoming(prefix, msg, _, sender)
             local now = GetTime()
             qlogStaging[shortSender] = { seq = seq, total = tot, map = {}, count = 0, startedAt = now, lastAt = now }
             ScheduleStagingWatch(qlogStaging, shortSender, seq, isPrimaryPartner)
+            if isPrimaryPartner then
+                NotifyQuestViewsChanged()
+            end
         end
     elseif msgType == "QLOG_DAT" then
         local seqStr, rest = (body or ""):match("^(%d+);(.*)$")
@@ -1045,6 +1073,9 @@ local function HandleIncoming(prefix, msg, _, sender)
         if st and seq == st.seq then
             st.lastAt = GetTime()
             st.count = st.count + ApplyQlogBatchItems(st.map, rest)
+            if isPrimaryPartner then
+                NotifyQuestViewsChanged()
+            end
         end
     elseif msgType == "QLOG_END" then
         local seqStr, totStr = strsplit(";", body or "")
@@ -1062,6 +1093,7 @@ local function HandleIncoming(prefix, msg, _, sender)
                     NotifyQuestViewsChanged()
                 else
                     ScheduleSelfHealAsk()
+                    NotifyQuestViewsChanged()
                 end
             end
         end

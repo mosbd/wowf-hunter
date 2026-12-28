@@ -11,11 +11,55 @@ local isSyncingSlider = false
 local navZoneGroupCollapsed = false
 local inlineCollapsed = {} -- [groupId] = bool (true=折叠, false=展开)
 
-local function FormatLiveProgPill(whoLabel, entry, isConnected)
+local function ReadQuestSyncStatus()
+    if ns.GetQuestSyncStatus then
+        return ns:GetQuestSyncStatus()
+    end
+    return {
+        connected = (ns.partnerName ~= nil),
+        synced = (ns.lastPartnerQuestSyncAt ~= nil),
+        receiving = false,
+        received = 0,
+        total = 0,
+        sending = false,
+    }
+end
+
+local function FormatQuestSyncButtonLabel(st)
+    st = st or ReadQuestSyncStatus()
+    if st.receiving and (st.total or 0) > 0 then
+        return "同步中(" .. tostring(st.received or 0) .. "/" .. tostring(st.total) .. ")"
+    end
+    if st.receiving or st.sending or (st.connected and not st.synced) then
+        return "同步中..."
+    end
+    return "刷新同步"
+end
+ns.FormatQuestSyncButtonLabel = FormatQuestSyncButtonLabel
+
+local function FitSyncNowBtnWidth(btn, label)
+    if not btn then
+        return
+    end
+    local minW = (label == "刷新同步") and 88 or 120
+    local fsObj = btn.GetFontString and btn:GetFontString() or btn.Text
+    local textW = (fsObj and fsObj.GetStringWidth and fsObj:GetStringWidth()) or 0
+    local width = math.max(minW, math.ceil((textW or 0) + 26))
+    if btn.SetWidth then
+        btn:SetWidth(width)
+    elseif btn.SetSize then
+        btn:SetSize(width, 22)
+    end
+end
+
+local function FormatLiveProgPill(whoLabel, entry, isConnected, partnerSyncPending)
     if not isConnected then
         return string.format("%s |cff888892%s:待连线|r", ns.ICONS.WAITING, whoLabel)
     end
     if not entry then
+        if partnerSyncPending then
+            return ns.ICONS.WAITING .. " |cff888892" .. whoLabel .. ":同步中...|r"
+        end
         return string.format("%s %s:|cffff6666未接|r", ns.ICONS.NOTREADY, whoLabel)
     end
     if entry.ready or entry.prog == "可交!" then
@@ -23,6 +67,7 @@ local function FormatLiveProgPill(whoLabel, entry, isConnected)
     end
     return string.format("%s %s:|cffffd100%s|r", ns.ICONS.READY, whoLabel, entry.prog or "已接")
 end
+ns.FormatLiveProgPill = FormatLiveProgPill
 
 local function FormatStaticQuestPill(whoLabel, st)
     if st == "completed" then
@@ -86,6 +131,8 @@ local function AnalyzeUnionQuests()
 
     local curZone = GetRealZoneText() or GetZoneText() or ""
     local connected = (ns.partnerName ~= nil)
+    local syncSt = ReadQuestSyncStatus()
+    local partnerSyncPending = connected and not syncSt.synced
 
     local allItems = {}
     local byZone = {}
@@ -117,8 +164,8 @@ local function AnalyzeUnionQuests()
         local pReady = pe and (pe.ready or pe.prog == "可交!") or false
         local mReady = me and (me.ready or me.prog == "可交!") or false
 
-        local isMissingOne = connected and ((me == nil and pe ~= nil) or (me ~= nil and pe == nil))
-        local isProgGap = connected and (me ~= nil and pe ~= nil) and (mReady ~= pReady)
+        local isMissingOne = connected and (not partnerSyncPending) and ((me == nil and pe ~= nil) or (me ~= nil and pe == nil))
+        local isProgGap = connected and (not partnerSyncPending) and (me ~= nil and pe ~= nil) and (mReady ~= pReady)
         local inCurZone = ZoneMatchesCurrent(zone, curZone)
         local isDungeon = IsDungeonCategoryZone(zone, qid, me)
         local ignored = ns.IsQuestIgnored and ns:IsQuestIgnored(qid) or false
@@ -469,6 +516,10 @@ function ns:RefreshQuestPanel()
     )
 
     -- 2. 刷新右侧头部标题、统计摘要与快捷推送按钮
+    local syncLabel = FormatQuestSyncButtonLabel()
+    questCanvas.syncNowBtn:SetText(syncLabel)
+    FitSyncNowBtnWidth(questCanvas.syncNowBtn, syncLabel)
+
     local pushList = analysis.pushableMissed
     if #pushList > 0 then
         questCanvas.pushMissedBtn:SetText(string.format("推送漏接(%d)", #pushList))
@@ -553,6 +604,7 @@ function ns:RefreshQuestPanel()
     end
 
     local pLabel = self.partnerName or "队友"
+    local partnerSyncPending = (self.partnerName ~= nil) and not ReadQuestSyncStatus().synced
 
     for slot = 1, visibleRows do
         local idx = scrollOffset + slot
@@ -782,7 +834,7 @@ function ns:RefreshQuestPanel()
             if item.partnerDone then
                 row.pCol:SetText(string.format("%s %s:|cff5ce67e已交|r", ns.ICONS.READY, pLabel))
             else
-                row.pCol:SetText(FormatLiveProgPill(pLabel, item.pEntry, self.partnerName ~= nil))
+                row.pCol:SetText(FormatLiveProgPill(pLabel, item.pEntry, self.partnerName ~= nil, partnerSyncPending))
             end
 
         elseif item.kind == "featured" then
