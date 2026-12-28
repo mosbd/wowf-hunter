@@ -550,7 +550,7 @@ function ns:RefreshDungeonMapPins(force)
     if curStepObj then
         local lootSuffix = (curStepObj.loot and curStepObj.loot ~= "") and ("   |cffffb84d[" .. curStepObj.loot .. "]|r") or ""
         board.botLine1:SetText(string.format(
-            "|cffffd100第 %d 步：%s|r%s   |cff9aa8b8(左键圆标切步骤 · Alt+左键地图向队友打点)|r",
+            "|cffffd100第 %d 步：%s|r%s",
             curStepIdx, curStepObj.title or "", lootSuffix
         ))
         board.botLine2:SetText(string.format(
@@ -670,9 +670,6 @@ function ns:RefreshDungeonMapPins(force)
                     if selfPin.stepData.loot then
                         GameTooltip:AddLine("心愿：" .. selfPin.stepData.loot, 1.0, 0.74, 0.28, true)
                     end
-                    GameTooltip:AddLine(" ")
-                    GameTooltip:AddLine("左键点击：双机同步切换到此步骤", 0.45, 0.95, 0.62)
-                    GameTooltip:AddLine("Alt+左键：在此处向身旁队友打信号点", 0.55, 0.90, 1.0)
                     GameTooltip:Show()
                 end)
                 pin:SetScript("OnLeave", function() GameTooltip:Hide() end)
@@ -757,8 +754,6 @@ function ns:RefreshDungeonMapPins(force)
                     if dPoi.tip then
                         GameTooltip:AddLine(dPoi.tip, 0.88, 0.92, 0.98, true)
                     end
-                    GameTooltip:AddLine(" ")
-                    GameTooltip:AddLine("Alt+左键：在此处向身旁队友打信号点", 0.55, 0.90, 1.0)
                     GameTooltip:Show()
                 end)
                 pp:SetScript("OnLeave", function() GameTooltip:Hide() end)

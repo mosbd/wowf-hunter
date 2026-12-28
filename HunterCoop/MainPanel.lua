@@ -28,19 +28,6 @@ local function FormatQuestStatusPill(whoLabel, st)
     return string.format("%s |cff888892%s:待连线|r", ns.ICONS.WAITING, whoLabel)
 end
 
-local function FormatLiveProgPill(whoLabel, entry, isConnected)
-    if not isConnected then
-        return string.format("%s |cff888892%s:待连线|r", ns.ICONS.WAITING, whoLabel)
-    end
-    if not entry then
-        return string.format("%s %s:|cffff6666未接|r", ns.ICONS.NOTREADY, whoLabel)
-    end
-    if entry.ready or entry.prog == "可交!" then
-        return string.format("%s %s:|cff5ce67e可交!|r", ns.ICONS.READY, whoLabel)
-    end
-    return string.format("%s %s:|cffffd100%s|r", ns.ICONS.READY, whoLabel, entry.prog or "已接")
-end
-
 local function GetCoopCanvasMetrics()
     local suite = _G.WowfHunterSuite
     local fs, panelW, panelH = 14, 860, 560
@@ -95,6 +82,16 @@ local function BuildDisplayRows()
         end
     end
     return rows
+end
+
+local function IsAlignMismatch(mySt, pSt)
+    if pSt == nil then
+        return false
+    end
+    if mySt == "completed" or pSt == "completed" then
+        return false
+    end
+    return (mySt == "missing" and pSt ~= "missing") or (mySt ~= "missing" and pSt == "missing")
 end
 
 function ns:IsCoopCanvasVisible()
@@ -202,12 +199,13 @@ function ns:RefreshMainPanel()
     coopCanvas.openTrackerBtn:SetShown(activeDungeon ~= nil)
     coopCanvas.previewMapBtn:SetShown(activeDungeon ~= nil)
     coopCanvas.navEntranceBtn:SetShown(activeDungeon ~= nil)
-    coopCanvas.clearRecBtn:SetShown(currentNav == "records" and recCount > 0)
+    local debugOn = ns.IsSuiteDebugMode and ns:IsSuiteDebugMode()
+    coopCanvas.clearRecBtn:SetShown(debugOn and currentNav == "records" and recCount > 0)
 
     coopCanvas.rolePillBtn:ClearAllPoints()
     if activeDungeon then
         coopCanvas.rolePillBtn:SetPoint("RIGHT", coopCanvas.navEntranceBtn, "LEFT", -6, 0)
-    elseif currentNav == "records" and recCount > 0 then
+    elseif debugOn and currentNav == "records" and recCount > 0 then
         coopCanvas.rolePillBtn:SetPoint("RIGHT", coopCanvas.clearRecBtn, "LEFT", -6, 0)
     else
         coopCanvas.rolePillBtn:SetPoint("TOPRIGHT", coopCanvas.headerBlock, "TOPRIGHT", 0, -1)
@@ -215,7 +213,10 @@ function ns:RefreshMainPanel()
 
     if activeDungeon then
         coopCanvas.sectionTitle:SetText(string.format("%s  |cffb8b8c0(%s)|r", activeDungeon.name, activeDungeon.levelRange))
-        coopCanvas.subDesc:SetText("|cffe6cfa0猎人收益：|r" .. (activeDungeon.hunterLoot or activeDungeon.summary or ""))
+        if coopCanvas.subDesc then
+            coopCanvas.subDesc:SetText("")
+            coopCanvas.subDesc:Hide()
+        end
         coopCanvas.subTabBar:Show()
 
         local qCount = #(activeDungeon.quests or {})
@@ -232,8 +233,11 @@ function ns:RefreshMainPanel()
         coopCanvas.tabSteps.activeBg:SetShown(not isQ)
         coopCanvas.tabSteps.txt:SetTextColor((not isQ) and 1 or 0.72, (not isQ) and 0.85 or 0.72, (not isQ) and 0.15 or 0.78)
     else
-        coopCanvas.sectionTitle:SetText("双猎首领挑战榜")
-        coopCanvas.subDesc:SetText("记录每次首领击破的真实战斗时长、连环控场次数与双猎趣味高光头衔")
+        coopCanvas.sectionTitle:SetText("首领挑战榜")
+        if coopCanvas.subDesc then
+            coopCanvas.subDesc:SetText("")
+            coopCanvas.subDesc:Hide()
+        end
         coopCanvas.subTabBar:Hide()
     end
 
@@ -251,7 +255,7 @@ function ns:RefreshMainPanel()
     end
 
     local items = BuildDisplayRows()
-    local usedVertical = 63 + 45 + 56 + (activeDungeon and 34 or 0) + 16
+    local usedVertical = 63 + 45 + 38 + (activeDungeon and 34 or 0) + 16
     local listH = math.max(120, panelH - usedVertical)
     local visibleRows = math.max(2, math.floor(listH / rowH))
     currentMaxOffset = math.max(0, #items - visibleRows)
@@ -285,9 +289,7 @@ function ns:RefreshMainPanel()
 
     if #items == 0 then
         if currentNav == "records" then
-            coopCanvas.emptyText:SetText("暂无首领击破记录，快去双刷第一个副本吧")
-        elseif currentNav == "zonequests" then
-            coopCanvas.emptyText:SetText("当前任务日志为空")
+            coopCanvas.emptyText:SetText("暂无首领击破记录")
         else
             coopCanvas.emptyText:SetText("暂无条目")
         end
@@ -368,20 +370,6 @@ function ns:RefreshMainPanel()
                     if q.tip then
                         GameTooltip:AddLine("攻略：" .. q.tip, 0.72, 0.90, 1.0, true)
                     end
-                    GameTooltip:AddLine(" ")
-                    GameTooltip:AddLine("左键：开启 3D 菱形导航找 NPC 接任务", 0.45, 0.95, 0.62)
-                    GameTooltip:AddLine("Shift+左键：双人同步 3D 导航一起去接", 0.65, 0.85, 1.0)
-                elseif d.kind == "zonequest" then
-                    GameTooltip:AddLine("|cffffd100" .. tostring(d.title) .. "|r")
-                    GameTooltip:AddLine("所属分类：" .. tostring(d.zone or "任务"), 0.85, 0.88, 0.94)
-                    GameTooltip:AddLine(" ")
-                    if d.myEntry and not d.pEntry and ns.partnerName then
-                        GameTooltip:AddLine("左键：直接向身旁队友发起【共享任务】", 0.45, 0.95, 0.62)
-                    elseif not d.myEntry and d.pEntry then
-                        GameTooltip:AddLine("左键：在小队提醒队友共享，或导航去刚接取的位置", 0.65, 0.85, 1.0)
-                    else
-                        GameTooltip:AddLine("左键：尝试向小队共享该任务", 0.45, 0.95, 0.62)
-                    end
                 elseif d.kind == "step" then
                     GameTooltip:AddLine(string.format("|cffffd100第 %d 步：%s|r", d.stepIdx, d.step.title or ""))
                     GameTooltip:AddLine("走法：" .. (d.step.walk or ""), 0.92, 0.86, 0.72, true)
@@ -389,8 +377,6 @@ function ns:RefreshMainPanel()
                     if d.step.loot then
                         GameTooltip:AddLine("掉落心愿：" .. d.step.loot, 1.0, 0.74, 0.28, true)
                     end
-                    GameTooltip:AddLine(" ")
-                    GameTooltip:AddLine("左键：将双机侧边路牌同步切换到此步骤", 0.45, 0.95, 0.62)
                 end
                 GameTooltip:Show()
             end)
@@ -401,23 +387,6 @@ function ns:RefreshMainPanel()
                 if not d then return end
                 if d.kind == "quest" and d.quest.mapID and d.quest.x and d.quest.y then
                     ns:SetCoopWaypoint(d.quest.mapID, d.quest.x, d.quest.y, d.quest.name .. " (" .. (d.quest.giver or "NPC") .. ")", IsShiftKeyDown(), nil)
-                elseif d.kind == "zonequest" then
-                    if d.myEntry then
-                        if C_QuestLog and C_QuestLog.SetSelectedQuest and QuestLogPushQuest then
-                            pcall(C_QuestLog.SetSelectedQuest, d.qid)
-                            local okPush = pcall(QuestLogPushQuest)
-                            if okPush then
-                                ns:Print("已尝试向队友推送共享任务：《" .. tostring(d.title) .. "》")
-                            end
-                        end
-                    elseif ns.lastMissedQuest and ns.lastMissedQuest.qid == d.qid then
-                        ns:NavigateToMissedQuest()
-                    elseif IsInGroup() then
-                        local sendFn = (C_ChatInfo and C_ChatInfo.SendChatMessage) or SendChatMessage
-                        if sendFn then
-                            pcall(sendFn, "[双猎助手] 请在任务日志把《" .. tostring(d.title) .. "》点一下共享任务给我！", "PARTY")
-                        end
-                    end
                 elseif d.kind == "step" then
                     ns:SetDungeonStep(d.dungeonKey, d.stepIdx, true)
                     ns:ToggleRouteTrackerManual(d.dungeonKey)
@@ -448,7 +417,7 @@ function ns:RefreshMainPanel()
             local mySt = self:GetLocalQuestState(q.id)
             local pSt = self:GetPartnerQuestState(q.id)
             local pLabel = self.partnerName or "队友"
-            local mismatch = (pSt ~= nil) and ((mySt == "missing" and pSt ~= "missing") or (mySt ~= "missing" and pSt == "missing"))
+            local mismatch = IsAlignMismatch(mySt, pSt)
 
             if mismatch then
                 row.bg:SetColorTexture(0.42, 0.22, 0.05, 0.30)
@@ -471,38 +440,6 @@ function ns:RefreshMainPanel()
             row.myCol:SetText(FormatQuestStatusPill("我", mySt))
             row.pCol:SetText(FormatQuestStatusPill(pLabel, pSt))
             row.line2:SetText("|cffb8b8c2" .. (q.tip or "") .. "|r")
-
-        elseif item.kind == "zonequest" then
-            local pLabel = self.partnerName or "队友"
-            if item.mismatch then
-                row.bg:SetColorTexture(0.42, 0.22, 0.05, 0.32)
-            else
-                row.bg:SetColorTexture(1, 1, 1, (idx % 2 == 0) and 0.035 or 0.012)
-            end
-
-            row.myCol:Show()
-            row.midLine:Hide()
-            row.line1Left:ClearAllPoints()
-            row.line1Left:SetPoint("TOPLEFT", row, "TOPLEFT", 12, -7)
-            row.line1Left:SetPoint("RIGHT", row.myCol, "LEFT", -10, 0)
-            row.line2:ClearAllPoints()
-            row.line2:SetPoint("BOTTOMLEFT", row, "BOTTOMLEFT", 12, 7)
-            row.line2:SetPoint("BOTTOMRIGHT", row, "BOTTOMRIGHT", -12, 7)
-            row.line2:SetWordWrap(false)
-
-            row.line1Left:SetText(string.format("|cff8e8e96[%s]|r  |cffffd100%s|r", item.zone or "区域", item.title or "任务"))
-            row.myCol:SetText(FormatLiveProgPill("我", item.myEntry, true))
-            row.pCol:SetText(FormatLiveProgPill(pLabel, item.pEntry, self.partnerName ~= nil))
-
-            if item.mismatch then
-                if item.myEntry and not item.pEntry then
-                    row.line2:SetText("|cffffb84d队友尚未接取此任务 · 左键直接向队友发起【共享任务】|r")
-                else
-                    row.line2:SetText("|cffffb84d你尚未接取此任务 · 左键一键请求队友共享或导航前往接取点|r")
-                end
-            else
-                row.line2:SetText("|cff9aa8b8双人进度实时对齐中 · 左键可尝试向小队共享该任务|r")
-            end
 
         elseif item.kind == "step" then
             local st = item.step
@@ -557,15 +494,7 @@ function ns:RefreshMainPanel()
     end
 
     if suite and suite.SetFooterText then
-        if activeDungeon and currentSubMode == "quests" then
-            suite:SetFooterText("左键任务行：开启 3D 导航接任务    ·    Shift+左键：双人同步指路（黄底高亮表示两人接取状态不一致）")
-        elseif activeDungeon then
-            suite:SetFooterText("左键步骤行：双机同步切换侧边路牌进度    ·    副本内按 M 可查看闭环跑图路线")
-        elseif currentNav == "zonequests" then
-            suite:SetFooterText("左键不一致任务行：一键推送【共享任务】给身旁队友，或请求共享/开启导航")
-        else
-            suite:SetFooterText("左键条目开启 3D 导航    ·    Shift+左键同步路标给队友")
-        end
+        suite:SetFooterText("")
     end
 end
 
@@ -613,7 +542,7 @@ local function BuildCoopCanvas(hostBody)
 
     -- 2. 右侧内容区头部（职责胶囊 + 副本动作按钮全部收纳在内容区内，不侵占顶栏！）
     local headerBlock = CreateFrame("Frame", nil, coopCanvas)
-    headerBlock:SetHeight(48)
+    headerBlock:SetHeight(28)
     headerBlock:SetPoint("TOPLEFT", navPane, "TOPRIGHT", 18, -6)
     headerBlock:SetPoint("TOPRIGHT", coopCanvas, "TOPRIGHT", -6, -6)
     coopCanvas.headerBlock = headerBlock
@@ -636,8 +565,7 @@ local function BuildCoopCanvas(hostBody)
     end)
     previewMapBtn:SetScript("OnEnter", function(b)
         GameTooltip:SetOwner(b, "ANCHOR_TOP")
-        GameTooltip:AddLine("查看副本高清平面图与闭环路线", 1, 0.82, 0)
-        GameTooltip:AddLine("即使身处副本外也能提前预览每个首领房间与走法标点", 0.85, 0.92, 1.0, true)
+        GameTooltip:AddLine("副本地图", 1, 0.82, 0)
         GameTooltip:Show()
     end)
     previewMapBtn:SetScript("OnLeave", function() GameTooltip:Hide() end)
@@ -654,8 +582,7 @@ local function BuildCoopCanvas(hostBody)
     end)
     navEntranceBtn:SetScript("OnEnter", function(b)
         GameTooltip:SetOwner(b, "ANCHOR_TOP")
-        GameTooltip:AddLine("开启前往副本入口的 3D 导航")
-        GameTooltip:AddLine("Shift+左键：同步推送给身旁队友", 0.65, 0.85, 1.0)
+        GameTooltip:AddLine("副本入口")
         GameTooltip:Show()
     end)
     navEntranceBtn:SetScript("OnLeave", function() GameTooltip:Hide() end)
@@ -663,6 +590,7 @@ local function BuildCoopCanvas(hostBody)
 
     local clearRecBtn = suite.CreateNativeButton(headerBlock, 92, 22, "清空战绩")
     clearRecBtn:SetPoint("TOPRIGHT", headerBlock, "TOPRIGHT", 0, -1)
+    clearRecBtn:Hide()
     clearRecBtn:SetScript("OnClick", function()
         if ns.db and ns.db.clearRecords then
             wipe(ns.db.clearRecords)
@@ -701,14 +629,7 @@ local function BuildCoopCanvas(hostBody)
     ns.ApplySoftShadow(sectionTitle)
     coopCanvas.sectionTitle = sectionTitle
 
-    local subDesc = headerBlock:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    subDesc:SetPoint("BOTTOMLEFT", headerBlock, "BOTTOMLEFT", 2, 2)
-    subDesc:SetPoint("BOTTOMRIGHT", headerBlock, "BOTTOMRIGHT", -4, 2)
-    subDesc:SetJustifyH("LEFT")
-    subDesc:SetWordWrap(false)
-    subDesc:SetTextColor(0.76, 0.78, 0.84)
-    ns.ApplySoftShadow(subDesc)
-    coopCanvas.subDesc = subDesc
+    coopCanvas.subDesc = nil
 
     -- 3. 副本章节二级标签栏
     local subTabBar = CreateFrame("Frame", nil, coopCanvas)

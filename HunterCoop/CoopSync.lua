@@ -12,8 +12,9 @@ local _, ns = ...
 --   QASK              : ""                                   请求对端重传完整任务快照(丢包自愈/手动对账)
 --   GEAR / GEAR_ADD   : "<slot>:<score>:<dps>,..."           全身槽位猎人属性评分摘要分片
 --   QSYNC_BGN/DAT/END : "<seq>;<total>" / "<seq>;<id>:<C|R|A|M>,..." 收录副本/挑战任务原子事务同步
---   QLOG_BGN/DAT/END  : "<seq>;<total>" / "<seq>;<qid>^<prog>^<zone>^<title>|..." 全量任务日志三段原子事务
---   QLOG_UPD / DEL    : "<qid>^<prog>^<zone>^<title>|..." / "<qid>,..." 日常任务进度单包增量更新/移除
+--   QLOG_BGN/DAT/END  : "<seq>;<total>" / "<seq>;<qid>^<prog>^<zone>^<title>^<P|N>|..." 全量任务日志三段原子事务
+--                      第5段 P=可共享 / N=不可共享（C_QuestLog.IsPushableQuest）；旧端缺省该段时按可共享兼容
+--   QLOG_UPD / DEL    : "<qid>^<prog>^<zone>^<title>^<P|N>|..." / "<qid>,..." 日常任务进度单包增量更新/移除
 --   QNEW              : "<qid>;<mapID>;<x>;<y>;<title>"      新接任务广播(接收端延迟2.5s判定防漏接)
 --   PETHP             : "<hasPet>;<isDead>;<pct>"            宠物实时存活与血量百分比(节流覆盖发送)
 --   FD / TRAP / CTRL  : 假死卸仇 / 陷阱倒计时 / 蛛网震荡控场联动(高优即时通道)
@@ -257,7 +258,8 @@ local function FormatQlogToken(e)
     local cleanZone = TruncateUtf8(tostring(e.zone or "任务"):gsub("[\t\r\n|^]", " "), 48)
     local cleanTitle = TruncateUtf8(tostring(e.title or "任务"):gsub("[\t\r\n|^]", " "), 96)
     local progCode = TruncateUtf8(EncodeProg(e.prog), 24)
-    local token = string.format("%d^%s^%s^%s", e.id, progCode, cleanZone, cleanTitle)
+    local pushFlag = (e.pushable == false) and "N" or "P"
+    local token = string.format("%d^%s^%s^%s^%s", e.id, progCode, cleanZone, cleanTitle, pushFlag)
     token = TruncateUtf8(token, 180)
     return token
 end
@@ -277,7 +279,7 @@ local myQsyncSeq = 0
 local myQlogSeq = 0
 local hasSentFullQlog = false
 local lastSentTrackedSig = nil
-local lastSentActiveMap = {} -- [qid] = { prog, zone, title }
+local lastSentActiveMap = {} -- [qid] = { prog, zone, title, pushable }
 local qsyncStaging = {}      -- [sender] = { seq, total, map, count }
 local qlogStaging = {}       -- [sender] = { seq, total, map, count }
 
@@ -468,7 +470,7 @@ function ns:SendActiveQuestLogSync(forceFull)
         for _, e in ipairs(entries) do
             curMap[e.id] = e
             local prev = lastSentActiveMap[e.id]
-            if not prev or prev.prog ~= e.prog or prev.title ~= e.title or prev.zone ~= e.zone then
+            if not prev or prev.prog ~= e.prog or prev.title ~= e.title or prev.zone ~= e.zone or prev.pushable ~= e.pushable then
                 changed[#changed + 1] = e
             end
         end
@@ -485,7 +487,7 @@ function ns:SendActiveQuestLogSync(forceFull)
         if #changed <= 4 and #removed <= 15 then
             wipe(lastSentActiveMap)
             for qid, e in pairs(curMap) do
-                lastSentActiveMap[qid] = { prog = e.prog, title = e.title, zone = e.zone }
+                lastSentActiveMap[qid] = { prog = e.prog, title = e.title, zone = e.zone, pushable = e.pushable }
             end
             if #removed > 0 then
                 EnqueueBulk("QLOG_DELTA", "QLOG_DEL", table.concat(removed, ","))
@@ -515,7 +517,7 @@ function ns:SendActiveQuestLogSync(forceFull)
     hasSentFullQlog = true
     wipe(lastSentActiveMap)
     for _, e in ipairs(entries) do
-        lastSentActiveMap[e.id] = { prog = e.prog, title = e.title, zone = e.zone }
+        lastSentActiveMap[e.id] = { prog = e.prog, title = e.title, zone = e.zone, pushable = e.pushable }
     end
 
     myQlogSeq = myQlogSeq + 1
@@ -696,7 +698,7 @@ local function ApplyQlogBatchItems(targetMap, rawItems)
         return addedNew
     end
     for item in rawItems:gmatch("([^|]+)") do
-        local qStr, progCode, zone, title = strsplit("^", item, 4)
+        local qStr, progCode, zone, title, pushFlag = strsplit("^", item, 5)
         local qid = tonumber(qStr)
         if qid and title then
             if not targetMap[qid] then
@@ -709,6 +711,7 @@ local function ApplyQlogBatchItems(targetMap, rawItems)
                 ready = (decodedProg == "可交!"),
                 zone = (zone and zone ~= "") and zone or "任务",
                 title = title,
+                pushable = (pushFlag ~= "N"),
             }
         end
     end
@@ -890,7 +893,13 @@ local function HandleIncoming(prefix, msg, _, sender)
         if qid and qTitle and ns.db and ns.db.questMissAlert ~= false then
             -- 延迟 2.5 秒判定：若两人正在同一 NPC 面前先后点击接任务，不打扰！
             C_Timer.After(2.5, function()
-                if ns:GetLocalQuestState(qid) == "missing" then
+                local canAlert
+                if ns.ShouldAlertMissedQuest then
+                    canAlert = ns:ShouldAlertMissedQuest(qid)
+                else
+                    canAlert = (ns:GetLocalQuestState(qid) == "missing")
+                end
+                if canAlert then
                     ns.lastMissedQuest = {
                         qid = qid,
                         title = qTitle,
@@ -1052,6 +1061,9 @@ syncFrame:RegisterEvent("GROUP_ROSTER_UPDATE")
 syncFrame:RegisterEvent("QUEST_LOG_UPDATE")
 syncFrame:RegisterEvent("QUEST_ACCEPTED")
 syncFrame:RegisterEvent("QUEST_REMOVED")
+syncFrame:RegisterEvent("UI_INFO_MESSAGE")
+syncFrame:RegisterEvent("UI_ERROR_MESSAGE")
+syncFrame:RegisterEvent("CHAT_MSG_SYSTEM")
 syncFrame:RegisterEvent("UNIT_SPELLCAST_SUCCEEDED")
 syncFrame:RegisterEvent("UNIT_AURA")
 syncFrame:RegisterEvent("PLAYER_REGEN_DISABLED")
@@ -1063,6 +1075,15 @@ syncFrame:RegisterEvent("ENCOUNTER_END")
 syncFrame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4, arg5)
     if event == "CHAT_MSG_ADDON" then
         HandleIncoming(arg1, arg2, arg3, arg4)
+    elseif event == "UI_INFO_MESSAGE" or event == "UI_ERROR_MESSAGE" or event == "CHAT_MSG_SYSTEM" then
+        -- 16001(12.x): UI_*_MESSAGE 可能是 (message) 或 (errorType, message)；系统聊天为 (message)
+        local msg = arg1
+        if type(arg2) == "string" and not ns.IsSecret(arg2) then
+            msg = arg2
+        end
+        if ns.HandleQuestShareSystemMessage then
+            ns:HandleQuestShareSystemMessage(msg)
+        end
     elseif event == "GROUP_ROSTER_UPDATE" then
         if not IsInGroup() then
             ResetPartnerSyncState()

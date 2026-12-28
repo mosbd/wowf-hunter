@@ -344,7 +344,9 @@ function ns:RefreshZoneGuide(overrideMapID)
     if isHistory then
         rareCanvas.sectionTitle:SetText("狩猎纪念册")
         rareCanvas.sectionSub:SetText(string.format("累计记录 %d 次野外偶遇", histCount))
-        if histCount > 0 then
+        local suite = _G.WowfHunterSuite
+        local debugOn = suite and suite.GetShared and suite:GetShared("debugMode", false) == true
+        if debugOn and histCount > 0 then
             rareCanvas.headerActionBtn:SetText("清空记录")
             rareCanvas.headerActionBtn._mode = "clear_hist"
             rareCanvas.headerActionBtn:Show()
@@ -588,11 +590,8 @@ function ns:RefreshZoneGuide(overrideMapID)
         row:Show()
     end
 
-    local pageStr = (#items > visibleRows)
-        and string.format("显示 %d-%d / %d    ·    ", scrollOffset + 1, math.min(#items, scrollOffset + visibleRows), #items)
-        or ""
     if suite and suite.SetFooterText then
-        suite:SetFooterText(pageStr .. "左键目标开启 3D 导航    ·    Shift+左键同步路标给队友")
+        suite:SetFooterText("")
     end
 end
 

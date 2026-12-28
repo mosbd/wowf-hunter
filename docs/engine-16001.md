@@ -32,6 +32,10 @@
 7. **原生任务日志（`L`）区域折叠导致 `GetInfo` 漏扫**
    * `C_QuestLog.GetNumQuestLogEntries()` 首返回值仅包含展开可见行；若玩家在原生任务栏折叠了某区域标题，`C_QuestLog.GetInfo(i)` 遍历不到该组下的已接任务。
    * 必须结合完全不受折叠影响的 `C_QuestLog.IsOnQuest(questID)` 二次核验，并按角色缓存已知任务元数据，切勿调用 `ExpandQuestHeader`（会触发 `QUEST_LOG_UPDATE` 递归与原生界面跳动）。
+8. **任务共享资格与失败回执**
+   * 是否可共享以 `C_QuestLog.IsPushableQuest(questID)` 为准，并随 `QLOG_*` 第 5 段 `P|N` 同步给队友。
+   * `1.60.1` **没有** `ERR_QUEST_PUSH_NOT_ELIGIBLE_S`。对方不满足条件走 `ERR_QUEST_PUSH_INVALID_S`（zhCN：`无法与%s共享任务`）；任务本身不可共享走 `ERR_QUEST_PUSH_NOT_ALLOWED_S`（zhCN：`无法共享该任务`）。
+   * 共享结果会出现在 `UI_INFO_MESSAGE`、`UI_ERROR_MESSAGE`、`CHAT_MSG_SYSTEM`。`16001` 的 `UI_*_MESSAGE` 可能是 `(message)` 或 `(errorType, message)`，匹配时以全局格式串为准，避免把失败误报成已推送。
 
 ## 3. UI 布局与模板实测经验
 
