@@ -309,10 +309,11 @@ class ProtocolGuardTests(unittest.TestCase):
             """
         )
         sent = list(lua.eval("sent_packets").values())
-        self.assertEqual(len(sent), 3, sent)
+        self.assertGreaterEqual(len(sent), 3, sent)
         self.assertTrue(sent[0].startswith("1\tQLOG_BGN\t1;1"))
         self.assertIn("5722^A^怒焰裂谷^寻找背包", sent[1])
         self.assertTrue(sent[2].startswith("1\tQLOG_END\t1;1"))
+        self.assertTrue(any(pkt.startswith("1\tQHINT\t") for pkt in sent), sent)
 
 
 class KnowledgeGovernanceTests(unittest.TestCase):
