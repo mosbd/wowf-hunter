@@ -51,6 +51,7 @@ C_QuestLog = {
             [527] = "希尔斯布莱德农民: 0/6",
             [528] = "希尔斯布莱德议员: 0/6",
             [529] = "铁箱: 0/1",
+            [530] = "铁箱：0/1",
         }
         local text = hints[qid]
         if not text then
@@ -289,6 +290,70 @@ class QuestLogPushFlagProtocolTests(unittest.TestCase):
         )
         self.assertTrue(lua.eval("ns.partnerActiveQuests[1001].pushable"))
 
+    def test_legacy_fifth_field_keeps_unshareable_even_if_hint_was_appended(self):
+        lua = LuaRuntime(unpack_returned_tuples=True)
+        lua.execute(
+            r"""
+            sent_packets = {}
+            timers = {}
+            Enum = { SendAddonMessageResult = { Success = 0, AddonMessageThrottle = 3 } }
+            C_Timer = { After = function(_, fn) timers[#timers + 1] = fn end }
+            C_ChatInfo = {
+                RegisterAddonMessagePrefix = function() end,
+                SendAddonMessage = function(_, pkt)
+                    sent_packets[#sent_packets + 1] = pkt
+                    return 0
+                end,
+            }
+            IsInGroup = function() return true end
+            IsInRaid = function() return false end
+            UnitExists = function(u) return u == "party1" end
+            UnitName = function(u) return u == "player" and "郝无聊" or "郝漂亮" end
+            GetTime = function() return 100 end
+            wipe = function(t) for k in pairs(t) do t[k] = nil end end
+            strsplit = function(sep, s, limit)
+                local out, start, count = {}, 1, 1
+                while true do
+                    if limit and count >= limit then
+                        out[#out + 1] = s:sub(start)
+                        break
+                    end
+                    local i, j = s:find(sep, start, true)
+                    if not i then
+                        out[#out + 1] = s:sub(start)
+                        break
+                    end
+                    out[#out + 1] = s:sub(start, i - 1)
+                    start = j + 1
+                    count = count + 1
+                end
+                return table.unpack(out)
+            end
+            strtrim = function(s) return (s:gsub("^%s+", ""):gsub("%s+$", "")) end
+            CreateFrame = function()
+                local f = { RegisterEvent = function() end }
+                function f:SetScript(_, fn) _G._on_event = fn end
+                return f
+            end
+            ns = {
+                IsSecret = function() return false end,
+                IsUnknownName = function(n) return not n or n == "" end,
+                ShortPlayerName = function(n) return n and n:match("^([^-%s]+)") or nil end,
+                ScanActiveQuestLogEntries = function() return {} end,
+            }
+            """
+        )
+        loader = lua.eval("function(path, ns) assert(loadfile(path))(nil, ns) end")
+        loader(str(REPO_ROOT / "HunterCoop" / "CoopSync.lua"), lua.globals().ns)
+        lua.execute(
+            """
+            _on_event(nil, "CHAT_MSG_ADDON", "HunterCoop", "1\\tQLOG_BGN\\t11;1", "PARTY", "郝漂亮")
+            _on_event(nil, "CHAT_MSG_ADDON", "HunterCoop", "1\\tQLOG_DAT\\t11;5722^A^怒焰裂谷^寻找背包^N^背包", "PARTY", "郝漂亮")
+            _on_event(nil, "CHAT_MSG_ADDON", "HunterCoop", "1\\tQLOG_END\\t11;1", "PARTY", "郝漂亮")
+            """
+        )
+        self.assertFalse(lua.eval("ns.partnerActiveQuests[5722].pushable"))
+
 
 class DuplicateTitleAndTurnInTests(unittest.TestCase):
     def test_duplicate_titles_get_questid_and_hint_unique_titles_stay_clean(self):
@@ -451,8 +516,9 @@ class DuplicateTitleAndTurnInTests(unittest.TestCase):
         lua.execute(
             """
             _on_event(nil, "CHAT_MSG_ADDON", "HunterCoop", "1\\tQLOG_BGN\\t3;1", "PARTY", "郝漂亮")
-            _on_event(nil, "CHAT_MSG_ADDON", "HunterCoop", "1\\tQLOG_DAT\\t3;527^A^希尔斯布莱德丘陵^希尔斯布莱德之战^P^希尔斯布莱德农民", "PARTY", "郝漂亮")
+            _on_event(nil, "CHAT_MSG_ADDON", "HunterCoop", "1\\tQLOG_DAT\\t3;527^A^希尔斯布莱德丘陵^希尔斯布莱德之战^P", "PARTY", "郝漂亮")
             _on_event(nil, "CHAT_MSG_ADDON", "HunterCoop", "1\\tQLOG_END\\t3;1", "PARTY", "郝漂亮")
+            _on_event(nil, "CHAT_MSG_ADDON", "HunterCoop", "1\\tQHINT\\t527^希尔斯布莱德农民", "PARTY", "郝漂亮")
             while #timers > 0 do
                 local fn = table.remove(timers, 1)
                 fn()
@@ -460,8 +526,25 @@ class DuplicateTitleAndTurnInTests(unittest.TestCase):
             """
         )
         self.assertEqual(lua.eval("ns.partnerActiveQuests[527].hint"), "希尔斯布莱德农民")
+        self.assertTrue(lua.eval("ns.partnerActiveQuests[527].pushable"))
         sent = list(lua.eval("sent_packets").values())
         self.assertTrue(any(pkt.startswith("1\tQDONE\t527") for pkt in sent), sent)
+
+        lua.execute(
+            """
+            wipe(sent_packets)
+            wipe(timers)
+            ns:SendActiveQuestLogSync(true)
+            while #timers > 0 do
+                local fn = table.remove(timers, 1)
+                fn()
+            end
+            """
+        )
+        sent = list(lua.eval("sent_packets").values())
+        self.assertTrue(any("528^R^希尔斯布莱德丘陵^希尔斯布莱德之战^P" in pkt for pkt in sent), sent)
+        self.assertTrue(any(pkt.startswith("1\tQHINT\t528^希尔斯布莱德议员") for pkt in sent), sent)
+        self.assertFalse(any("^P^" in pkt or "^N^" in pkt for pkt in sent), sent)
 
         lua.execute(
             """
@@ -479,6 +562,9 @@ class DuplicateTitleAndTurnInTests(unittest.TestCase):
     def test_objective_hint_strips_progress_and_unique_formatter_stays_clean(self):
         lua, ns = _load_core()
         self.assertEqual(ns.GetQuestObjectiveHint(ns, 527), "希尔斯布莱德农民")
+        hint_fw = ns.GetQuestObjectiveHint(ns, 530)
+        self.assertEqual(hint_fw, "铁箱")
+        hint_fw.encode("utf-8")
         self.assertEqual(
             ns.FormatQuestDisplayTitle(ns, "希尔斯布莱德之战", 527, "希尔斯布莱德农民", True),
             "希尔斯布莱德之战  #527 希尔斯布莱德农民",
