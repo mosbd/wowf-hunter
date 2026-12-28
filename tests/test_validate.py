@@ -165,6 +165,9 @@ class ProtocolGuardTests(unittest.TestCase):
         self.assertIn('FitValue("WP"', text)
         self.assertIn('FitValue("ALERT"', text)
         self.assertIn("TruncateUtf8(token, 180)", text)
+        errors: list[str] = []
+        validate.check_coop_sync_protocol(errors)
+        self.assertEqual(errors, [])
 
     def test_rare_hunter_also_guards_the_byte_limit(self):
         text = (REPO_ROOT / "RareHunter" / "PartySync.lua").read_text(encoding="utf-8")
@@ -284,9 +287,11 @@ class ProtocolGuardTests(unittest.TestCase):
             _on_event(nil, "CHAT_MSG_ADDON", "HunterCoop", "1\\tQLOG_BGN\\t2;2", "PARTY", "郝漂亮")
             _on_event(nil, "CHAT_MSG_ADDON", "HunterCoop", "1\\tQLOG_DAT\\t2;2001^A^贫瘠之地^十字路口|2002^R^怒焰裂谷^试探敌人", "PARTY", "郝漂亮")
             _on_event(nil, "CHAT_MSG_ADDON", "HunterCoop", "1\\tQLOG_END\\t2;2", "PARTY", "郝漂亮")
-            while #timers > 0 do
+            local n = 0
+            while #timers > 0 and n < 200 do
                 local fn = table.remove(timers, 1)
                 fn()
+                n = n + 1
             end
             """
         )
@@ -302,9 +307,11 @@ class ProtocolGuardTests(unittest.TestCase):
             wipe(timers)
             ns:SendActiveQuestLogSync(true)
             throttle_next = true
-            while #timers > 0 do
+            local n = 0
+            while #timers > 0 and n < 200 do
                 local fn = table.remove(timers, 1)
                 fn()
+                n = n + 1
             end
             """
         )

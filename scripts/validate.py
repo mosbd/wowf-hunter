@@ -16,8 +16,9 @@ Checks:
   4. XML well-formedness, .toc manifest existence, Lua syntax via luaparser & lexical scope
   5. Version parity between each .toc and its Lua ADDON_VER
   6. CoopData inline-contract constraints (action text length and enum values)
-  7. Knowledge governance: AGENTS.md budget, docs routing, manifest metadata and links
-  8. Privacy hygiene: private LAN IPv4, user-home paths, SSH key paths, private keys and WTF IDs
+  7. CoopSync QLOG/QSYNC idle-timeout, QASK in-flight guard, and 215-byte chunk packing
+  8. Knowledge governance: AGENTS.md budget, docs routing, manifest metadata and links
+  9. Privacy hygiene: private LAN IPv4, user-home paths, SSH key paths, private keys and WTF IDs
 """
 
 import argparse
@@ -203,6 +204,35 @@ def _check_lua51_break_scopes(
         next_depth = 0
     for child in _lua_child_nodes(node):
         _check_lua51_break_scopes(child, path, errors, next_depth)
+
+
+def check_coop_sync_protocol(errors: list[str], root: str | None = None) -> None:
+    """Keep QLOG/QSYNC staging on idle timeout and refuse the old 8s wall-clock abort."""
+    repo_root = REPO_ROOT if root is None else root
+    path = os.path.join(repo_root, "HunterCoop", "CoopSync.lua")
+    if not os.path.isfile(path):
+        errors.append("[SYNC-PROTOCOL] missing HunterCoop/CoopSync.lua")
+        return
+    with open(path, "r", encoding="utf-8") as handle:
+        text = handle.read()
+    required = (
+        "local function HasBulkTag(tag)",
+        "STAGING_IDLE_SEC = 10.0",
+        "STAGING_MAX_SEC = 45.0",
+        "STAGING_POLL_SEC = 4.0",
+        "QASK_COOLDOWN_SEC = 12.0",
+        "BULK_CHUNK_PAYLOAD_BYTES = 215",
+        "st.lastAt = GetTime()",
+        'HasBulkTag("QLOG_SNAP")',
+        'HasBulkTag("QSYNC")',
+    )
+    for needle in required:
+        if needle not in text:
+            errors.append(f"[SYNC-PROTOCOL] CoopSync.lua missing required guard: {needle}")
+    if "C_Timer.After(8.0" in text:
+        errors.append("[SYNC-PROTOCOL] CoopSync.lua still uses a hard 8.0s C_Timer staging timeout")
+    if "curLen + #token + 1 > 180" in text or "curLen + #tok + 1 > 180 and #parts" in text:
+        errors.append("[SYNC-PROTOCOL] QLOG_DAT/QSYNC_DAT chunk packing still uses the 180-byte threshold")
 
 
 def check_version_consistency(errors: list[str], root: str | None = None) -> None:
@@ -944,6 +974,7 @@ def main(argv: list[str] | None = None) -> int:
                 check_lua_scope(rel, text, errors)
 
     check_version_consistency(errors)
+    check_coop_sync_protocol(errors)
     check_coop_data_contract(errors)
     check_knowledge_governance(errors)
     check_markdown_links(errors)

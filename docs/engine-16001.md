@@ -26,8 +26,9 @@
 5. **首帧 `"未知目标"` (`UNKNOWNOBJECT`) 竞态**
    * 单位刚刷出或小地图软光标首帧探测常拿到 `"未知目标"`。严禁将其缓存入 `learnedRares` 或同步给队友；需用 `ns.IsUnknownName(name)` 拦截并延迟 `0.25s` 重试或回退查询 `MOB_DB[npcID]`。
 6. **插件通信 255 字节硬上限与 10 包突发令牌桶限流**
-   * **单包字节与字符边界**：`C_ChatInfo.SendAddonMessage` 单包超过 255 字节会被客户端丢弃；可变列表分片正文（PAYLOAD）控制在 `<= 190` 字节，完整帧不得超过 255 字节，变长字段由 `FitValue` / `TruncateUtf8` 按合法 UTF-8 字符边界截断（严禁裸 `:sub(1, N)` 劈裂三字节汉字）。
+   * **单包字节与字符边界**：`C_ChatInfo.SendAddonMessage` 单包超过 255 字节会被客户端丢弃；`QLOG_DAT` / `QSYNC_DAT` 分片正文目标 `<= 215` 字节，且必须保证 `PROTO_VER + TAB + MSG_TYPE + TAB + seqPrefix + payload <= 255`；其余可变列表分片正文仍控制在 `<= 190` 字节。完整帧不得超过 255 字节，变长字段由 `FitValue` / `TruncateUtf8` 按合法 UTF-8 字符边界截断（严禁裸 `:sub(1, N)` 劈裂三字节汉字）。
    * **返回值与突发限流队列**：现代 12.x API 返回数值 `Enum.SendAddonMessageResult`（`Success = 0`，`AddonMessageThrottle = 3`，`ChannelThrottle = 8`），`IsAddonSendSuccess` 统一做枚举判别并兼容布尔/nil 返回。客户端内置全局令牌桶（突发上限 **10 包**、每秒恢复 **1 包**），批量状态同步（如 `QLOG_BGN/DAT/END`、`QSYNC_BGN/DAT/END`）必须走带退避重试与同类覆盖（Supersede）的节流队列，接收端先写暂存表、待尾包校验条数一致后再原子替换正式表，且严禁在窗口 `OnShow` 中无冷却重发全量握手包。
+   * **全量任务快照的空闲超时与自愈**：37–46 条任务日志在 1 包/秒回填下，`QLOG_BGN` 到 `QLOG_END` 常要 13–18 秒。暂存表必须记录 `startedAt` / `lastAt`，每收到匹配 `QLOG_DAT` / `QSYNC_DAT` 就刷新 `lastAt`；仅当连续 10 秒无分片，或从 BGN 起满 45 秒，才丢弃暂存并 `QASK`。禁止用固定 8 秒墙钟超时，否则接收端会在快照仍在路上时清空暂存，发送端再被 `QASK` 清队列重开，形成 `ns.partnerActiveQuests` 永远提交不了的死循环。对端 `QASK` 到达时，若本机 `bulkQueue` 仍挂着 `QLOG_SNAP` 或 `QSYNC`，必须让在途快照发完。全量握手先排 `QLOG_SNAP` 再排 `GEAR`。`QHINT` 只发送本机标题重复、或与队友当前任务标题撞车的短词。
    * **跨门频道一致性**：判定随机本频道只需 `IsInGroup(LE_PARTY_CATEGORY_INSTANCE)`，切勿叠加 `and IsInInstance()`，否则一人在门内、一人跑尸在门外时会分裂为 `INSTANCE_CHAT` 与 `PARTY` 导致失联。
 7. **原生任务日志（`L`）区域折叠导致 `GetInfo` 漏扫**
    * `C_QuestLog.GetNumQuestLogEntries()` 首返回值仅包含展开可见行；若玩家在原生任务栏折叠了某区域标题，`C_QuestLog.GetInfo(i)` 遍历不到该组下的已接任务。

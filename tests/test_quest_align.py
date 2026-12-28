@@ -263,9 +263,11 @@ class QuestLogPushFlagProtocolTests(unittest.TestCase):
         lua.execute(
             """
             ns:SendActiveQuestLogSync(true)
-            while #timers > 0 do
+            local n = 0
+            while #timers > 0 and n < 200 do
                 local fn = table.remove(timers, 1)
                 fn()
+                n = n + 1
             end
             """
         )
@@ -519,9 +521,11 @@ class DuplicateTitleAndTurnInTests(unittest.TestCase):
             _on_event(nil, "CHAT_MSG_ADDON", "HunterCoop", "1\\tQLOG_DAT\\t3;527^A^希尔斯布莱德丘陵^希尔斯布莱德之战^P", "PARTY", "郝漂亮")
             _on_event(nil, "CHAT_MSG_ADDON", "HunterCoop", "1\\tQLOG_END\\t3;1", "PARTY", "郝漂亮")
             _on_event(nil, "CHAT_MSG_ADDON", "HunterCoop", "1\\tQHINT\\t527^希尔斯布莱德农民", "PARTY", "郝漂亮")
-            while #timers > 0 do
+            local n = 0
+            while #timers > 0 and n < 200 do
                 local fn = table.remove(timers, 1)
                 fn()
+                n = n + 1
             end
             """
         )
@@ -535,9 +539,11 @@ class DuplicateTitleAndTurnInTests(unittest.TestCase):
             wipe(sent_packets)
             wipe(timers)
             ns:SendActiveQuestLogSync(true)
-            while #timers > 0 do
+            local n = 0
+            while #timers > 0 and n < 200 do
                 local fn = table.remove(timers, 1)
                 fn()
+                n = n + 1
             end
             """
         )
@@ -573,6 +579,250 @@ class DuplicateTitleAndTurnInTests(unittest.TestCase):
             ns.FormatQuestDisplayTitle(ns, "寻找背包", 5722, "背包", False),
             "寻找背包",
         )
+
+
+SYNC_STUBS = r"""
+sent_packets = {}
+timers = {}
+clock = 100
+Enum = { SendAddonMessageResult = { Success = 0, AddonMessageThrottle = 3 } }
+C_Timer = {
+    After = function(delay, fn)
+        timers[#timers + 1] = { due = clock + (delay or 0), fn = fn }
+    end,
+}
+C_ChatInfo = {
+    RegisterAddonMessagePrefix = function() end,
+    SendAddonMessage = function(_, pkt)
+        sent_packets[#sent_packets + 1] = pkt
+        return 0
+    end,
+}
+IsInGroup = function() return true end
+IsInRaid = function() return false end
+UnitExists = function(u) return u == "party1" end
+UnitName = function(u) return u == "player" and "郝无聊" or "郝漂亮" end
+GetTime = function() return clock end
+wipe = function(t) for k in pairs(t) do t[k] = nil end end
+strsplit = function(sep, s, limit)
+    local out, start, count = {}, 1, 1
+    while true do
+        if limit and count >= limit then
+            out[#out + 1] = s:sub(start)
+            break
+        end
+        local i, j = s:find(sep, start, true)
+        if not i then
+            out[#out + 1] = s:sub(start)
+            break
+        end
+        out[#out + 1] = s:sub(start, i - 1)
+        start = j + 1
+        count = count + 1
+    end
+    return table.unpack(out)
+end
+strtrim = function(s) return (s:gsub("^%s+", ""):gsub("%s+$", "")) end
+CreateFrame = function()
+    local f = { RegisterEvent = function() end }
+    function f:SetScript(_, fn) _G._on_event = fn end
+    return f
+end
+function fire_due_timers(limit)
+    local n = 0
+    local progressed = true
+    while progressed and n < (limit or 200) do
+        progressed = false
+        local i = 1
+        while i <= #timers do
+            if timers[i].due <= clock then
+                local item = table.remove(timers, i)
+                item.fn()
+                n = n + 1
+                progressed = true
+            else
+                i = i + 1
+            end
+        end
+    end
+    return n
+end
+function fire_all_timers(limit)
+    local n = 0
+    while #timers > 0 and n < (limit or 200) do
+        local item = table.remove(timers, 1)
+        item.fn()
+        n = n + 1
+    end
+    return n
+end
+ns = {
+    IsSecret = function() return false end,
+    IsUnknownName = function(n) return not n or n == "" end,
+    ShortPlayerName = function(n) return n and n:match("^([^-%s]+)") or nil end,
+    GetTrackedQuestIDs = function() return {} end,
+    GetLocalQuestState = function() return "missing" end,
+    ScanActiveQuestLogEntries = function() return {} end,
+}
+"""
+
+
+def _load_sync(lua_setup=""):
+    lua = LuaRuntime(unpack_returned_tuples=True)
+    lua.execute(SYNC_STUBS)
+    if lua_setup:
+        lua.execute(lua_setup)
+    loader = lua.eval("function(path, ns) assert(loadfile(path))(nil, ns) end")
+    loader(str(REPO_ROOT / "HunterCoop" / "CoopSync.lua"), lua.globals().ns)
+    return lua
+
+
+class QuestLogSyncReliabilityTests(unittest.TestCase):
+    def test_multichunk_qlog_survives_beyond_eight_seconds(self):
+        lua = _load_sync()
+        lua.execute(
+            """
+            _on_event(nil, "CHAT_MSG_ADDON", "HunterCoop", "1\\tQLOG_BGN\\t21;12", "PARTY", "郝漂亮")
+            for i = 1, 12 do
+                clock = 100 + (i * 1.2)
+                fire_due_timers(200)
+                local qid = 4000 + i
+                local pkt = string.format("1\\tQLOG_DAT\\t21;%d^A^贫瘠之地^任务%d^P", qid, i)
+                _on_event(nil, "CHAT_MSG_ADDON", "HunterCoop", pkt, "PARTY", "郝漂亮")
+            end
+            clock = 114.4
+            fire_due_timers(200)
+            _on_event(nil, "CHAT_MSG_ADDON", "HunterCoop", "1\\tQLOG_END\\t21;12", "PARTY", "郝漂亮")
+            fire_due_timers(200)
+            """
+        )
+        self.assertEqual(lua.eval("clock"), 114.4)
+        self.assertIsNotNone(lua.eval("ns.partnerActiveQuests[4001]"))
+        self.assertIsNotNone(lua.eval("ns.partnerActiveQuests[4012]"))
+        self.assertEqual(lua.eval("ns.partnerActiveQuests[4001].title"), "任务1")
+        sent = list(lua.eval("sent_packets").values())
+        self.assertFalse(any(pkt.startswith("1\tQASK\t") for pkt in sent), sent)
+
+    def test_stalled_qlog_times_out_and_asks_again(self):
+        lua = _load_sync()
+        lua.execute(
+            """
+            _on_event(nil, "CHAT_MSG_ADDON", "HunterCoop", "1\\tQLOG_BGN\\t22;4", "PARTY", "郝漂亮")
+            _on_event(nil, "CHAT_MSG_ADDON", "HunterCoop", "1\\tQLOG_DAT\\t22;5001^A^贫瘠之地^半截任务^P", "PARTY", "郝漂亮")
+            for t = 101, 109 do
+                clock = t
+                fire_due_timers(200)
+            end
+            """
+        )
+        self.assertIsNone(lua.eval("ns.partnerActiveQuests[5001]"))
+        sent_early = list(lua.eval("sent_packets").values())
+        self.assertFalse(any(pkt.startswith("1\tQASK\t") for pkt in sent_early), sent_early)
+
+        lua.execute(
+            """
+            for t = 110, 123 do
+                clock = t
+                fire_due_timers(200)
+            end
+            """
+        )
+        sent = list(lua.eval("sent_packets").values())
+        self.assertTrue(any(pkt.startswith("1\tQASK\t") for pkt in sent), sent)
+        self.assertIsNone(lua.eval("ns.partnerActiveQuests[5001]"))
+
+    def test_qask_does_not_restart_inflight_qlog_snap(self):
+        lua = _load_sync(
+            """
+            ns.ScanActiveQuestLogEntries = function()
+                local entries = {}
+                for i = 1, 40 do
+                    entries[i] = {
+                        id = 6000 + i,
+                        prog = "进行中",
+                        zone = "贫瘠之地",
+                        title = "同步任务" .. tostring(i),
+                        pushable = true,
+                    }
+                end
+                return entries
+            end
+            """
+        )
+        lua.execute("ns:SendActiveQuestLogSync(true)")
+        lua.execute(
+            """
+            _on_event(nil, "CHAT_MSG_ADDON", "HunterCoop", "1\\tQASK\\t", "PARTY", "郝漂亮")
+            fire_all_timers(400)
+            """
+        )
+        sent = list(lua.eval("sent_packets").values())
+        bgn = [pkt for pkt in sent if pkt.startswith("1\tQLOG_BGN\t")]
+        self.assertEqual(len(bgn), 1, sent)
+        self.assertTrue(bgn[0].startswith("1\tQLOG_BGN\t1;40"), bgn)
+        self.assertTrue(all(len(pkt.encode("utf-8")) <= 255 for pkt in sent), sent)
+
+    def test_qhint_only_sends_colliding_titles(self):
+        lua = _load_sync(
+            """
+            ns.ScanActiveQuestLogEntries = function()
+                return {
+                    { id = 5722, prog = "进行中", zone = "怒焰裂谷", title = "寻找背包", pushable = true, hint = "背包" },
+                    { id = 1001, prog = "进行中", zone = "杜隆塔尔", title = "野猪人", pushable = true, hint = "野猪人" },
+                }
+            end
+            """
+        )
+        lua.execute(
+            """
+            ns:SendQuestHintSync(true)
+            fire_all_timers(200)
+            """
+        )
+        sent = list(lua.eval("sent_packets").values())
+        self.assertTrue(any(pkt == "1\tQHINT\t" for pkt in sent), sent)
+        self.assertFalse(any("5722^背包" in pkt or "1001^野猪人" in pkt for pkt in sent), sent)
+
+        lua.execute(
+            """
+            wipe(sent_packets)
+            ns.ScanActiveQuestLogEntries = function()
+                return {
+                    { id = 527, prog = "进行中", zone = "希尔斯布莱德丘陵", title = "希尔斯布莱德之战", pushable = true, hint = "希尔斯布莱德农民" },
+                    { id = 528, prog = "进行中", zone = "希尔斯布莱德丘陵", title = "希尔斯布莱德之战", pushable = true, hint = "希尔斯布莱德议员" },
+                    { id = 5722, prog = "进行中", zone = "怒焰裂谷", title = "寻找背包", pushable = true, hint = "背包" },
+                }
+            end
+            ns:SendQuestHintSync(true)
+            fire_all_timers(200)
+            """
+        )
+        sent = list(lua.eval("sent_packets").values())
+        joined = "\n".join(sent)
+        self.assertIn("527^希尔斯布莱德农民", joined)
+        self.assertIn("528^希尔斯布莱德议员", joined)
+        self.assertNotIn("5722^背包", joined)
+
+        lua.execute(
+            """
+            wipe(sent_packets)
+            ns.partnerActiveQuests = {
+                [527] = { id = 527, title = "希尔斯布莱德之战", prog = "进行中", zone = "希尔斯布莱德丘陵" },
+            }
+            ns.ScanActiveQuestLogEntries = function()
+                return {
+                    { id = 528, prog = "可交!", zone = "希尔斯布莱德丘陵", title = "希尔斯布莱德之战", pushable = true, hint = "希尔斯布莱德议员" },
+                    { id = 5722, prog = "进行中", zone = "怒焰裂谷", title = "寻找背包", pushable = true, hint = "背包" },
+                }
+            end
+            ns:SendQuestHintSync(true)
+            fire_all_timers(200)
+            """
+        )
+        sent = list(lua.eval("sent_packets").values())
+        joined = "\n".join(sent)
+        self.assertIn("528^希尔斯布莱德议员", joined)
+        self.assertNotIn("5722^背包", joined)
 
 
 if __name__ == "__main__":
