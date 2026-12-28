@@ -1426,6 +1426,11 @@ class DungeonQuestTagClassificationTests(unittest.TestCase):
         self.assertFalse(ns.IsDungeonQuestTag(1, "精英"))
         self.assertTrue(ns.IsDungeonQuestTag(81, "地下城"))
         self.assertTrue(ns.IsDungeonQuestTag(62, "团队"))
+        self.assertTrue(ns.IsEliteQuestTag(1, "精英"))
+        self.assertTrue(ns.IsEliteQuestTag(1, "组队"))
+        self.assertTrue(ns.IsEliteQuestTag(None, "Elite"))
+        self.assertFalse(ns.IsEliteQuestTag(81, "地下城"))
+        self.assertFalse(ns.IsEliteQuestTag(62, "团队"))
 
     def test_elixir_of_pain_elite_quest_is_not_marked_dungeon(self):
         lua, ns = _load_align_stack()
@@ -1458,23 +1463,35 @@ class DungeonQuestTagClassificationTests(unittest.TestCase):
         )
         entries = {int(e.id): e for e in ns.ScanActiveQuestLogEntries(ns).values()}
         self.assertFalse(entries[502].isDungeon)
+        self.assertTrue(entries[502].isElite)
         self.assertTrue(entries[5722].isDungeon)
+        self.assertFalse(entries[5722].isElite)
         self.assertTrue(entries[7001].isDungeon)
+        self.assertFalse(entries[7001].isElite)
 
         elite = ns.BuildQuestLogEntry(ns, 502, "苦楚药剂", "银松森林", True)
         self.assertFalse(elite.isDungeon)
+        self.assertTrue(elite.isElite)
 
         analysis = ns.AnalyzeUnionQuests()
         by_id = {int(item.qid): item for item in analysis.allItems.values()}
         dungeon_ids = {int(item.qid) for item in analysis.dungeonItems.values()}
         self.assertFalse(by_id[502].isDungeon)
+        self.assertTrue(by_id[502].isElite)
+        self.assertTrue(by_id[5722].isDungeon)
+        self.assertFalse(by_id[5722].isElite)
         self.assertNotIn(502, dungeon_ids)
         self.assertIn(5722, dungeon_ids)
         self.assertIn(7001, dungeon_ids)
-        elite_prefix = "|cff7ec8ff[副本]|r " if by_id[502].isDungeon else ""
-        dungeon_prefix = "|cff7ec8ff[副本]|r " if by_id[5722].isDungeon else ""
-        self.assertEqual(elite_prefix, "")
-        self.assertIn("[副本]", dungeon_prefix)
+        elite_prefix = ns.FormatQuestTypeTag(by_id[502])
+        dungeon_prefix = ns.FormatQuestTypeTag(by_id[5722])
+        self.assertEqual(elite_prefix, "|cffffb84d[精英]|r ")
+        self.assertNotIn("[副本]", elite_prefix)
+        self.assertEqual(dungeon_prefix, "|cff7ec8ff[副本]|r ")
+        self.assertNotIn("[精英]", dungeon_prefix)
+        combined = ns.FormatQuestTypeTag(by_id[502]) + "|cff8e8e96[不可共享]|r "
+        self.assertIn("[精英]", combined)
+        self.assertIn("[不可共享]", combined)
         dungeon_rows = ns.BuildQuestDisplayRows(analysis, "dungeon")
         row_ids = {int(item.qid) for item in dungeon_rows.values() if item.kind == "livequest"}
         self.assertNotIn(502, row_ids)
@@ -1521,6 +1538,37 @@ class DungeonQuestTagClassificationTests(unittest.TestCase):
         self.assertIn(502, entries)
         self.assertFalse(entries[502].isDungeon)
         self.assertFalse(lua.eval('HunterCoopDB.knownQuests["郝无聊"][502].isDungeon'))
+
+    def test_sanitize_preserves_cached_dungeon_flag_when_tag_lookup_is_unknown(self):
+        lua, ns = _load_align_stack()
+        lua.execute(
+            """
+            C_QuestLog.GetQuestTagInfo = nil
+            HunterCoopDB.knownQuests = {
+                ["郝无聊"] = {
+                    [7001] = { title = "黑龙军团", zone = "团队任务", isDungeon = true },
+                    [502] = { title = "苦楚药剂", zone = "银松森林", isDungeon = true },
+                }
+            }
+            ns.db = HunterCoopDB
+            """
+        )
+        ns.SanitizeCoopDB(lua.globals().HunterCoopDB)
+        self.assertTrue(lua.eval('HunterCoopDB.knownQuests["郝无聊"][7001].isDungeon'))
+        self.assertTrue(lua.eval('HunterCoopDB.knownQuests["郝无聊"][502].isDungeon'))
+
+        _stub_quest_tags(
+            lua,
+            {
+                7001: {"tagID": 62, "tagName": "团队"},
+                502: {"tagID": 1, "tagName": "精英"},
+            },
+        )
+        ns.SanitizeCoopDB(lua.globals().HunterCoopDB)
+        self.assertTrue(lua.eval('HunterCoopDB.knownQuests["郝无聊"][7001].isDungeon'))
+        self.assertFalse(lua.eval('HunterCoopDB.knownQuests["郝无聊"][502].isDungeon'))
+        self.assertFalse(lua.eval('HunterCoopDB.knownQuests["郝无聊"][7001].isElite'))
+        self.assertTrue(lua.eval('HunterCoopDB.knownQuests["郝无聊"][502].isElite'))
 
 
 if __name__ == "__main__":
