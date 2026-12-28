@@ -6,7 +6,7 @@
       "path": "docs/product-vision.md",
       "owner": "product",
       "last_verified": "2026-12-28",
-      "content_sha256": "d898ef1865087d85caa89d2d0b9905f03975b1334a1dc75a77d68f4a7c3b269b",
+      "content_sha256": "888164f4f7e0e451ea8d891bd7b95c6992468c884dca5aaf242cd2da27b45e1c",
       "applies_to": [
         "HunterCoop",
         "RareHunter"
@@ -16,7 +16,7 @@
       "path": "docs/engine-16001.md",
       "owner": "engine",
       "last_verified": "2026-12-28",
-      "content_sha256": "c10b3f04d4168a1a447648db3103fac4a7c8894f326152dd1278e933e05f08ed",
+      "content_sha256": "a62493ebd81a7e9efc29209fbd63f3e4ef87c02ee73ec4d75fa83507affadac2",
       "source_build": "1.60.1.71346",
       "applies_to": [
         "HunterCoop",

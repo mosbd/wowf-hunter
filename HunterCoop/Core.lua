@@ -47,6 +47,105 @@ function ns.ShortPlayerName(name)
     return s:match("^([^-%s]+)") or s
 end
 
+-- Enum.QuestTag: Group=1 是精英/组队，不是副本。仅地下城/英雄/团队标签算副本任务。
+local DUNGEON_QUEST_TAG_IDS = {
+    [81] = true, -- Dungeon
+    [85] = true, -- Heroic
+    [62] = true, -- Raid
+    [88] = true, -- Raid10
+    [89] = true, -- Raid25
+}
+
+function ns.IsDungeonQuestTag(tagID, tagName)
+    local numericID = nil
+    if tagID ~= nil and not ns.IsSecret(tagID) then
+        numericID = tonumber(tagID)
+    end
+    if numericID == 1 then
+        return false
+    end
+    local questTag = _G.Enum and _G.Enum.QuestTag
+    if type(questTag) == "table" then
+        if questTag.Group ~= nil and numericID == questTag.Group then
+            return false
+        end
+        if numericID ~= nil and (
+            (questTag.Dungeon ~= nil and numericID == questTag.Dungeon)
+            or (questTag.Heroic ~= nil and numericID == questTag.Heroic)
+            or (questTag.Raid ~= nil and numericID == questTag.Raid)
+            or (questTag.Raid10 ~= nil and numericID == questTag.Raid10)
+            or (questTag.Raid25 ~= nil and numericID == questTag.Raid25)
+        ) then
+            return true
+        end
+    end
+    if numericID ~= nil and DUNGEON_QUEST_TAG_IDS[numericID] then
+        return true
+    end
+    if type(tagName) == "string" and not ns.IsSecret(tagName) and tagName ~= "" then
+        if tagName == "精英" or tagName == "组队" or tagName == "Elite" or tagName == "Group" then
+            return false
+        end
+        if tagName:find("地下城", 1, true)
+            or tagName:find("团队", 1, true)
+            or tagName:find("Dungeon", 1, true)
+            or tagName:find("Raid", 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
+function ns.IsEliteQuestTag(tagID, tagName)
+    if ns.IsDungeonQuestTag(tagID, tagName) then
+        return false
+    end
+    local numericID = nil
+    if tagID ~= nil and not ns.IsSecret(tagID) then
+        numericID = tonumber(tagID)
+    end
+    if numericID == 1 then
+        return true
+    end
+    local questTag = _G.Enum and _G.Enum.QuestTag
+    if type(questTag) == "table" and questTag.Group ~= nil and numericID == questTag.Group then
+        return true
+    end
+    if type(tagName) == "string" and not ns.IsSecret(tagName) and tagName ~= "" then
+        if tagName:find("精英", 1, true)
+            or tagName:find("组队", 1, true)
+            or tagName:find("Elite", 1, true)
+            or tagName:find("Group", 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
+function ns.ReadQuestTagFlags(qid)
+    if not qid or not (C_QuestLog and C_QuestLog.GetQuestTagInfo) then
+        return nil, nil
+    end
+    local okTag, tagInfo = pcall(C_QuestLog.GetQuestTagInfo, qid)
+    if not okTag then
+        return nil, nil
+    end
+    if tagInfo == nil then
+        return false, false
+    end
+    if type(tagInfo) ~= "table" or ns.IsSecret(tagInfo) then
+        return nil, nil
+    end
+    local isDungeon = ns.IsDungeonQuestTag(tagInfo.tagID, tagInfo.tagName) == true
+    local isElite = (not isDungeon) and ns.IsEliteQuestTag(tagInfo.tagID, tagInfo.tagName) == true
+    return isDungeon, isElite
+end
+
+function ns.ReadQuestTagDungeonFlag(qid)
+    local isDungeon = ns.ReadQuestTagFlags(qid)
+    return isDungeon
+end
+
 function ns.ParseNpcID(guid)
     if not guid or ns.IsSecret(guid) or type(guid) ~= "string" then
         return nil
@@ -128,7 +227,7 @@ local DEFAULTS = {
     stepProgress = {},       -- [dungeonKey] = currentStepIndex
     clearRecords = {},       -- 通关与Boss击杀纪念记录
     hudPos = {},             -- 三大协同浮窗拖拽记忆坐标
-    knownQuests = {},        -- [playerShortName] = { [qid] = { title, zone, isDungeon } } 穿透原生任务栏折叠
+    knownQuests = {},        -- [playerShortName] = { [qid] = { title, zone, isDungeon, isElite } } 穿透原生任务栏折叠
     ignoredQuests = {},      -- [questID] = true  玩家手动忽略的漏接提醒（可右键恢复）
 }
 
@@ -191,7 +290,7 @@ local function GetMyQuestMetaCache()
     return ns.db.knownQuests[myShort]
 end
 
-function ns:RememberMyQuestMeta(qid, title, zone, isDungeon)
+function ns:RememberMyQuestMeta(qid, title, zone, isDungeon, isElite)
     local cache = GetMyQuestMetaCache()
     if not cache or not qid then
         return
@@ -201,10 +300,23 @@ function ns:RememberMyQuestMeta(qid, title, zone, isDungeon)
         and title or (prev and prev.title) or nil
     local cleanZone = (zone and not ns.IsSecret(zone) and zone ~= "" and zone ~= "任务" and zone ~= "其他任务")
         and zone or (prev and prev.zone) or (self.DUNGEON_QUEST_MAP and self.DUNGEON_QUEST_MAP[qid]) or "任务"
+    local dungeonFlag
+    if isDungeon ~= nil then
+        dungeonFlag = (isDungeon == true)
+    else
+        dungeonFlag = (prev and prev.isDungeon == true) or false
+    end
+    local eliteFlag
+    if isElite ~= nil then
+        eliteFlag = (isElite == true) and (not dungeonFlag)
+    else
+        eliteFlag = (prev and prev.isElite == true) and (not dungeonFlag) or false
+    end
     cache[qid] = {
         title = cleanTitle,
         zone = cleanZone,
-        isDungeon = (isDungeon == true) or (prev and prev.isDungeon == true) or false,
+        isDungeon = dungeonFlag,
+        isElite = eliteFlag,
     }
 end
 
@@ -215,7 +327,7 @@ function ns:ForgetMyQuestMeta(qid)
     end
 end
 
-function ns:BuildQuestLogEntry(qid, rawTitle, zoneHeader, fallbackIsDungeon)
+function ns:BuildQuestLogEntry(qid, rawTitle, zoneHeader, fallbackIsDungeon, fallbackIsElite)
     if not qid then
         return nil
     end
@@ -263,18 +375,15 @@ function ns:BuildQuestLogEntry(qid, rawTitle, zoneHeader, fallbackIsDungeon)
 
     local isPushable = self:IsQuestPushable(qid)
 
-    local isDungeonQ = (fallbackIsDungeon == true)
-        or ((self.DUNGEON_QUEST_MAP and self.DUNGEON_QUEST_MAP[qid] ~= nil) or false)
-    if not isDungeonQ and C_QuestLog and C_QuestLog.GetQuestTagInfo then
-        local okTag, tagInfo = pcall(C_QuestLog.GetQuestTagInfo, qid)
-        if okTag and type(tagInfo) == "table" and not ns.IsSecret(tagInfo) then
-            local tid = tagInfo.tagID
-            local tName = tagInfo.tagName
-            if (not ns.IsSecret(tid) and (tid == 1 or tid == 81))
-                or (type(tName) == "string" and not ns.IsSecret(tName) and tName:find("地下城", 1, true)) then
-                isDungeonQ = true
-            end
-        end
+    local liveDungeon, liveElite = ns.ReadQuestTagFlags(qid)
+    local isDungeonQ
+    if liveDungeon ~= nil then
+        isDungeonQ = liveDungeon
+    else
+        isDungeonQ = (fallbackIsDungeon == true)
+    end
+    if not isDungeonQ and self.DUNGEON_QUEST_MAP and self.DUNGEON_QUEST_MAP[qid] ~= nil then
+        isDungeonQ = true
     end
     if not isDungeonQ and self.DUNGEONS then
         for _, d in ipairs(self.DUNGEONS) do
@@ -282,6 +391,14 @@ function ns:BuildQuestLogEntry(qid, rawTitle, zoneHeader, fallbackIsDungeon)
                 isDungeonQ = true
                 break
             end
+        end
+    end
+    local isEliteQ = false
+    if not isDungeonQ then
+        if liveElite ~= nil then
+            isEliteQ = liveElite == true
+        else
+            isEliteQ = (fallbackIsElite == true)
         end
     end
 
@@ -292,12 +409,13 @@ function ns:BuildQuestLogEntry(qid, rawTitle, zoneHeader, fallbackIsDungeon)
         prog = progStr,
         ready = isComp,
         isDungeon = isDungeonQ,
+        isElite = isEliteQ,
         pushable = isPushable,
         hint = hint,
     }
 end
 
-function ns:EvaluateActiveQuestByID(qid, fallbackTitle, fallbackZone, fallbackIsDungeon)
+function ns:EvaluateActiveQuestByID(qid, fallbackTitle, fallbackZone, fallbackIsDungeon, fallbackIsElite)
     if not qid or not (C_QuestLog and C_QuestLog.IsOnQuest) then
         return nil
     end
@@ -305,7 +423,7 @@ function ns:EvaluateActiveQuestByID(qid, fallbackTitle, fallbackZone, fallbackIs
     if not okOn or onQ ~= true then
         return nil
     end
-    return self:BuildQuestLogEntry(qid, fallbackTitle, fallbackZone, fallbackIsDungeon)
+    return self:BuildQuestLogEntry(qid, fallbackTitle, fallbackZone, fallbackIsDungeon, fallbackIsElite)
 end
 
 -- 扫描玩家当前任务日志中的普通与副本任务及精简进度（兼容原生任务栏折叠隐藏分组）
@@ -322,6 +440,7 @@ function ns:ScanActiveQuestLogEntries()
     local seenIds = {}
     local hasCollapsedHeader = false
     local currentHeader = "任务"
+    local charCache = GetMyQuestMetaCache()
 
     for i = 1, numEntries do
         local okInfo, info = pcall(C_QuestLog.GetInfo, i)
@@ -337,11 +456,14 @@ function ns:ScanActiveQuestLogEntries()
             elseif not info.isHidden and info.questID and not ns.IsSecret(info.questID) then
                 local qid = tonumber(info.questID)
                 if qid and not seenIds[qid] then
-                    local entry = self:BuildQuestLogEntry(qid, title, currentHeader, false)
+                    local cached = charCache and charCache[qid]
+                    local fallbackD = type(cached) == "table" and cached.isDungeon or false
+                    local fallbackE = type(cached) == "table" and cached.isElite or false
+                    local entry = self:BuildQuestLogEntry(qid, title, currentHeader, fallbackD, fallbackE)
                     if entry then
                         seenIds[qid] = true
                         result[#result + 1] = entry
-                        self:RememberMyQuestMeta(qid, entry.title, entry.zone, entry.isDungeon)
+                        self:RememberMyQuestMeta(qid, entry.title, entry.zone, entry.isDungeon, entry.isElite)
                     end
                 end
             end
@@ -353,7 +475,6 @@ function ns:ScanActiveQuestLogEntries()
     end
 
     -- 补齐因原生任务面板(L)折叠区域分组而被 GetInfo 隐藏的已接任务
-    local charCache = GetMyQuestMetaCache()
     if charCache then
         local staleIds = nil
         for qid, meta in pairs(charCache) do
@@ -362,10 +483,12 @@ function ns:ScanActiveQuestLogEntries()
                 local mTitle = type(meta) == "table" and meta.title or nil
                 local mZone = type(meta) == "table" and meta.zone or nil
                 local mDung = type(meta) == "table" and meta.isDungeon or false
-                local hiddenEntry = self:EvaluateActiveQuestByID(numQid, mTitle, mZone, mDung)
+                local mElite = type(meta) == "table" and meta.isElite or false
+                local hiddenEntry = self:EvaluateActiveQuestByID(numQid, mTitle, mZone, mDung, mElite)
                 if hiddenEntry then
                     seenIds[numQid] = true
                     result[#result + 1] = hiddenEntry
+                    self:RememberMyQuestMeta(numQid, hiddenEntry.title, hiddenEntry.zone, hiddenEntry.isDungeon, hiddenEntry.isElite)
                 elseif self._questLogReady then
                     staleIds = staleIds or {}
                     staleIds[#staleIds + 1] = qid
@@ -382,11 +505,14 @@ function ns:ScanActiveQuestLogEntries()
     if hasCollapsedHeader and self.GetTrackedQuestIDs then
         for _, qid in ipairs(self:GetTrackedQuestIDs()) do
             if not seenIds[qid] then
-                local hiddenTracked = self:EvaluateActiveQuestByID(qid, nil, self.DUNGEON_QUEST_MAP and self.DUNGEON_QUEST_MAP[qid], nil)
+                local cached = charCache and charCache[qid]
+                local fallbackD = type(cached) == "table" and cached.isDungeon or nil
+                local fallbackE = type(cached) == "table" and cached.isElite or nil
+                local hiddenTracked = self:EvaluateActiveQuestByID(qid, nil, self.DUNGEON_QUEST_MAP and self.DUNGEON_QUEST_MAP[qid], fallbackD, fallbackE)
                 if hiddenTracked then
                     seenIds[qid] = true
                     result[#result + 1] = hiddenTracked
-                    self:RememberMyQuestMeta(qid, hiddenTracked.title, hiddenTracked.zone, hiddenTracked.isDungeon)
+                    self:RememberMyQuestMeta(qid, hiddenTracked.title, hiddenTracked.zone, hiddenTracked.isDungeon, hiddenTracked.isElite)
                 end
             end
         end
@@ -1000,13 +1126,60 @@ SLASH_HUNTERCOOP1 = "/hc"
 SLASH_HUNTERCOOP2 = "/huntercoop"
 SlashCmdList["HUNTERCOOP"] = HandleSlash
 
-local function SanitizeCoopDB(db)
+function ns:SanitizeKnownQuestDungeonFlags(db)
+    db = db or self.db
+    if type(db) ~= "table" or type(db.knownQuests) ~= "table" then
+        return
+    end
+    for _, charCache in pairs(db.knownQuests) do
+        if type(charCache) == "table" then
+            for qid, meta in pairs(charCache) do
+                if type(meta) == "table" then
+                    local numQid = tonumber(qid)
+                    local liveDungeon, liveElite = nil, nil
+                    if numQid then
+                        liveDungeon, liveElite = ns.ReadQuestTagFlags(numQid)
+                    end
+                    local mapped = numQid and self.DUNGEON_QUEST_MAP and self.DUNGEON_QUEST_MAP[numQid] ~= nil
+                    local zoneDungeon = false
+                    if type(meta.zone) == "string" and not ns.IsSecret(meta.zone) and self.DUNGEONS then
+                        for _, d in ipairs(self.DUNGEONS) do
+                            if meta.zone == d.name then
+                                zoneDungeon = true
+                                break
+                            end
+                        end
+                    end
+                    if liveDungeon == true or mapped or zoneDungeon then
+                        meta.isDungeon = true
+                    elseif liveDungeon == false then
+                        meta.isDungeon = false
+                    else
+                        meta.isDungeon = (meta.isDungeon == true)
+                    end
+                    if meta.isDungeon then
+                        meta.isElite = false
+                    elseif liveElite == true then
+                        meta.isElite = true
+                    elseif liveElite == false then
+                        meta.isElite = false
+                    else
+                        meta.isElite = (meta.isElite == true)
+                    end
+                end
+            end
+        end
+    end
+end
+
+function ns.SanitizeCoopDB(db)
     if not db then
         return
     end
     if type(db.ignoredQuests) ~= "table" then
         db.ignoredQuests = {}
     end
+    ns:SanitizeKnownQuestDungeonFlags(db)
     if type(db.clearRecords) ~= "table" then
         return
     end
@@ -1026,11 +1199,12 @@ coreFrame:SetScript("OnEvent", function(_, event, arg1)
     if event == "ADDON_LOADED" and arg1 == addonName then
         _G.HunterCoopDB = _G.HunterCoopDB or {}
         ApplyDefaults(_G.HunterCoopDB, DEFAULTS)
-        SanitizeCoopDB(_G.HunterCoopDB)
+        ns.SanitizeCoopDB(_G.HunterCoopDB)
         ns.db = _G.HunterCoopDB
         if ns.InitDataIndices then
             ns:InitDataIndices()
         end
+        ns:SanitizeKnownQuestDungeonFlags(_G.HunterCoopDB)
     elseif event == "PLAYER_LOGIN" then
         local suite = _G.WowfHunterSuite
         if suite then

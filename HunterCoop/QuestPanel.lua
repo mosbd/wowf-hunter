@@ -112,6 +112,16 @@ local function IsDungeonCategoryZone(zoneName, qid, myEntry)
     return false
 end
 
+function ns.FormatQuestTypeTag(item)
+    if item and item.isDungeon then
+        return "|cff7ec8ff[副本]|r "
+    end
+    if item and item.isElite then
+        return "|cffffb84d[精英]|r "
+    end
+    return ""
+end
+
 local function EntryReady(entry)
     return entry and (entry.ready or entry.prog == "可交!") or false
 end
@@ -276,7 +286,7 @@ local function AnalyzeUnionQuests()
             if me then
                 myById[qid] = me
                 if ns.RememberMyQuestMeta then
-                    ns:RememberMyQuestMeta(qid, me.title, me.zone, me.isDungeon)
+                    ns:RememberMyQuestMeta(qid, me.title, me.zone, me.isDungeon, me.isElite)
                 end
             end
         end
@@ -293,6 +303,19 @@ local function AnalyzeUnionQuests()
         local isProgGap = connected and (not partnerSyncPending) and (me ~= nil and pe ~= nil) and (mReady ~= pReady)
         local inCurZone = ZoneMatchesCurrent(zone, curZone)
         local isDungeon = IsDungeonCategoryZone(zone, qid, me)
+        local liveDungeon, liveElite = nil, nil
+        if ns.ReadQuestTagFlags then
+            liveDungeon, liveElite = ns.ReadQuestTagFlags(qid)
+        end
+        if liveDungeon == true then
+            isDungeon = true
+        end
+        local isElite = false
+        if not isDungeon then
+            if liveElite == true or (me and me.isElite) or (pe and pe.isElite) then
+                isElite = true
+            end
+        end
         local ignored = ns.IsQuestIgnored and ns:IsQuestIgnored(qid) or false
         local myDone = ns.IsLocalQuestCompleted and ns:IsLocalQuestCompleted(qid) or false
         local partnerDone = ns.IsPartnerQuestCompleted and ns:IsPartnerQuestCompleted(qid) or false
@@ -336,6 +359,7 @@ local function AnalyzeUnionQuests()
             progGap = isProgGap and not ignored,
             inCurZone = inCurZone,
             isDungeon = isDungeon,
+            isElite = isElite,
             ignored = ignored,
             unshareable = unshareable,
             prereqBlocked = prereqBlocked,
@@ -1360,7 +1384,7 @@ function ns:RefreshQuestPanel()
             end
 
             local showZonePrefix = (currentCategory == "mismatch" or currentCategory == "dungeon" or currentCategory == "turnin")
-            local dTag = item.isDungeon and "|cff7ec8ff[副本]|r " or ""
+            local dTag = ns.FormatQuestTypeTag(item)
             local zTag = showZonePrefix and ("|cff8e8e96[" .. tostring(item.zone or "区域") .. "]|r ") or ""
             local extraTag = ""
             local titleColor = "|cffffd100"
