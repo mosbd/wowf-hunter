@@ -483,7 +483,9 @@ function ns:GetQuestObjectiveHint(questID)
     if type(text) ~= "string" or ns.IsSecret(text) or text == "" then
         return nil
     end
-    text = text:gsub("%s*[:：]%s*%d+/%d+%s*$", "")
+    -- Lua 模式按字节匹配，全角冒号必须整字面量匹配，不能写进 [] 字符类
+    text = text:gsub("%s*:%s*%d+/%d+%s*$", "")
+    text = text:gsub("%s*：%s*%d+/%d+%s*$", "")
     text = text:gsub("%s+%d+/%d+%s*$", "")
     text = strtrim and strtrim(text) or text:gsub("^%s+", ""):gsub("%s+$", "")
     if text == "" then

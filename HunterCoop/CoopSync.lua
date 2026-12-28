@@ -12,10 +12,11 @@ local _, ns = ...
 --   QASK              : ""                                   请求对端重传完整任务快照(丢包自愈/手动对账)
 --   GEAR / GEAR_ADD   : "<slot>:<score>:<dps>,..."           全身槽位猎人属性评分摘要分片
 --   QSYNC_BGN/DAT/END : "<seq>;<total>" / "<seq>;<id>:<C|R|A|M>,..." 收录副本/挑战任务原子事务同步
---   QLOG_BGN/DAT/END  : "<seq>;<total>" / "<seq>;<qid>^<prog>^<zone>^<title>^<P|N>^<hint>|..." 全量任务日志三段原子事务
+--   QLOG_BGN/DAT/END  : "<seq>;<total>" / "<seq>;<qid>^<prog>^<zone>^<title>^<P|N>|..." 全量任务日志三段原子事务
 --                      第5段 P=可共享 / N=不可共享（C_QuestLog.IsPushableQuest）；旧端缺省该段时按可共享兼容
---                      第6段 hint 为第一条目标短关键词（同名多阶段任务区分用，可缺省；TruncateUtf8 <=24 字节）
---   QLOG_UPD / DEL    : "<qid>^<prog>^<zone>^<title>^<P|N>^<hint>|..." / "<qid>,..." 日常任务进度单包增量更新/移除
+--   QLOG_UPD / DEL    : "<qid>^<prog>^<zone>^<title>^<P|N>|..." / "<qid>,..." 日常任务进度单包增量更新/移除
+--   QHINT / QHINT_ADD : "<qid>^<hint>|..."  同名多阶段任务的第一条目标短词（TruncateUtf8 <=24 字节）；旧端忽略未知报文
+--                      首包 QHINT 整表替换，超长时后续 QHINT_ADD 追加；空 QHINT 表示当前没有目标短词
 --   QDONE / QDONE_ADD : "<qid>,..."  回告：对端当前已接任务中，我已 IsQuestFlaggedCompleted 的任意 questID
 --                      首包 QDONE 整表替换，超长时后续 QDONE_ADD 追加；空 QDONE 表示我对对端当前任务均未交过
 --   QNEW              : "<qid>;<mapID>;<x>;<y>;<title>"      新接任务广播(接收端延迟2.5s判定防漏接)
@@ -76,6 +77,7 @@ ns.partnerVer = nil
 ns.partnerQuests = {}       -- [questID] = "completed" | "ready" | "active" | "missing"
 ns.partnerActiveQuests = {} -- [questID] = { id, title, prog, zone, hint }
 ns.partnerTurnedInQuests = {} -- [questID] = true  队友已交、且出现在我当前任务日志中的任意 questID
+ns.partnerQuestHints = {} -- [questID] = hint  队友任务第一条目标短词（QHINT）
 ns.lastPartnerQuestSyncAt = nil
 ns.partnerTrapEnd = 0
 ns.myTrapEnd = 0
@@ -263,13 +265,7 @@ local function FormatQlogToken(e)
     local cleanTitle = TruncateUtf8(tostring(e.title or "任务"):gsub("[\t\r\n|^]", " "), 96)
     local progCode = TruncateUtf8(EncodeProg(e.prog), 24)
     local pushFlag = (e.pushable == false) and "N" or "P"
-    local hint = TruncateUtf8(tostring(e.hint or ""):gsub("[\t\r\n|^]", " "), 24)
-    local token
-    if hint ~= "" then
-        token = string.format("%d^%s^%s^%s^%s^%s", e.id, progCode, cleanZone, cleanTitle, pushFlag, hint)
-    else
-        token = string.format("%d^%s^%s^%s^%s", e.id, progCode, cleanZone, cleanTitle, pushFlag)
-    end
+    local token = string.format("%d^%s^%s^%s^%s", e.id, progCode, cleanZone, cleanTitle, pushFlag)
     token = TruncateUtf8(token, 180)
     return token
 end
@@ -291,6 +287,7 @@ local hasSentFullQlog = false
 local lastSentTrackedSig = nil
 local lastSentActiveMap = {} -- [qid] = { prog, zone, title, pushable, hint }
 local lastSentTurnedInSig = nil
+local lastSentHintSig = nil
 local qsyncStaging = {}      -- [sender] = { seq, total, map, count }
 local qlogStaging = {}       -- [sender] = { seq, total, map, count }
 
@@ -359,7 +356,9 @@ local function ResetPartnerSyncState()
     wipe(ns.partnerQuests)
     wipe(ns.partnerActiveQuests)
     wipe(ns.partnerTurnedInQuests)
+    wipe(ns.partnerQuestHints)
     lastSentTurnedInSig = nil
+    lastSentHintSig = nil
     ns.partnerPetPct = nil
     ns.partnerHasPet = nil
     if ns.partnerGearScores then wipe(ns.partnerGearScores) end
@@ -494,6 +493,7 @@ function ns:SendActiveQuestLogSync(forceFull)
         end
 
         if #changed == 0 and #removed == 0 then
+            self:SendQuestHintSync(false)
             return
         end
 
@@ -522,6 +522,7 @@ function ns:SendActiveQuestLogSync(forceFull)
                     EnqueueBulk("QLOG_DELTA", "QLOG_UPD", table.concat(batch, "|"))
                 end
             end
+            self:SendQuestHintSync(false)
             return
         end
     end
@@ -557,6 +558,55 @@ function ns:SendActiveQuestLogSync(forceFull)
         EnqueueBulk("QLOG_SNAP", "QLOG_DAT", seqPrefix .. table.concat(batch, "|"))
     end
     EnqueueBulk("QLOG_SNAP", "QLOG_END", seqPrefix .. tostring(total))
+    self:SendQuestHintSync(true)
+end
+
+local function ApplyPartnerQuestHints()
+    for qid, entry in pairs(ns.partnerActiveQuests or {}) do
+        if type(entry) == "table" then
+            entry.hint = ns.partnerQuestHints[qid] or entry.hint
+        end
+    end
+end
+
+function ns:SendQuestHintSync(force)
+    if not IsInGroup() or not self.ScanActiveQuestLogEntries then
+        return
+    end
+    local tokens = {}
+    for _, e in ipairs(self:ScanActiveQuestLogEntries()) do
+        local hint = TruncateUtf8(tostring(e.hint or ""):gsub("[\t\r\n|^]", " "), 24)
+        if hint ~= "" then
+            tokens[#tokens + 1] = tostring(e.id) .. "^" .. hint
+        end
+    end
+    table.sort(tokens)
+    local sig = table.concat(tokens, "|")
+    if not force and sig == lastSentHintSig then
+        return
+    end
+    lastSentHintSig = sig
+    ClearBulkByTags("QHINT")
+    if sig == "" then
+        EnqueueBulk("QHINT", "QHINT", "")
+        return
+    end
+    local first = true
+    local batch = {}
+    local curLen = 0
+    for _, tok in ipairs(tokens) do
+        if curLen + #tok + 1 > 180 and #batch > 0 then
+            EnqueueBulk("QHINT", first and "QHINT" or "QHINT_ADD", table.concat(batch, "|"))
+            first = false
+            wipe(batch)
+            curLen = 0
+        end
+        batch[#batch + 1] = tok
+        curLen = curLen + #tok + 1
+    end
+    if #batch > 0 then
+        EnqueueBulk("QHINT", first and "QHINT" or "QHINT_ADD", table.concat(batch, "|"))
+    end
 end
 
 -- 对端当前已接任务里，回告我已经交过的任意 questID（不限于副本追踪表）
@@ -783,22 +833,23 @@ local function ApplyQlogBatchItems(targetMap, rawItems)
         return addedNew
     end
     for item in rawItems:gmatch("([^|]+)") do
-        local qStr, progCode, zone, title, pushFlag, hint = strsplit("^", item, 6)
+        local qStr, progCode, zone, title, pushFlag = strsplit("^", item, 5)
         local qid = tonumber(qStr)
         if qid and title then
             if not targetMap[qid] then
                 addedNew = addedNew + 1
             end
             local decodedProg = DecodeProg(progCode)
-            local cleanHint = (hint and hint ~= "") and hint or nil
+            -- 兼容误把 hint 拼进第 5 段的旧试验包：只要以 N 开头即视为不可共享
+            local unshareable = type(pushFlag) == "string" and pushFlag:sub(1, 1) == "N"
             targetMap[qid] = {
                 id = qid,
                 prog = decodedProg,
                 ready = (decodedProg == "可交!"),
                 zone = (zone and zone ~= "") and zone or "任务",
                 title = title,
-                pushable = (pushFlag ~= "N"),
-                hint = cleanHint,
+                pushable = not unshareable,
+                hint = ns.partnerQuestHints and ns.partnerQuestHints[qid] or nil,
             }
         end
     end
@@ -941,6 +992,7 @@ local function HandleIncoming(prefix, msg, _, sender)
             if isPrimaryPartner then
                 if tot and st.count == tot then
                     ns.partnerActiveQuests = st.map
+                    ApplyPartnerQuestHints()
                     ns.lastPartnerQuestSyncAt = GetTime()
                     ns:SendTurnedInQuestAck(true)
                     NotifyQuestViewsChanged()
@@ -952,12 +1004,30 @@ local function HandleIncoming(prefix, msg, _, sender)
     elseif msgType == "QLOG_UPD" then
         if isPrimaryPartner then
             ApplyQlogBatchItems(ns.partnerActiveQuests, body)
+            ApplyPartnerQuestHints()
             if not ns.lastPartnerQuestSyncAt then
                 ScheduleSelfHealAsk()
             else
                 ns.lastPartnerQuestSyncAt = GetTime()
             end
             ns:SendTurnedInQuestAck(false)
+            NotifyQuestViewsChanged()
+        end
+    elseif msgType == "QHINT" or msgType == "QHINT_ADD" then
+        if isPrimaryPartner then
+            if msgType == "QHINT" then
+                wipe(ns.partnerQuestHints)
+            end
+            if body and body ~= "" then
+                for item in body:gmatch("([^|]+)") do
+                    local qStr, hint = strsplit("^", item, 2)
+                    local qid = tonumber(qStr)
+                    if qid and hint and hint ~= "" then
+                        ns.partnerQuestHints[qid] = hint
+                    end
+                end
+            end
+            ApplyPartnerQuestHints()
             NotifyQuestViewsChanged()
         end
     elseif msgType == "QDONE" then
@@ -977,6 +1047,7 @@ local function HandleIncoming(prefix, msg, _, sender)
                     local qid = tonumber(qStr)
                     if qid then
                         ns.partnerActiveQuests[qid] = nil
+                        ns.partnerQuestHints[qid] = nil
                     end
                 end
             end

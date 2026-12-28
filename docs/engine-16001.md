@@ -37,7 +37,8 @@
    * `1.60.1` **没有** `ERR_QUEST_PUSH_NOT_ELIGIBLE_S`。对方不满足条件走 `ERR_QUEST_PUSH_INVALID_S`（zhCN：`无法与%s共享任务`）；任务本身不可共享走 `ERR_QUEST_PUSH_NOT_ALLOWED_S`（zhCN：`无法共享该任务`）。
    * 共享结果会出现在 `UI_INFO_MESSAGE`、`UI_ERROR_MESSAGE`、`CHAT_MSG_SYSTEM`。`16001` 的 `UI_*_MESSAGE` 可能是 `(message)` 或 `(errorType, message)`，匹配时以全局格式串为准，避免把失败误报成已推送。
 9. **同名任务链与已交标记**
-   * 经典旧世大量任务链复用同一标题、不同 `questID`（如希尔斯布莱德之战 `527/528/529/532/539/541`）。比对集合里标题撞车时，用 `#questID` + `C_QuestLog.GetQuestObjectives` 第一条 `text`（去掉 `0/6` 进度尾巴）区分阶段；目标短词随 `QLOG_*` 第 6 段同步。
+   * 经典旧世大量任务链复用同一标题、不同 `questID`（如希尔斯布莱德之战 `527/528/529/532/539/541`）。比对集合里标题撞车时，用 `#questID` + `C_QuestLog.GetQuestObjectives` 第一条 `text`（去掉 `0/6` 进度尾巴）区分阶段；目标短词走独立 `QHINT` 报文，避免改写 `QLOG_*` 第 5 段 `P|N` 导致旧端把不可共享任务误判为可共享。
+   * Lua 模式按字节匹配，全角冒号 `：` 不能写进 `[]` 字符类，否则会拆开 UTF-8 字节；去掉目标进度尾巴时要对 ASCII `:` 与全角 `：` 分别做整字面量匹配。
    * 任务已交后会离开日志，`IsOnQuest` 为假，但 `C_QuestLog.IsQuestFlaggedCompleted(questID)` 仍为真。对队友当前任意已接 `questID` 都要查该标记（先 `ns.IsSecret`），显示 `已交` 而非 `未接`；并用 `QDONE` 把结果回告队友。`QSYNC` 只覆盖副本/挑战追踪表，不能代替野外任务链的已交回告。
 
 ## 3. UI 布局与模板实测经验
