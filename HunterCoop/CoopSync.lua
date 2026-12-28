@@ -12,9 +12,12 @@ local _, ns = ...
 --   QASK              : ""                                   请求对端重传完整任务快照(丢包自愈/手动对账)
 --   GEAR / GEAR_ADD   : "<slot>:<score>:<dps>,..."           全身槽位猎人属性评分摘要分片
 --   QSYNC_BGN/DAT/END : "<seq>;<total>" / "<seq>;<id>:<C|R|A|M>,..." 收录副本/挑战任务原子事务同步
---   QLOG_BGN/DAT/END  : "<seq>;<total>" / "<seq>;<qid>^<prog>^<zone>^<title>^<P|N>|..." 全量任务日志三段原子事务
+--   QLOG_BGN/DAT/END  : "<seq>;<total>" / "<seq>;<qid>^<prog>^<zone>^<title>^<P|N>^<hint>|..." 全量任务日志三段原子事务
 --                      第5段 P=可共享 / N=不可共享（C_QuestLog.IsPushableQuest）；旧端缺省该段时按可共享兼容
---   QLOG_UPD / DEL    : "<qid>^<prog>^<zone>^<title>^<P|N>|..." / "<qid>,..." 日常任务进度单包增量更新/移除
+--                      第6段 hint 为第一条目标短关键词（同名多阶段任务区分用，可缺省；TruncateUtf8 <=24 字节）
+--   QLOG_UPD / DEL    : "<qid>^<prog>^<zone>^<title>^<P|N>^<hint>|..." / "<qid>,..." 日常任务进度单包增量更新/移除
+--   QDONE / QDONE_ADD : "<qid>,..."  回告：对端当前已接任务中，我已 IsQuestFlaggedCompleted 的任意 questID
+--                      首包 QDONE 整表替换，超长时后续 QDONE_ADD 追加；空 QDONE 表示我对对端当前任务均未交过
 --   QNEW              : "<qid>;<mapID>;<x>;<y>;<title>"      新接任务广播(接收端延迟2.5s判定防漏接)
 --   PETHP             : "<hasPet>;<isDead>;<pct>"            宠物实时存活与血量百分比(节流覆盖发送)
 --   FD / TRAP / CTRL  : 假死卸仇 / 陷阱倒计时 / 蛛网震荡控场联动(高优即时通道)
@@ -71,7 +74,8 @@ ns.partnerName = nil
 ns.partnerRole = nil
 ns.partnerVer = nil
 ns.partnerQuests = {}       -- [questID] = "completed" | "ready" | "active" | "missing"
-ns.partnerActiveQuests = {} -- [questID] = { id, title, prog, zone }
+ns.partnerActiveQuests = {} -- [questID] = { id, title, prog, zone, hint }
+ns.partnerTurnedInQuests = {} -- [questID] = true  队友已交、且出现在我当前任务日志中的任意 questID
 ns.lastPartnerQuestSyncAt = nil
 ns.partnerTrapEnd = 0
 ns.myTrapEnd = 0
@@ -259,7 +263,13 @@ local function FormatQlogToken(e)
     local cleanTitle = TruncateUtf8(tostring(e.title or "任务"):gsub("[\t\r\n|^]", " "), 96)
     local progCode = TruncateUtf8(EncodeProg(e.prog), 24)
     local pushFlag = (e.pushable == false) and "N" or "P"
-    local token = string.format("%d^%s^%s^%s^%s", e.id, progCode, cleanZone, cleanTitle, pushFlag)
+    local hint = TruncateUtf8(tostring(e.hint or ""):gsub("[\t\r\n|^]", " "), 24)
+    local token
+    if hint ~= "" then
+        token = string.format("%d^%s^%s^%s^%s^%s", e.id, progCode, cleanZone, cleanTitle, pushFlag, hint)
+    else
+        token = string.format("%d^%s^%s^%s^%s", e.id, progCode, cleanZone, cleanTitle, pushFlag)
+    end
     token = TruncateUtf8(token, 180)
     return token
 end
@@ -279,7 +289,8 @@ local myQsyncSeq = 0
 local myQlogSeq = 0
 local hasSentFullQlog = false
 local lastSentTrackedSig = nil
-local lastSentActiveMap = {} -- [qid] = { prog, zone, title, pushable }
+local lastSentActiveMap = {} -- [qid] = { prog, zone, title, pushable, hint }
+local lastSentTurnedInSig = nil
 local qsyncStaging = {}      -- [sender] = { seq, total, map, count }
 local qlogStaging = {}       -- [sender] = { seq, total, map, count }
 
@@ -347,6 +358,8 @@ local function ResetPartnerSyncState()
     wipe(bulkQueue)
     wipe(ns.partnerQuests)
     wipe(ns.partnerActiveQuests)
+    wipe(ns.partnerTurnedInQuests)
+    lastSentTurnedInSig = nil
     ns.partnerPetPct = nil
     ns.partnerHasPet = nil
     if ns.partnerGearScores then wipe(ns.partnerGearScores) end
@@ -470,7 +483,7 @@ function ns:SendActiveQuestLogSync(forceFull)
         for _, e in ipairs(entries) do
             curMap[e.id] = e
             local prev = lastSentActiveMap[e.id]
-            if not prev or prev.prog ~= e.prog or prev.title ~= e.title or prev.zone ~= e.zone or prev.pushable ~= e.pushable then
+            if not prev or prev.prog ~= e.prog or prev.title ~= e.title or prev.zone ~= e.zone or prev.pushable ~= e.pushable or prev.hint ~= e.hint then
                 changed[#changed + 1] = e
             end
         end
@@ -487,7 +500,7 @@ function ns:SendActiveQuestLogSync(forceFull)
         if #changed <= 4 and #removed <= 15 then
             wipe(lastSentActiveMap)
             for qid, e in pairs(curMap) do
-                lastSentActiveMap[qid] = { prog = e.prog, title = e.title, zone = e.zone, pushable = e.pushable }
+                lastSentActiveMap[qid] = { prog = e.prog, title = e.title, zone = e.zone, pushable = e.pushable, hint = e.hint }
             end
             if #removed > 0 then
                 EnqueueBulk("QLOG_DELTA", "QLOG_DEL", table.concat(removed, ","))
@@ -517,7 +530,7 @@ function ns:SendActiveQuestLogSync(forceFull)
     hasSentFullQlog = true
     wipe(lastSentActiveMap)
     for _, e in ipairs(entries) do
-        lastSentActiveMap[e.id] = { prog = e.prog, title = e.title, zone = e.zone, pushable = e.pushable }
+        lastSentActiveMap[e.id] = { prog = e.prog, title = e.title, zone = e.zone, pushable = e.pushable, hint = e.hint }
     end
 
     myQlogSeq = myQlogSeq + 1
@@ -544,6 +557,76 @@ function ns:SendActiveQuestLogSync(forceFull)
         EnqueueBulk("QLOG_SNAP", "QLOG_DAT", seqPrefix .. table.concat(batch, "|"))
     end
     EnqueueBulk("QLOG_SNAP", "QLOG_END", seqPrefix .. tostring(total))
+end
+
+-- 对端当前已接任务里，回告我已经交过的任意 questID（不限于副本追踪表）
+function ns:SendTurnedInQuestAck(force)
+    if not IsInGroup() then
+        return
+    end
+    local ids = {}
+    for qid, _ in pairs(self.partnerActiveQuests or {}) do
+        local numId = tonumber(qid)
+        if numId then
+            local done = false
+            if self.IsLocalQuestCompleted then
+                done = self:IsLocalQuestCompleted(numId)
+            elseif C_QuestLog and C_QuestLog.IsQuestFlaggedCompleted then
+                local ok, flagged = pcall(C_QuestLog.IsQuestFlaggedCompleted, numId)
+                done = ok and flagged ~= nil and not ns.IsSecret(flagged) and flagged == true
+            end
+            if done then
+                ids[#ids + 1] = numId
+            end
+        end
+    end
+    table.sort(ids)
+    local tokens = {}
+    for _, qid in ipairs(ids) do
+        tokens[#tokens + 1] = tostring(qid)
+    end
+    local sig = table.concat(tokens, ",")
+    if not force and sig == lastSentTurnedInSig then
+        return
+    end
+    lastSentTurnedInSig = sig
+
+    ClearBulkByTags("QDONE")
+    if sig == "" then
+        EnqueueBulk("QDONE", "QDONE", "")
+        return
+    end
+
+    local first = true
+    local batch = {}
+    local curLen = 0
+    for _, tok in ipairs(tokens) do
+        if curLen + #tok + 1 > 180 and #batch > 0 then
+            EnqueueBulk("QDONE", first and "QDONE" or "QDONE_ADD", table.concat(batch, ","))
+            first = false
+            wipe(batch)
+            curLen = 0
+        end
+        batch[#batch + 1] = tok
+        curLen = curLen + #tok + 1
+    end
+    if #batch > 0 then
+        EnqueueBulk("QDONE", first and "QDONE" or "QDONE_ADD", table.concat(batch, ","))
+    end
+end
+
+local function ApplyTurnedInQuestIDs(body, append)
+    if not append then
+        wipe(ns.partnerTurnedInQuests)
+    end
+    if body and body ~= "" then
+        for qStr in body:gmatch("([^,]+)") do
+            local qid = tonumber(qStr)
+            if qid then
+                ns.partnerTurnedInQuests[qid] = true
+            end
+        end
+    end
 end
 
 local lastPetSyncTime = 0
@@ -593,6 +676,7 @@ function ns:SendFullCoopSync()
     EnqueueBulk("HELLO", "HELLO", ADDON_VER .. ";" .. role)
     self:SendQuestDigestChunks(true)
     self:SendActiveQuestLogSync(true)
+    self:SendTurnedInQuestAck(true)
     self:SendGearSync()
     self:SendMyPetState(true)
 end
@@ -641,6 +725,7 @@ function ns:TriggerManualQuestSync()
     end
     self:SendQuestDigestChunks(true)
     self:SendActiveQuestLogSync(true)
+    self:SendTurnedInQuestAck(true)
     lastQaskSentAt = now
     ClearBulkByTags("QASK")
     EnqueueBulk("QASK", "QASK", "")
@@ -698,13 +783,14 @@ local function ApplyQlogBatchItems(targetMap, rawItems)
         return addedNew
     end
     for item in rawItems:gmatch("([^|]+)") do
-        local qStr, progCode, zone, title, pushFlag = strsplit("^", item, 5)
+        local qStr, progCode, zone, title, pushFlag, hint = strsplit("^", item, 6)
         local qid = tonumber(qStr)
         if qid and title then
             if not targetMap[qid] then
                 addedNew = addedNew + 1
             end
             local decodedProg = DecodeProg(progCode)
+            local cleanHint = (hint and hint ~= "") and hint or nil
             targetMap[qid] = {
                 id = qid,
                 prog = decodedProg,
@@ -712,6 +798,7 @@ local function ApplyQlogBatchItems(targetMap, rawItems)
                 zone = (zone and zone ~= "") and zone or "任务",
                 title = title,
                 pushable = (pushFlag ~= "N"),
+                hint = cleanHint,
             }
         end
     end
@@ -743,6 +830,7 @@ local function HandleIncoming(prefix, msg, _, sender)
             EnqueueBulk("ACK", "ACK", ADDON_VER .. ";" .. ns:GetMyRole())
             ns:SendQuestDigestChunks(true)
             ns:SendActiveQuestLogSync(true)
+            ns:SendTurnedInQuestAck(true)
             ns:SendGearSync()
             ns:SendMyPetState(true)
             if _G.WowfHunterSuite and _G.WowfHunterSuite.RefreshPeerStatusBanner then _G.WowfHunterSuite:RefreshPeerStatusBanner() end
@@ -763,6 +851,7 @@ local function HandleIncoming(prefix, msg, _, sender)
                 lastQaskHandledAt = now
                 ns:SendQuestDigestChunks(true)
                 ns:SendActiveQuestLogSync(true)
+                ns:SendTurnedInQuestAck(true)
             end
         end
     elseif msgType == "GEAR" or msgType == "GEAR_ADD" then
@@ -853,6 +942,7 @@ local function HandleIncoming(prefix, msg, _, sender)
                 if tot and st.count == tot then
                     ns.partnerActiveQuests = st.map
                     ns.lastPartnerQuestSyncAt = GetTime()
+                    ns:SendTurnedInQuestAck(true)
                     NotifyQuestViewsChanged()
                 else
                     ScheduleSelfHealAsk()
@@ -867,6 +957,17 @@ local function HandleIncoming(prefix, msg, _, sender)
             else
                 ns.lastPartnerQuestSyncAt = GetTime()
             end
+            ns:SendTurnedInQuestAck(false)
+            NotifyQuestViewsChanged()
+        end
+    elseif msgType == "QDONE" then
+        if isPrimaryPartner then
+            ApplyTurnedInQuestIDs(body, false)
+            NotifyQuestViewsChanged()
+        end
+    elseif msgType == "QDONE_ADD" then
+        if isPrimaryPartner then
+            ApplyTurnedInQuestIDs(body, true)
             NotifyQuestViewsChanged()
         end
     elseif msgType == "QLOG_DEL" then
@@ -884,6 +985,7 @@ local function HandleIncoming(prefix, msg, _, sender)
             else
                 ns.lastPartnerQuestSyncAt = GetTime()
             end
+            ns:SendTurnedInQuestAck(false)
             NotifyQuestViewsChanged()
         end
     elseif msgType == "QNEW" then
@@ -1154,6 +1256,7 @@ syncFrame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4, arg5)
                 if IsInGroup() then
                     ns:SendQuestDigestChunks(false)
                     ns:SendActiveQuestLogSync(false)
+                    ns:SendTurnedInQuestAck(false)
                 end
                 NotifyQuestViewsChanged()
             end)
