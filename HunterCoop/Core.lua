@@ -255,6 +255,8 @@ function ns:BuildQuestLogEntry(qid, rawTitle, zoneHeader, fallbackIsDungeon)
         end
     end
 
+    local hint = self:GetQuestObjectiveHint(qid)
+
     local zone = (zoneHeader and not ns.IsSecret(zoneHeader) and zoneHeader ~= "") and zoneHeader
         or (self.DUNGEON_QUEST_MAP and self.DUNGEON_QUEST_MAP[qid])
         or "任务"
@@ -291,6 +293,7 @@ function ns:BuildQuestLogEntry(qid, rawTitle, zoneHeader, fallbackIsDungeon)
         ready = isComp,
         isDungeon = isDungeonQ,
         pushable = isPushable,
+        hint = hint,
     }
 end
 
@@ -447,6 +450,60 @@ function ns:GetRoleLabel(roleKey, withIcon)
     return (withIcon ~= false and (ns.ICONS.BEAR .. " ") or "") .. "主坦控场位"
 end
 
+local function TruncateUtf8Local(text, maxBytes)
+    local s = tostring(text or "")
+    if #s <= maxBytes then
+        return s
+    end
+    local cut = math.max(0, maxBytes)
+    while cut > 0 do
+        local nextByte = s:byte(cut + 1)
+        if not nextByte or nextByte < 128 or nextByte >= 192 then
+            break
+        end
+        cut = cut - 1
+    end
+    return s:sub(1, cut)
+end
+
+-- 取任务第一条目标的短关键词，供同名多阶段任务区分（如「希尔斯布莱德之战」）
+function ns:GetQuestObjectiveHint(questID)
+    if not questID or not (C_QuestLog and C_QuestLog.GetQuestObjectives) then
+        return nil
+    end
+    local ok, objs = pcall(C_QuestLog.GetQuestObjectives, questID)
+    if not ok or type(objs) ~= "table" or ns.IsSecret(objs) then
+        return nil
+    end
+    local first = objs[1]
+    if type(first) ~= "table" or ns.IsSecret(first) then
+        return nil
+    end
+    local text = first.text
+    if type(text) ~= "string" or ns.IsSecret(text) or text == "" then
+        return nil
+    end
+    text = text:gsub("%s*[:：]%s*%d+/%d+%s*$", "")
+    text = text:gsub("%s+%d+/%d+%s*$", "")
+    text = strtrim and strtrim(text) or text:gsub("^%s+", ""):gsub("%s+$", "")
+    if text == "" then
+        return nil
+    end
+    return TruncateUtf8Local(text, 24)
+end
+
+function ns:FormatQuestDisplayTitle(title, questID, hint, duplicateTitle)
+    local base = tostring(title or "任务")
+    if not duplicateTitle then
+        return base
+    end
+    local tag = "#" .. tostring(questID or "?")
+    if hint and hint ~= "" and not ns.IsSecret(hint) then
+        return base .. "  " .. tag .. " " .. tostring(hint)
+    end
+    return base .. "  " .. tag
+end
+
 function ns:GetRoleTexture(roleKey)
     local r = roleKey or self:GetMyRole()
     if r == "sniper" then
@@ -462,7 +519,7 @@ function ns:GetLocalQuestState(questID)
     end
     if C_QuestLog and C_QuestLog.IsQuestFlaggedCompleted then
         local ok, done = pcall(C_QuestLog.IsQuestFlaggedCompleted, questID)
-        if ok and done == true then
+        if ok and done ~= nil and not ns.IsSecret(done) and done == true then
             return "completed"
         end
     end
@@ -643,6 +700,9 @@ end
 function ns:IsPartnerQuestCompleted(questID)
     if not questID then
         return false
+    end
+    if self.partnerTurnedInQuests and self.partnerTurnedInQuests[questID] then
+        return true
     end
     local st = self.partnerQuests and self.partnerQuests[questID]
     return st == "completed"

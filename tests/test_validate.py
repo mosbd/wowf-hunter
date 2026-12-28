@@ -284,6 +284,10 @@ class ProtocolGuardTests(unittest.TestCase):
             _on_event(nil, "CHAT_MSG_ADDON", "HunterCoop", "1\\tQLOG_BGN\\t2;2", "PARTY", "郝漂亮")
             _on_event(nil, "CHAT_MSG_ADDON", "HunterCoop", "1\\tQLOG_DAT\\t2;2001^A^贫瘠之地^十字路口|2002^R^怒焰裂谷^试探敌人", "PARTY", "郝漂亮")
             _on_event(nil, "CHAT_MSG_ADDON", "HunterCoop", "1\\tQLOG_END\\t2;2", "PARTY", "郝漂亮")
+            while #timers > 0 do
+                local fn = table.remove(timers, 1)
+                fn()
+            end
             """
         )
         self.assertIsNone(lua.eval("ns.partnerActiveQuests[1001]"))

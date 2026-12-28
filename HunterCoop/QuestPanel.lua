@@ -110,6 +110,10 @@ local function AnalyzeUnionQuests()
         end
         local zone = (me and me.zone) or (pe and pe.zone) or "其他任务"
         local title = (me and me.title) or (pe and pe.title) or ("任务#" .. tostring(qid))
+        local hint = (me and me.hint) or (pe and pe.hint) or nil
+        if (not hint or hint == "") and ns.GetQuestObjectiveHint then
+            hint = ns:GetQuestObjectiveHint(qid)
+        end
         local pReady = pe and (pe.ready or pe.prog == "可交!") or false
         local mReady = me and (me.ready or me.prog == "可交!") or false
 
@@ -137,6 +141,8 @@ local function AnalyzeUnionQuests()
             kind = "livequest",
             qid = qid,
             title = title,
+            hint = hint,
+            displayTitle = title,
             zone = zone,
             myEntry = me,
             pEntry = pe,
@@ -176,6 +182,22 @@ local function AnalyzeUnionQuests()
         end
         if isDungeon then
             dungeonItems[#dungeonItems + 1] = item
+        end
+    end
+
+    local titleCount = {}
+    for _, item in ipairs(allItems) do
+        titleCount[item.title] = (titleCount[item.title] or 0) + 1
+    end
+    for _, item in ipairs(allItems) do
+        local duplicate = (titleCount[item.title] or 0) > 1
+        item.duplicateTitle = duplicate
+        if ns.FormatQuestDisplayTitle then
+            item.displayTitle = ns:FormatQuestDisplayTitle(item.title, item.qid, item.hint, duplicate)
+        elseif duplicate then
+            item.displayTitle = tostring(item.title) .. "  #" .. tostring(item.qid)
+        else
+            item.displayTitle = item.title
         end
     end
 
@@ -600,12 +622,18 @@ function ns:RefreshQuestPanel()
                 if not d or d.kind == "group_hdr" then return end
                 GameTooltip:SetOwner(rSelf, "ANCHOR_RIGHT")
                 if d.kind == "livequest" then
-                    GameTooltip:AddLine("|cffffd100" .. tostring(d.title) .. "|r")
+                    GameTooltip:AddLine("|cffffd100" .. tostring(d.displayTitle or d.title) .. "|r")
+                    GameTooltip:AddLine("任务编号：#" .. tostring(d.qid or "?"), 0.85, 0.88, 0.94)
+                    if d.hint and d.hint ~= "" then
+                        GameTooltip:AddLine("目标：" .. tostring(d.hint), 0.78, 0.90, 1.0, true)
+                    end
                     GameTooltip:AddLine("所属区域：" .. tostring(d.zone or "任务"), 0.85, 0.88, 0.94)
                     if d.unshareable then
                         GameTooltip:AddLine("[不可共享] 需各自找 NPC 接取", 0.72, 0.72, 0.76, true)
+                    elseif d.myDone then
+                        GameTooltip:AddLine("你已交过此阶段", 0.45, 0.95, 0.62)
                     elseif d.partnerDone then
-                        GameTooltip:AddLine("对方已完成", 0.72, 0.72, 0.76)
+                        GameTooltip:AddLine("对方已交过此阶段", 0.45, 0.95, 0.62)
                     elseif d.shareFail and d.shareFail.reason then
                         GameTooltip:AddLine(tostring(d.shareFail.reason), 0.95, 0.72, 0.35)
                     end
@@ -642,7 +670,7 @@ function ns:RefreshQuestPanel()
                         end
                         return
                     end
-                    if d.unshareable or d.ignored or d.partnerDone then
+                    if d.unshareable or d.ignored or d.partnerDone or d.myDone then
                         if (not d.myEntry) and ns.lastMissedQuest and ns.lastMissedQuest.qid == d.qid then
                             ns:NavigateToMissedQuest()
                         end
@@ -740,19 +768,19 @@ function ns:RefreshQuestPanel()
                 extraTag = "|cff8e8e96[不可共享]|r "
                 titleColor = "|cff9a9aa4"
             elseif item.partnerDone then
-                extraTag = "|cff8e8e96[对方已完成]|r "
+                extraTag = "|cff8e8e96[对方已交]|r "
                 titleColor = "|cff9a9aa4"
             elseif item.shareFail and item.shareFail.reason then
                 extraTag = "|cffc8a060[" .. tostring(item.shareFail.reason) .. "]|r "
             end
-            row.line1Left:SetText(string.format("%s%s%s%s%s|r", dTag, zTag, extraTag, titleColor, item.title or "任务"))
+            row.line1Left:SetText(string.format("%s%s%s%s%s|r", dTag, zTag, extraTag, titleColor, item.displayTitle or item.title or "任务"))
             if item.myDone then
-                row.myCol:SetText(string.format("%s 我:|cff5ce67e已完成|r", ns.ICONS.READY))
+                row.myCol:SetText(string.format("%s 我:|cff5ce67e已交|r", ns.ICONS.READY))
             else
                 row.myCol:SetText(FormatLiveProgPill("我", item.myEntry, true))
             end
             if item.partnerDone then
-                row.pCol:SetText(string.format("%s %s:|cff5ce67e已完成|r", ns.ICONS.READY, pLabel))
+                row.pCol:SetText(string.format("%s %s:|cff5ce67e已交|r", ns.ICONS.READY, pLabel))
             else
                 row.pCol:SetText(FormatLiveProgPill(pLabel, item.pEntry, self.partnerName ~= nil))
             end

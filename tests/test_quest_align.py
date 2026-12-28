@@ -46,6 +46,18 @@ C_QuestLog = {
     IsComplete = function() return false end,
     IsPushableQuest = function(qid) return pushable_ids[qid] ~= false end,
     GetTitleForQuestID = function(qid) return "任务" .. tostring(qid) end,
+    GetQuestObjectives = function(qid)
+        local hints = {
+            [527] = "希尔斯布莱德农民: 0/6",
+            [528] = "希尔斯布莱德议员: 0/6",
+            [529] = "铁箱: 0/1",
+        }
+        local text = hints[qid]
+        if not text then
+            return {}
+        end
+        return { { text = text, numFulfilled = 0, numRequired = 1 } }
+    end,
 }
 ERR_QUEST_PUSH_SUCCESS_S = "已与%s共享任务"
 ERR_QUEST_PUSH_INVALID_S = "无法与%s共享任务"
@@ -276,6 +288,205 @@ class QuestLogPushFlagProtocolTests(unittest.TestCase):
             """
         )
         self.assertTrue(lua.eval("ns.partnerActiveQuests[1001].pushable"))
+
+
+class DuplicateTitleAndTurnInTests(unittest.TestCase):
+    def test_duplicate_titles_get_questid_and_hint_unique_titles_stay_clean(self):
+        lua, ns = _load_core()
+        ns = _load_quest_panel(lua)
+        lua.execute(
+            """
+            ns.partnerName = "郝漂亮"
+            ns.partnerActiveQuests = {
+                [527] = { id = 527, title = "希尔斯布莱德之战", prog = "0/1 1/5", zone = "希尔斯布莱德丘陵", pushable = true, hint = "希尔斯布莱德农民" },
+            }
+            ns.ScanActiveQuestLogEntries = function()
+                return {
+                    { id = 528, title = "希尔斯布莱德之战", prog = "可交!", zone = "希尔斯布莱德丘陵", pushable = true, hint = "希尔斯布莱德议员", ready = true },
+                    { id = 5722, title = "寻找背包", prog = "进行中", zone = "怒焰裂谷", pushable = true },
+                }
+            end
+            onquest_ids[528] = true
+            onquest_ids[5722] = true
+            """
+        )
+        analysis = ns.AnalyzeUnionQuests()
+        by_id = {int(item.qid): item for item in analysis.allItems.values()}
+        self.assertTrue(by_id[527].duplicateTitle)
+        self.assertTrue(by_id[528].duplicateTitle)
+        self.assertFalse(by_id[5722].duplicateTitle)
+        self.assertIn("#527", by_id[527].displayTitle)
+        self.assertIn("希尔斯布莱德农民", by_id[527].displayTitle)
+        self.assertIn("#528", by_id[528].displayTitle)
+        self.assertIn("希尔斯布莱德议员", by_id[528].displayTitle)
+        self.assertEqual(by_id[5722].displayTitle, "寻找背包")
+        self.assertEqual(by_id[5722].title, "寻找背包")
+
+    def test_local_turned_in_partner_stage_is_yijiao_and_not_missed(self):
+        lua, ns = _load_core()
+        ns = _load_quest_panel(lua)
+        lua.execute(
+            """
+            ns.partnerName = "郝漂亮"
+            ns.partnerActiveQuests = {
+                [527] = { id = 527, title = "希尔斯布莱德之战", prog = "0/1 1/5", zone = "希尔斯布莱德丘陵", pushable = true },
+                [528] = { id = 528, title = "希尔斯布莱德之战", prog = "进行中", zone = "希尔斯布莱德丘陵", pushable = true },
+            }
+            ns.ScanActiveQuestLogEntries = function()
+                return {
+                    { id = 528, title = "希尔斯布莱德之战", prog = "可交!", zone = "希尔斯布莱德丘陵", pushable = true, ready = true },
+                }
+            end
+            completed_ids[527] = true
+            onquest_ids[528] = true
+            """
+        )
+        analysis = ns.AnalyzeUnionQuests()
+        by_id = {int(item.qid): item for item in analysis.allItems.values()}
+        missed = {int(item.qid) for item in analysis.missedItems.values()}
+        pushable = {int(item.qid) for item in analysis.pushableMissed.values()}
+        self.assertTrue(by_id[527].myDone)
+        self.assertFalse(by_id[527].mismatch)
+        self.assertNotIn(527, missed)
+        self.assertNotIn(527, pushable)
+        self.assertEqual(ns.GetQuestMismatchCount(ns), 0)
+        self.assertFalse(ns.ShouldAlertMissedQuest(ns, 527))
+        self.assertTrue(by_id[527].duplicateTitle)
+        self.assertIn("#527", by_id[527].displayTitle)
+
+    def test_synced_partner_turned_in_marks_my_quest_and_blocks_push(self):
+        lua, ns = _load_core()
+        ns = _load_quest_panel(lua)
+        lua.execute(
+            """
+            ns.partnerName = "郝漂亮"
+            ns.partnerTurnedInQuests = { [528] = true }
+            ns.partnerActiveQuests = {}
+            ns.ScanActiveQuestLogEntries = function()
+                return {
+                    { id = 528, title = "希尔斯布莱德之战", prog = "进行中", zone = "希尔斯布莱德丘陵", pushable = true },
+                    { id = 529, title = "希尔斯布莱德之战", prog = "进行中", zone = "希尔斯布莱德丘陵", pushable = true },
+                }
+            end
+            onquest_ids[528] = true
+            onquest_ids[529] = true
+            """
+        )
+        analysis = ns.AnalyzeUnionQuests()
+        by_id = {int(item.qid): item for item in analysis.allItems.values()}
+        missed = {int(item.qid) for item in analysis.missedItems.values()}
+        pushable = {int(item.qid) for item in analysis.pushableMissed.values()}
+        self.assertTrue(by_id[528].partnerDone)
+        self.assertFalse(by_id[528].mismatch)
+        self.assertNotIn(528, missed)
+        self.assertNotIn(528, pushable)
+        self.assertIn(529, missed)
+        self.assertIn(529, pushable)
+        self.assertEqual(ns.GetQuestMismatchCount(ns), 1)
+
+    def test_qdone_roundtrip_reports_arbitrary_completed_partner_quests(self):
+        lua = LuaRuntime(unpack_returned_tuples=True)
+        lua.execute(
+            r"""
+            sent_packets = {}
+            timers = {}
+            Enum = { SendAddonMessageResult = { Success = 0, AddonMessageThrottle = 3 } }
+            C_Timer = { After = function(_, fn) timers[#timers + 1] = fn end }
+            C_ChatInfo = {
+                RegisterAddonMessagePrefix = function() end,
+                SendAddonMessage = function(_, pkt)
+                    sent_packets[#sent_packets + 1] = pkt
+                    return 0
+                end,
+            }
+            IsInGroup = function() return true end
+            IsInRaid = function() return false end
+            UnitExists = function(u) return u == "party1" end
+            UnitName = function(u) return u == "player" and "郝无聊" or "郝漂亮" end
+            GetTime = function() return 100 end
+            wipe = function(t) for k in pairs(t) do t[k] = nil end end
+            strsplit = function(sep, s, limit)
+                local out, start, count = {}, 1, 1
+                while true do
+                    if limit and count >= limit then
+                        out[#out + 1] = s:sub(start)
+                        break
+                    end
+                    local i, j = s:find(sep, start, true)
+                    if not i then
+                        out[#out + 1] = s:sub(start)
+                        break
+                    end
+                    out[#out + 1] = s:sub(start, i - 1)
+                    start = j + 1
+                    count = count + 1
+                end
+                return table.unpack(out)
+            end
+            strtrim = function(s) return (s:gsub("^%s+", ""):gsub("%s+$", "")) end
+            CreateFrame = function()
+                local f = { RegisterEvent = function() end }
+                function f:SetScript(_, fn) _G._on_event = fn end
+                return f
+            end
+            completed_ids = { [527] = true }
+            C_QuestLog = {
+                IsQuestFlaggedCompleted = function(qid) return completed_ids[qid] == true end,
+            }
+            ns = {
+                IsSecret = function() return false end,
+                IsUnknownName = function(n) return not n or n == "" end,
+                ShortPlayerName = function(n) return n and n:match("^([^-%s]+)") or nil end,
+                IsLocalQuestCompleted = function(_, qid) return completed_ids[qid] == true end,
+                ScanActiveQuestLogEntries = function()
+                    return {
+                        { id = 528, prog = "可交!", zone = "希尔斯布莱德丘陵", title = "希尔斯布莱德之战", pushable = true, hint = "希尔斯布莱德议员" },
+                    }
+                end,
+            }
+            """
+        )
+        loader = lua.eval("function(path, ns) assert(loadfile(path))(nil, ns) end")
+        loader(str(REPO_ROOT / "HunterCoop" / "CoopSync.lua"), lua.globals().ns)
+        lua.execute(
+            """
+            _on_event(nil, "CHAT_MSG_ADDON", "HunterCoop", "1\\tQLOG_BGN\\t3;1", "PARTY", "郝漂亮")
+            _on_event(nil, "CHAT_MSG_ADDON", "HunterCoop", "1\\tQLOG_DAT\\t3;527^A^希尔斯布莱德丘陵^希尔斯布莱德之战^P^希尔斯布莱德农民", "PARTY", "郝漂亮")
+            _on_event(nil, "CHAT_MSG_ADDON", "HunterCoop", "1\\tQLOG_END\\t3;1", "PARTY", "郝漂亮")
+            while #timers > 0 do
+                local fn = table.remove(timers, 1)
+                fn()
+            end
+            """
+        )
+        self.assertEqual(lua.eval("ns.partnerActiveQuests[527].hint"), "希尔斯布莱德农民")
+        sent = list(lua.eval("sent_packets").values())
+        self.assertTrue(any(pkt.startswith("1\tQDONE\t527") for pkt in sent), sent)
+
+        lua.execute(
+            """
+            _on_event(nil, "CHAT_MSG_ADDON", "HunterCoop", "1\\tQDONE\\t528", "PARTY", "郝漂亮")
+            """
+        )
+        self.assertTrue(lua.eval("ns.partnerTurnedInQuests[528]"))
+        lua.execute(
+            """
+            _on_event(nil, "CHAT_MSG_ADDON", "HunterCoop", "1\\tQDONE\\t", "PARTY", "郝漂亮")
+            """
+        )
+        self.assertIsNone(lua.eval("ns.partnerTurnedInQuests[528]"))
+
+    def test_objective_hint_strips_progress_and_unique_formatter_stays_clean(self):
+        lua, ns = _load_core()
+        self.assertEqual(ns.GetQuestObjectiveHint(ns, 527), "希尔斯布莱德农民")
+        self.assertEqual(
+            ns.FormatQuestDisplayTitle(ns, "希尔斯布莱德之战", 527, "希尔斯布莱德农民", True),
+            "希尔斯布莱德之战  #527 希尔斯布莱德农民",
+        )
+        self.assertEqual(
+            ns.FormatQuestDisplayTitle(ns, "寻找背包", 5722, "背包", False),
+            "寻找背包",
+        )
 
 
 if __name__ == "__main__":
