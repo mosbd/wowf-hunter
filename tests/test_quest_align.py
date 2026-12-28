@@ -161,6 +161,7 @@ class QuestIgnoreAndAlignTests(unittest.TestCase):
         lua.execute(
             """
             ns.partnerName = "郝漂亮"
+            ns.lastPartnerQuestSyncAt = 100
             ns.partnerQuests = { [3002] = "completed" }
             ns.partnerActiveQuests = {
                 [3001] = { id = 3001, title = "不可共享任务", prog = "进行中", zone = "贫瘠之地", pushable = false },
@@ -364,6 +365,7 @@ class DuplicateTitleAndTurnInTests(unittest.TestCase):
         lua.execute(
             """
             ns.partnerName = "郝漂亮"
+            ns.lastPartnerQuestSyncAt = 100
             ns.partnerActiveQuests = {
                 [527] = { id = 527, title = "希尔斯布莱德之战", prog = "0/1 1/5", zone = "希尔斯布莱德丘陵", pushable = true, hint = "希尔斯布莱德农民" },
             }
@@ -395,6 +397,7 @@ class DuplicateTitleAndTurnInTests(unittest.TestCase):
         lua.execute(
             """
             ns.partnerName = "郝漂亮"
+            ns.lastPartnerQuestSyncAt = 100
             ns.partnerActiveQuests = {
                 [527] = { id = 527, title = "希尔斯布莱德之战", prog = "0/1 1/5", zone = "希尔斯布莱德丘陵", pushable = true },
                 [528] = { id = 528, title = "希尔斯布莱德之战", prog = "进行中", zone = "希尔斯布莱德丘陵", pushable = true },
@@ -427,6 +430,7 @@ class DuplicateTitleAndTurnInTests(unittest.TestCase):
         lua.execute(
             """
             ns.partnerName = "郝漂亮"
+            ns.lastPartnerQuestSyncAt = 100
             ns.partnerTurnedInQuests = { [528] = true }
             ns.partnerActiveQuests = {}
             ns.ScanActiveQuestLogEntries = function()
@@ -823,6 +827,231 @@ class QuestLogSyncReliabilityTests(unittest.TestCase):
         joined = "\n".join(sent)
         self.assertIn("528^希尔斯布莱德议员", joined)
         self.assertNotIn("5722^背包", joined)
+
+
+def _load_sync_and_panel(lua_setup=""):
+    lua = LuaRuntime(unpack_returned_tuples=True)
+    lua.execute(CORE_STUBS)
+    lua.execute(SYNC_STUBS)
+    lua.execute(
+        """
+        ns = {
+            IsSecret = function() return false end,
+            IsUnknownName = function(n) return not n or n == "" end,
+            ShortPlayerName = function(n) return n and n:match("^([^-%s]+)") or nil end,
+            GetTrackedQuestIDs = function() return {} end,
+            GetLocalQuestState = function() return "missing" end,
+        }
+        """
+    )
+    loader = lua.eval("function(path, ns) assert(loadfile(path))(nil, ns) end")
+    loader(str(REPO_ROOT / "HunterCoop" / "Core.lua"), lua.globals().ns)
+    lua.execute("ns.db = HunterCoopDB")
+    loader(str(REPO_ROOT / "HunterCoop" / "CoopSync.lua"), lua.globals().ns)
+    loader(str(REPO_ROOT / "HunterCoop" / "QuestPanel.lua"), lua.globals().ns)
+    if lua_setup:
+        lua.execute(lua_setup)
+    return lua, lua.globals().ns
+
+
+class QuestSyncIndicatorTests(unittest.TestCase):
+    def test_get_quest_sync_status_covers_disconnected_pending_receiving_sending_and_idle(self):
+        lua = _load_sync(
+            """
+            ns.ScanActiveQuestLogEntries = function()
+                return {
+                    { id = 5722, prog = "进行中", zone = "怒焰裂谷", title = "寻找背包", pushable = true },
+                }
+            end
+            """
+        )
+        ns = lua.globals().ns
+
+        st = ns.GetQuestSyncStatus(ns)
+        self.assertFalse(st.connected)
+        self.assertFalse(st.synced)
+        self.assertFalse(st.receiving)
+        self.assertEqual(int(st.received), 0)
+        self.assertEqual(int(st.total), 0)
+        self.assertFalse(st.sending)
+
+        lua.execute('ns.partnerName = "郝漂亮"')
+        st = ns.GetQuestSyncStatus(ns)
+        self.assertTrue(st.connected)
+        self.assertFalse(st.synced)
+        self.assertFalse(st.receiving)
+        self.assertFalse(st.sending)
+
+        lua.execute(
+            """
+            _on_event(nil, "CHAT_MSG_ADDON", "HunterCoop", "1\\tQLOG_BGN\\t31;2", "PARTY", "郝漂亮")
+            _on_event(nil, "CHAT_MSG_ADDON", "HunterCoop", "1\\tQLOG_DAT\\t31;7001^A^贫瘠之地^十字路口^P", "PARTY", "郝漂亮")
+            """
+        )
+        st = ns.GetQuestSyncStatus(ns)
+        self.assertTrue(st.connected)
+        self.assertFalse(st.synced)
+        self.assertTrue(st.receiving)
+        self.assertEqual(int(st.received), 1)
+        self.assertEqual(int(st.total), 2)
+
+        lua.execute(
+            """
+            _on_event(nil, "CHAT_MSG_ADDON", "HunterCoop", "1\\tQLOG_DAT\\t31;7002^A^贫瘠之地^野猪人^P", "PARTY", "郝漂亮")
+            _on_event(nil, "CHAT_MSG_ADDON", "HunterCoop", "1\\tQLOG_END\\t31;2", "PARTY", "郝漂亮")
+            """
+        )
+        st = ns.GetQuestSyncStatus(ns)
+        self.assertTrue(st.synced)
+        self.assertFalse(st.receiving)
+        self.assertEqual(int(st.received), 0)
+        self.assertEqual(int(st.total), 0)
+
+        lua.execute("ns:SendActiveQuestLogSync(true)")
+        st = ns.GetQuestSyncStatus(ns)
+        self.assertTrue(st.sending)
+        self.assertTrue(st.synced)
+
+        lua.execute("fire_all_timers(200)")
+        st = ns.GetQuestSyncStatus(ns)
+        self.assertFalse(st.sending)
+        self.assertTrue(st.synced)
+        self.assertFalse(st.receiving)
+
+    def test_pre_first_sync_does_not_mark_partner_rows_as_missed(self):
+        lua, ns = _load_sync_and_panel(
+            """
+            ns.ScanActiveQuestLogEntries = function()
+                return {
+                    { id = 3006, title = "可推送漏接", prog = "进行中", zone = "贫瘠之地", pushable = true },
+                }
+            end
+            """
+        )
+        lua.execute(
+            """
+            onquest_ids[3006] = true
+            ns.partnerName = "郝漂亮"
+            ns.partnerActiveQuests = {}
+            """
+        )
+        analysis = ns.AnalyzeUnionQuests()
+        missed = {int(item.qid) for item in analysis.missedItems.values()}
+        diff = {int(item.qid) for item in analysis.diffItems.values()}
+        pushable = {int(item.qid) for item in analysis.pushableMissed.values()}
+        self.assertEqual(missed, set())
+        self.assertEqual(diff, set())
+        self.assertEqual(pushable, set())
+        self.assertEqual(ns.GetQuestMismatchCount(ns), 0)
+        pill = ns.FormatLiveProgPill("郝漂亮", None, True, True)
+        self.assertIn("同步中...", pill)
+        self.assertNotIn("未接", pill)
+        self.assertEqual(ns.FormatQuestSyncButtonLabel(), "同步中...")
+        self.assertEqual(ns.FormatMismatchEmptyText(), "正在同步队友任务日志，完成后会显示真实漏接与差异")
+        self.assertNotIn("100% 同步", ns.FormatMismatchEmptyText())
+
+        lua.execute(
+            """
+            _on_event(nil, "CHAT_MSG_ADDON", "HunterCoop", "1\\tQLOG_BGN\\t41;1", "PARTY", "郝漂亮")
+            _on_event(nil, "CHAT_MSG_ADDON", "HunterCoop", "1\\tQLOG_DAT\\t41;8001^A^贫瘠之地^队友任务^P", "PARTY", "郝漂亮")
+            """
+        )
+        st = ns.GetQuestSyncStatus(ns)
+        self.assertTrue(st.receiving)
+        self.assertEqual(ns.FormatQuestSyncButtonLabel(), "同步中(1/1)")
+        analysis = ns.AnalyzeUnionQuests()
+        self.assertEqual({int(item.qid) for item in analysis.missedItems.values()}, set())
+
+        lua.execute(
+            """
+            _on_event(nil, "CHAT_MSG_ADDON", "HunterCoop", "1\\tQLOG_END\\t41;1", "PARTY", "郝漂亮")
+            """
+        )
+        st = ns.GetQuestSyncStatus(ns)
+        self.assertTrue(st.synced)
+        self.assertFalse(st.receiving)
+        analysis = ns.AnalyzeUnionQuests()
+        missed = {int(item.qid) for item in analysis.missedItems.values()}
+        pushable = {int(item.qid) for item in analysis.pushableMissed.values()}
+        self.assertEqual(missed, {3006, 8001})
+        self.assertEqual(pushable, {3006})
+        self.assertEqual(ns.GetQuestMismatchCount(ns), 2)
+        pill = ns.FormatLiveProgPill("郝漂亮", None, True, False)
+        self.assertIn("未接", pill)
+        self.assertEqual(ns.FormatQuestSyncButtonLabel(), "刷新同步")
+        self.assertNotIn("正在同步", ns.FormatMismatchEmptyText())
+
+    def test_sync_button_label_tracks_receiving_sending_and_idle(self):
+        lua, ns = _load_sync_and_panel(
+            """
+            ns.ScanActiveQuestLogEntries = function()
+                return {
+                    { id = 5722, prog = "进行中", zone = "怒焰裂谷", title = "寻找背包", pushable = true },
+                }
+            end
+            """
+        )
+        self.assertEqual(ns.FormatQuestSyncButtonLabel(), "刷新同步")
+        self.assertEqual(ns.FormatMismatchEmptyText(), "尚未连接到队友（组队后自动实时核对漏接任务）")
+
+        lua.execute('ns.partnerName = "郝漂亮"')
+        self.assertEqual(ns.FormatQuestSyncButtonLabel(), "同步中...")
+        self.assertEqual(ns.FormatMismatchEmptyText(), "正在同步队友任务日志，完成后会显示真实漏接与差异")
+
+        lua.execute(
+            """
+            _on_event(nil, "CHAT_MSG_ADDON", "HunterCoop", "1\\tQLOG_BGN\\t51;46", "PARTY", "郝漂亮")
+            for i = 1, 37 do
+                local pkt = string.format("1\\tQLOG_DAT\\t51;%d^A^贫瘠之地^任务%d^P", 9000 + i, i)
+                _on_event(nil, "CHAT_MSG_ADDON", "HunterCoop", pkt, "PARTY", "郝漂亮")
+            end
+            """
+        )
+        self.assertEqual(ns.FormatQuestSyncButtonLabel(), "同步中(37/46)")
+
+        lua.execute(
+            """
+            for i = 38, 46 do
+                local pkt = string.format("1\\tQLOG_DAT\\t51;%d^A^贫瘠之地^任务%d^P", 9000 + i, i)
+                _on_event(nil, "CHAT_MSG_ADDON", "HunterCoop", pkt, "PARTY", "郝漂亮")
+            end
+            _on_event(nil, "CHAT_MSG_ADDON", "HunterCoop", "1\\tQLOG_END\\t51;46", "PARTY", "郝漂亮")
+            """
+        )
+        self.assertEqual(ns.FormatQuestSyncButtonLabel(), "刷新同步")
+        self.assertEqual(ns.FormatMismatchEmptyText(), "太棒了！你们两人的任务接取与完成状态 100% 同步！")
+
+        lua.execute("ns:TriggerManualQuestSync()")
+        self.assertEqual(ns.FormatQuestSyncButtonLabel(), "同步中...")
+        lua.execute("fire_all_timers(400)")
+        self.assertEqual(ns.FormatQuestSyncButtonLabel(), "刷新同步")
+
+    def test_qlog_timeout_clears_receiving_and_notifies_views(self):
+        lua = _load_sync()
+        lua.execute(
+            """
+            refresh_count = 0
+            ns.RefreshQuestPanel = function()
+                refresh_count = refresh_count + 1
+            end
+            ns.partnerName = "郝漂亮"
+            _on_event(nil, "CHAT_MSG_ADDON", "HunterCoop", "1\\tQLOG_BGN\\t61;4", "PARTY", "郝漂亮")
+            """
+        )
+        self.assertTrue(lua.eval("ns:GetQuestSyncStatus().receiving"))
+        self.assertGreaterEqual(lua.eval("refresh_count"), 1)
+
+        lua.execute(
+            """
+            for t = 101, 114 do
+                clock = t
+                fire_due_timers(200)
+            end
+            """
+        )
+        st = lua.globals().ns.GetQuestSyncStatus(lua.globals().ns)
+        self.assertFalse(st.receiving)
+        self.assertFalse(st.synced)
 
 
 if __name__ == "__main__":
