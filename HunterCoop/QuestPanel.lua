@@ -303,7 +303,19 @@ local function AnalyzeUnionQuests()
         local isProgGap = connected and (not partnerSyncPending) and (me ~= nil and pe ~= nil) and (mReady ~= pReady)
         local inCurZone = ZoneMatchesCurrent(zone, curZone)
         local isDungeon = IsDungeonCategoryZone(zone, qid, me)
-        local isElite = (not isDungeon) and ((me and me.isElite) or (pe and pe.isElite) or false)
+        local liveDungeon, liveElite = nil, nil
+        if ns.ReadQuestTagFlags then
+            liveDungeon, liveElite = ns.ReadQuestTagFlags(qid)
+        end
+        if liveDungeon == true then
+            isDungeon = true
+        end
+        local isElite = false
+        if not isDungeon then
+            if liveElite == true or (me and me.isElite) or (pe and pe.isElite) then
+                isElite = true
+            end
+        end
         local ignored = ns.IsQuestIgnored and ns:IsQuestIgnored(qid) or false
         local myDone = ns.IsLocalQuestCompleted and ns:IsLocalQuestCompleted(qid) or false
         local partnerDone = ns.IsPartnerQuestCompleted and ns:IsPartnerQuestCompleted(qid) or false

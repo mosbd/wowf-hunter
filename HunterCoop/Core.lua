@@ -440,6 +440,7 @@ function ns:ScanActiveQuestLogEntries()
     local seenIds = {}
     local hasCollapsedHeader = false
     local currentHeader = "任务"
+    local charCache = GetMyQuestMetaCache()
 
     for i = 1, numEntries do
         local okInfo, info = pcall(C_QuestLog.GetInfo, i)
@@ -455,7 +456,10 @@ function ns:ScanActiveQuestLogEntries()
             elseif not info.isHidden and info.questID and not ns.IsSecret(info.questID) then
                 local qid = tonumber(info.questID)
                 if qid and not seenIds[qid] then
-                    local entry = self:BuildQuestLogEntry(qid, title, currentHeader, false)
+                    local cached = charCache and charCache[qid]
+                    local fallbackD = type(cached) == "table" and cached.isDungeon or false
+                    local fallbackE = type(cached) == "table" and cached.isElite or false
+                    local entry = self:BuildQuestLogEntry(qid, title, currentHeader, fallbackD, fallbackE)
                     if entry then
                         seenIds[qid] = true
                         result[#result + 1] = entry
@@ -471,7 +475,6 @@ function ns:ScanActiveQuestLogEntries()
     end
 
     -- 补齐因原生任务面板(L)折叠区域分组而被 GetInfo 隐藏的已接任务
-    local charCache = GetMyQuestMetaCache()
     if charCache then
         local staleIds = nil
         for qid, meta in pairs(charCache) do
@@ -502,7 +505,10 @@ function ns:ScanActiveQuestLogEntries()
     if hasCollapsedHeader and self.GetTrackedQuestIDs then
         for _, qid in ipairs(self:GetTrackedQuestIDs()) do
             if not seenIds[qid] then
-                local hiddenTracked = self:EvaluateActiveQuestByID(qid, nil, self.DUNGEON_QUEST_MAP and self.DUNGEON_QUEST_MAP[qid], nil)
+                local cached = charCache and charCache[qid]
+                local fallbackD = type(cached) == "table" and cached.isDungeon or nil
+                local fallbackE = type(cached) == "table" and cached.isElite or nil
+                local hiddenTracked = self:EvaluateActiveQuestByID(qid, nil, self.DUNGEON_QUEST_MAP and self.DUNGEON_QUEST_MAP[qid], fallbackD, fallbackE)
                 if hiddenTracked then
                     seenIds[qid] = true
                     result[#result + 1] = hiddenTracked

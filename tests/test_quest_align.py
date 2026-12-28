@@ -1570,8 +1570,65 @@ class DungeonQuestTagClassificationTests(unittest.TestCase):
         self.assertFalse(lua.eval('HunterCoopDB.knownQuests["郝无聊"][7001].isElite'))
         self.assertTrue(lua.eval('HunterCoopDB.knownQuests["郝无聊"][502].isElite'))
 
+    def test_visible_scan_keeps_cached_flags_when_tag_lookup_is_unknown(self):
+        lua, ns = _load_align_stack()
+        lua.execute(
+            """
+            C_QuestLog.GetQuestTagInfo = nil
+            HunterCoopDB.knownQuests = {
+                ["郝无聊"] = {
+                    [7001] = { title = "黑龙军团", zone = "团队任务", isDungeon = true, isElite = false },
+                    [502] = { title = "苦楚药剂", zone = "银松森林", isDungeon = false, isElite = true },
+                }
+            }
+            ns.db = HunterCoopDB
+            onquest_ids[7001] = true
+            onquest_ids[502] = true
+            C_QuestLog.GetNumQuestLogEntries = function() return 2 end
+            C_QuestLog.GetInfo = function(i)
+                local rows = {
+                    { title = "黑龙军团", questID = 7001, isHeader = false },
+                    { title = "苦楚药剂", questID = 502, isHeader = false },
+                }
+                return rows[i]
+            end
+            """
+        )
+        entries = {int(e.id): e for e in ns.ScanActiveQuestLogEntries(ns).values()}
+        self.assertTrue(entries[7001].isDungeon)
+        self.assertFalse(entries[7001].isElite)
+        self.assertFalse(entries[502].isDungeon)
+        self.assertTrue(entries[502].isElite)
+        self.assertTrue(lua.eval('HunterCoopDB.knownQuests["郝无聊"][7001].isDungeon'))
+        self.assertTrue(lua.eval('HunterCoopDB.knownQuests["郝无聊"][502].isElite'))
+
+    def test_partner_only_elite_quest_gets_elite_label_from_local_tag_lookup(self):
+        lua, ns = _load_align_stack()
+        _stub_quest_tags(lua, {502: {"tagID": 1, "tagName": "精英"}})
+        lua.execute(
+            """
+            ns.partnerName = "郝漂亮"
+            ns.lastPartnerQuestSyncAt = 100
+            ns.partnerActiveQuests = {
+                [502] = { id = 502, title = "苦楚药剂", prog = "进行中", zone = "银松森林", pushable = true },
+            }
+            ns.ScanActiveQuestLogEntries = function()
+                return {}
+            end
+            """
+        )
+        analysis = ns.AnalyzeUnionQuests()
+        by_id = {int(item.qid): item for item in analysis.allItems.values()}
+        dungeon_ids = {int(item.qid) for item in analysis.dungeonItems.values()}
+        self.assertIsNone(by_id[502].myEntry)
+        self.assertTrue(by_id[502].isElite)
+        self.assertFalse(by_id[502].isDungeon)
+        self.assertNotIn(502, dungeon_ids)
+        self.assertEqual(ns.FormatQuestTypeTag(by_id[502]), "|cffffb84d[精英]|r ")
+
 
 if __name__ == "__main__":
     unittest.main()
+
 
 
