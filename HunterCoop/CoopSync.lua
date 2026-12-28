@@ -4,9 +4,13 @@ local _, ns = ...
 -- [协议契约] HunterCoop 双机插件信道同步协议 (Prefix: "HunterCoop")
 -- 帧格式: "<PROTO_VER>\t<MSG_TYPE>\t<PAYLOAD>"
 -- 硬限制:
---   1) 单包上限 255 字节（可变列表分片控制在 <=190 字节，变长字段由 FitValue / TruncateUtf8 按 UTF-8 字符边界截断）；
+--   1) 单包上限 255 字节（QLOG_DAT / QSYNC_DAT 分片正文目标 <=215 字节，且 PROTO_VER+TAB+MSG+TAB+seqPrefix+payload 必须 <=255；
+--      其余可变列表分片仍控制在 <=190 字节；变长字段由 FitValue / TruncateUtf8 按 UTF-8 字符边界截断）；
 --   2) 客户端全局令牌桶突发上限 10 包、每秒恢复 1 包：战斗实时包走高优直发通道，状态批量包走
 --      0.22s/包节流后台队列 + 同类快照覆盖(Supersede) + AddonMessageThrottle(3) 退避重试。
+--      全量握手优先排队 QLOG_SNAP，再发 GEAR，让任务对齐先吃到突发额度。
+--   3) QLOG / QSYNC 暂存表按空闲超时回收：每收到匹配 DAT 刷新 lastAt；连续 10 秒无分片，或从 BGN 起满 45 秒，才丢弃并 QASK。
+--      对端 QASK 到达时，若本机 bulkQueue 仍在排空 QLOG_SNAP / QSYNC，不得清队列重开快照。QASK 自愈冷却 12 秒。
 -- 报文表:
 --   HELLO / ACK       : "<addonVer>;<role>"                  握手与职责同步
 --   QASK              : ""                                   请求对端重传完整任务快照(丢包自愈/手动对账)
@@ -16,6 +20,7 @@ local _, ns = ...
 --                      第5段 P=可共享 / N=不可共享（C_QuestLog.IsPushableQuest）；旧端缺省该段时按可共享兼容
 --   QLOG_UPD / DEL    : "<qid>^<prog>^<zone>^<title>^<P|N>|..." / "<qid>,..." 日常任务进度单包增量更新/移除
 --   QHINT / QHINT_ADD : "<qid>^<hint>|..."  同名多阶段任务的第一条目标短词（TruncateUtf8 <=24 字节）；旧端忽略未知报文
+--                      仅发送本机标题重复、或与 ns.partnerActiveQuests 标题撞车的任务短词；独有标题不占令牌桶
 --                      首包 QHINT 整表替换，超长时后续 QHINT_ADD 追加；空 QHINT 表示当前没有目标短词
 --   QDONE / QDONE_ADD : "<qid>,..."  回告：对端当前已接任务中，我已 IsQuestFlaggedCompleted 的任意 questID
 --                      首包 QDONE 整表替换，超长时后续 QDONE_ADD 追加；空 QDONE 表示我对对端当前任务均未交过
@@ -171,6 +176,15 @@ local function ClearBulkByTags(tagA, tagB)
     end
 end
 
+local function HasBulkTag(tag)
+    for i = 1, #bulkQueue do
+        if bulkQueue[i].tag == tag then
+            return true
+        end
+    end
+    return false
+end
+
 local PumpSendQueue
 local function SchedulePump(delaySec)
     if pumpScheduled then
@@ -288,8 +302,13 @@ local lastSentTrackedSig = nil
 local lastSentActiveMap = {} -- [qid] = { prog, zone, title, pushable, hint }
 local lastSentTurnedInSig = nil
 local lastSentHintSig = nil
-local qsyncStaging = {}      -- [sender] = { seq, total, map, count }
-local qlogStaging = {}       -- [sender] = { seq, total, map, count }
+local qsyncStaging = {}      -- [sender] = { seq, total, map, count, startedAt, lastAt }
+local qlogStaging = {}       -- [sender] = { seq, total, map, count, startedAt, lastAt }
+local STAGING_POLL_SEC = 4.0
+local STAGING_IDLE_SEC = 10.0
+local STAGING_MAX_SEC = 45.0
+local QASK_COOLDOWN_SEC = 12.0
+local BULK_CHUNK_PAYLOAD_BYTES = 215
 
 local lastHelloSentAt = 0
 local lastQaskSentAt = 0
@@ -369,7 +388,7 @@ local function ScheduleSelfHealAsk()
         return
     end
     local now = GetTime()
-    if (now - lastQaskSentAt) < 6.0 then
+    if (now - lastQaskSentAt) < QASK_COOLDOWN_SEC then
         return
     end
     selfHealPending = true
@@ -379,10 +398,42 @@ local function ScheduleSelfHealAsk()
             return
         end
         local t = GetTime()
-        if (t - lastQaskSentAt) >= 6.0 then
+        if (t - lastQaskSentAt) >= QASK_COOLDOWN_SEC then
             lastQaskSentAt = t
             ClearBulkByTags("QASK")
             EnqueueBulk("QASK", "QASK", "")
+        end
+    end)
+end
+
+local function MaxBulkChunkBytes(msgType, seqPrefix)
+    local overhead = #PROTO_VER + 2 + #msgType + #(seqPrefix or "")
+    local room = MAX_ADDON_MESSAGE_BYTES - overhead
+    if room < 1 then
+        return 1
+    end
+    if room < BULK_CHUNK_PAYLOAD_BYTES then
+        return room
+    end
+    return BULK_CHUNK_PAYLOAD_BYTES
+end
+
+local function ScheduleStagingWatch(stagingTable, shortSender, seq, isPrimaryPartner)
+    C_Timer.After(STAGING_POLL_SEC, function()
+        local cur = stagingTable[shortSender]
+        if not cur or cur.seq ~= seq then
+            return
+        end
+        local now = GetTime()
+        local lastAt = cur.lastAt or cur.startedAt or now
+        local startedAt = cur.startedAt or now
+        if (now - lastAt) >= STAGING_IDLE_SEC or (now - startedAt) >= STAGING_MAX_SEC then
+            stagingTable[shortSender] = nil
+            if isPrimaryPartner then
+                ScheduleSelfHealAsk()
+            end
+        else
+            ScheduleStagingWatch(stagingTable, shortSender, seq, isPrimaryPartner)
         end
     end)
 end
@@ -414,8 +465,9 @@ function ns:SendQuestDigestChunks(forceFull)
 
     local parts = {}
     local curLen = 0
+    local chunkLimit = MaxBulkChunkBytes("QSYNC_DAT", seqPrefix)
     for _, tok in ipairs(tokens) do
-        if curLen + #tok + 1 > 180 and #parts > 0 then
+        if curLen + #tok + 1 > chunkLimit and #parts > 0 then
             EnqueueBulk("QSYNC", "QSYNC_DAT", seqPrefix .. table.concat(parts, ","))
             wipe(parts)
             curLen = 0
@@ -544,9 +596,10 @@ function ns:SendActiveQuestLogSync(forceFull)
 
     local batch = {}
     local curLen = 0
+    local chunkLimit = MaxBulkChunkBytes("QLOG_DAT", seqPrefix)
     for _, e in ipairs(entries) do
         local token = FormatQlogToken(e)
-        if curLen + #token + 1 > 180 and #batch > 0 then
+        if curLen + #token + 1 > chunkLimit and #batch > 0 then
             EnqueueBulk("QLOG_SNAP", "QLOG_DAT", seqPrefix .. table.concat(batch, "|"))
             wipe(batch)
             curLen = 0
@@ -573,10 +626,26 @@ function ns:SendQuestHintSync(force)
     if not IsInGroup() or not self.ScanActiveQuestLogEntries then
         return
     end
+    local entries = self:ScanActiveQuestLogEntries()
+    local titleCounts = {}
+    for _, e in ipairs(entries) do
+        local title = tostring(e.title or "")
+        if title ~= "" then
+            titleCounts[title] = (titleCounts[title] or 0) + 1
+        end
+    end
+    local partnerTitles = {}
+    for _, pe in pairs(self.partnerActiveQuests or {}) do
+        if type(pe) == "table" and pe.title and pe.title ~= "" then
+            partnerTitles[tostring(pe.title)] = true
+        end
+    end
     local tokens = {}
-    for _, e in ipairs(self:ScanActiveQuestLogEntries()) do
+    for _, e in ipairs(entries) do
         local hint = TruncateUtf8(tostring(e.hint or ""):gsub("[\t\r\n|^]", " "), 24)
-        if hint ~= "" then
+        local title = tostring(e.title or "")
+        local collides = (titleCounts[title] or 0) > 1 or partnerTitles[title] == true
+        if hint ~= "" and collides then
             tokens[#tokens + 1] = tostring(e.id) .. "^" .. hint
         end
     end
@@ -724,8 +793,8 @@ function ns:SendFullCoopSync()
     local role = self:GetMyRole()
     ClearBulkByTags("HELLO")
     EnqueueBulk("HELLO", "HELLO", ADDON_VER .. ";" .. role)
-    self:SendQuestDigestChunks(true)
     self:SendActiveQuestLogSync(true)
+    self:SendQuestDigestChunks(true)
     self:SendTurnedInQuestAck(true)
     self:SendGearSync()
     self:SendMyPetState(true)
@@ -773,8 +842,8 @@ function ns:TriggerManualQuestSync()
         self:SendFullCoopSync()
         return
     end
-    self:SendQuestDigestChunks(true)
     self:SendActiveQuestLogSync(true)
+    self:SendQuestDigestChunks(true)
     self:SendTurnedInQuestAck(true)
     lastQaskSentAt = now
     ClearBulkByTags("QASK")
@@ -879,8 +948,8 @@ local function HandleIncoming(prefix, msg, _, sender)
             ns.partnerRole = pRole or "sniper"
             ClearBulkByTags("ACK")
             EnqueueBulk("ACK", "ACK", ADDON_VER .. ";" .. ns:GetMyRole())
-            ns:SendQuestDigestChunks(true)
             ns:SendActiveQuestLogSync(true)
+            ns:SendQuestDigestChunks(true)
             ns:SendTurnedInQuestAck(true)
             ns:SendGearSync()
             ns:SendMyPetState(true)
@@ -900,8 +969,12 @@ local function HandleIncoming(prefix, msg, _, sender)
             local now = GetTime()
             if (now - lastQaskHandledAt) >= 2.0 then
                 lastQaskHandledAt = now
-                ns:SendQuestDigestChunks(true)
-                ns:SendActiveQuestLogSync(true)
+                if not HasBulkTag("QLOG_SNAP") then
+                    ns:SendActiveQuestLogSync(true)
+                end
+                if not HasBulkTag("QSYNC") then
+                    ns:SendQuestDigestChunks(true)
+                end
                 ns:SendTurnedInQuestAck(true)
             end
         end
@@ -913,21 +986,17 @@ local function HandleIncoming(prefix, msg, _, sender)
         local seqStr, totStr = strsplit(";", body or "")
         local seq, tot = tonumber(seqStr), tonumber(totStr)
         if seq and tot then
-            qsyncStaging[shortSender] = { seq = seq, total = tot, map = {}, count = 0 }
-            C_Timer.After(8.0, function()
-                local cur = qsyncStaging[shortSender]
-                if cur and cur.seq == seq then
-                    qsyncStaging[shortSender] = nil
-                    if isPrimaryPartner then
-                        ScheduleSelfHealAsk()
-                    end
-                end
-            end)
+            local now = GetTime()
+            qsyncStaging[shortSender] = { seq = seq, total = tot, map = {}, count = 0, startedAt = now, lastAt = now }
+            ScheduleStagingWatch(qsyncStaging, shortSender, seq, isPrimaryPartner)
         end
     elseif msgType == "QSYNC_DAT" then
         local seqStr, rest = (body or ""):match("^(%d+);(.*)$")
         local seq = tonumber(seqStr)
         local st = qsyncStaging[shortSender]
+        if st and seq == st.seq then
+            st.lastAt = GetTime()
+        end
         if st and seq == st.seq and rest and rest ~= "" then
             for token in rest:gmatch("([^,]+)") do
                 local qStr, code = strsplit(":", token)
@@ -965,22 +1034,16 @@ local function HandleIncoming(prefix, msg, _, sender)
         local seqStr, totStr = strsplit(";", body or "")
         local seq, tot = tonumber(seqStr), tonumber(totStr)
         if seq and tot then
-            qlogStaging[shortSender] = { seq = seq, total = tot, map = {}, count = 0 }
-            C_Timer.After(8.0, function()
-                local cur = qlogStaging[shortSender]
-                if cur and cur.seq == seq then
-                    qlogStaging[shortSender] = nil
-                    if isPrimaryPartner then
-                        ScheduleSelfHealAsk()
-                    end
-                end
-            end)
+            local now = GetTime()
+            qlogStaging[shortSender] = { seq = seq, total = tot, map = {}, count = 0, startedAt = now, lastAt = now }
+            ScheduleStagingWatch(qlogStaging, shortSender, seq, isPrimaryPartner)
         end
     elseif msgType == "QLOG_DAT" then
         local seqStr, rest = (body or ""):match("^(%d+);(.*)$")
         local seq = tonumber(seqStr)
         local st = qlogStaging[shortSender]
         if st and seq == st.seq then
+            st.lastAt = GetTime()
             st.count = st.count + ApplyQlogBatchItems(st.map, rest)
         end
     elseif msgType == "QLOG_END" then
@@ -995,6 +1058,7 @@ local function HandleIncoming(prefix, msg, _, sender)
                     ApplyPartnerQuestHints()
                     ns.lastPartnerQuestSyncAt = GetTime()
                     ns:SendTurnedInQuestAck(true)
+                    ns:SendQuestHintSync(false)
                     NotifyQuestViewsChanged()
                 else
                     ScheduleSelfHealAsk()
