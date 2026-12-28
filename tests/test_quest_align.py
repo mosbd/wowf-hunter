@@ -107,6 +107,9 @@ class QuestShareClassificationTests(unittest.TestCase):
         self.assertEqual(classify("郝漂亮很忙。")[0], "busy")
         self.assertEqual(classify("已与郝漂亮共享任务")[0], "success")
         self.assertIsNone(classify("接受任务：十字路口"))
+        self.assertIsNone(classify("你不满足接取条件"))
+        self.assertIsNone(classify("You are not eligible for this flight path."))
+        self.assertEqual(classify("QUEST_PUSH_NOT_ELIGIBLE")[0], "ineligible")
 
     def test_english_fallback_strings_still_classify(self):
         lua, ns = _load_core()
@@ -1205,6 +1208,8 @@ class QuestAlignRedesignTests(unittest.TestCase):
         self.assertEqual(ids[3], 8403)
         self.assertIn(8404, _lua_ids(analysis.diffItems))
         self.assertEqual(_lua_ids(analysis.diffItems)[-1], 8404)
+        self.assertEqual(ids[-1], 8404)
+        self.assertEqual(analysis.mismatchBadge, "|cffffb84d5|r")
 
     def test_track_only_zone_quests_symmetric_shared_order(self):
         lua, ns = _load_align_stack()
@@ -1268,6 +1273,20 @@ class QuestAlignRedesignTests(unittest.TestCase):
         watched = [int(qid) for qid in ns.TrackOnlyZoneQuests(ns, "贫瘠之地", analysis_b).values()]
         self.assertEqual(watched, [8501, 8502, 8504])
         self.assertEqual([int(x) for x in lua.eval("watched").values()], [8501, 8502, 8504])
+
+        lua.execute(
+            """
+            watch_types = { [8501] = 0 }
+            C_QuestLog.GetQuestWatchType = function(qid) return watch_types[qid] end
+            C_QuestLog.IsOnQuest = function(qid) return true end
+            C_QuestLog.RemoveQuestWatch = function(qid) watch_types[qid] = nil end
+            C_QuestLog.AddQuestWatch = function(qid) watch_types[qid] = 1 end
+            """
+        )
+        self.assertTrue(ns.ToggleQuestWatchByID(ns, 8501))
+        self.assertIsNone(lua.eval("watch_types[8501]"))
+        self.assertTrue(ns.ToggleQuestWatchByID(ns, 8501))
+        self.assertEqual(int(lua.eval("watch_types[8501]")), 1)
 
     def test_find_suspected_prereq_same_title_and_same_zone_completed(self):
         lua, ns = _load_align_stack(

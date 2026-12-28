@@ -374,6 +374,9 @@ local function AnalyzeUnionQuests()
         end
         if unaligned or (isProgGap and not ignored) then
             diffItems[#diffItems + 1] = item
+            if not unaligned then
+                mismatchItems[#mismatchItems + 1] = item
+            end
         end
         if inCurZone then
             curZoneItems[#curZoneItems + 1] = item
@@ -475,7 +478,7 @@ function ns:GetQuestMismatchCount()
         return 0
     end
     local data = AnalyzeUnionQuests()
-    return #(data.mismatchItems or data.missedItems or {})
+    return #(data.missedItems or {})
 end
 
 function ns:IsQuestCanvasVisible()
@@ -644,6 +647,10 @@ function ns:OpenQuestDetails(qid)
 end
 
 local function IsQuestWatchedSafe(qid)
+    if C_QuestLog and C_QuestLog.GetQuestWatchType then
+        local watchType = SafeQuestCall(C_QuestLog.GetQuestWatchType, qid)
+        return watchType ~= nil
+    end
     if C_QuestLog and C_QuestLog.IsQuestWatched then
         local watched = SafeQuestCall(C_QuestLog.IsQuestWatched, qid)
         if watched ~= nil then
@@ -1550,6 +1557,9 @@ local function BuildQuestCanvas(hostBody)
         if ns.RequestQuestSyncIfNeeded then
             ns:RequestQuestSyncIfNeeded()
         end
+    end)
+    questCanvas:HookScript("OnHide", function()
+        HideQuestContextMenu()
     end)
 
     local zoneEvt = CreateFrame("Frame")

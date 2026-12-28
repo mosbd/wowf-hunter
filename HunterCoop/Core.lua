@@ -629,10 +629,7 @@ function ns.ClassifyQuestShareMessage(msg)
             return spec.kind, SHARE_FAIL_LABELS[spec.kind]
         end
     end
-    local lower = msg:lower()
-    if msg:find("QUEST_PUSH_NOT_ELIGIBLE", 1, true)
-        or msg:find("条件", 1, true)
-        or lower:find("eligible", 1, true) then
+    if msg:find("QUEST_PUSH_NOT_ELIGIBLE", 1, true) then
         return "ineligible", SHARE_FAIL_LABELS.ineligible
     end
     return nil
