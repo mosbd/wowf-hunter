@@ -168,6 +168,8 @@ class ProtocolGuardTests(unittest.TestCase):
         errors: list[str] = []
         validate.check_coop_sync_protocol(errors)
         self.assertEqual(errors, [])
+        validate.check_loot_compare_contract(errors)
+        self.assertEqual(errors, [])
 
     def test_rare_hunter_also_guards_the_byte_limit(self):
         text = (REPO_ROOT / "RareHunter" / "PartySync.lua").read_text(encoding="utf-8")
