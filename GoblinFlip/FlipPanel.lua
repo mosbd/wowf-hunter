@@ -191,7 +191,7 @@ local function RefreshScanButton()
         end
     end
     local state = ns.scanState
-    if state and (state.processing or state.waiting) then
+    if state and (state.processing or state.waiting or state.finalizing) then
         panel.scanBtn.label:SetText("快照扫描中")
         return
     end

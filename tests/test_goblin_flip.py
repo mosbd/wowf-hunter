@@ -616,6 +616,145 @@ class GoblinFlipHistoryOrderTests(unittest.TestCase):
         self.assertEqual(int(ns.db.priceHistory[4306].seenScans), 3)
 
 
+class GoblinFlipMegaserverScanTests(unittest.TestCase):
+    def test_ingest_keeps_only_cheapest_listing(self):
+        lua, ns = _load_goblin()
+        lua.execute(
+            """
+            register_item(2589, "亚麻布", 1, 25, 7, 5)
+            """
+        )
+        ns.BeginAggregation()
+        for i in range(1, 41):
+            listing = lua.table_from(
+                {
+                    "itemID": 2589,
+                    "name": "亚麻布",
+                    "count": 2,
+                    "quality": 1,
+                    "buyoutPrice": 20 * i,
+                    "unitBuyout": 10 * i,
+                    "suffixID": 12 if i == 7 else 0,
+                    "vendorSellPrice": 25,
+                    "classID": 7,
+                }
+            )
+            ns.IngestListing(listing)
+        cheaper_same_unit = lua.table_from(
+            {
+                "itemID": 2589,
+                "name": "亚麻布",
+                "count": 1,
+                "quality": 1,
+                "buyoutPrice": 10,
+                "unitBuyout": 10,
+                "suffixID": 0,
+                "vendorSellPrice": 25,
+                "classID": 7,
+            }
+        )
+        ns.IngestListing(cheaper_same_unit)
+        bucket = ns.scanState.aggregates[2589]
+        self.assertEqual(int(bucket.listingCount), 41)
+        self.assertEqual(int(bucket.totalQty), 81)
+        self.assertEqual(len(list(bucket.listings.values())), 1)
+        self.assertIsNone(bucket.unitPrices)
+        self.assertEqual(int(bucket.listings[1].unitBuyout), 10)
+        self.assertEqual(int(bucket.listings[1].buyoutPrice), 10)
+        self.assertEqual(int(bucket.cheapestListing.buyoutPrice), 10)
+        self.assertTrue(bool(bucket.hasRandomSuffix))
+        finalized = ns.FinalizeAggregates()[2589]
+        self.assertEqual(int(finalized.minUnit), 10)
+        self.assertEqual(int(finalized.secondUnitBuyout), 20)
+        self.assertEqual(len(list(finalized.listings.values())), 1)
+
+    def test_merge_last_snapshot_caps_saved_tiers_and_omits_history_tiers(self):
+        lua, ns = _load_goblin()
+        lua.execute(
+            """
+            register_item(2589, "亚麻布", 1, 25, 7, 5)
+            """
+        )
+        ns.BeginAggregation()
+        for i in range(1, 9):
+            ns.IngestListing(
+                lua.table_from(
+                    {
+                        "itemID": 2589,
+                        "name": "亚麻布",
+                        "count": 1,
+                        "quality": 1,
+                        "buyoutPrice": 100 * i,
+                        "unitBuyout": 100 * i,
+                        "vendorSellPrice": 25,
+                    }
+                )
+            )
+        aggregates = ns.FinalizeAggregates()
+        self.assertEqual(len(list(aggregates[2589].tiers.values())), 8)
+        ns.MergeLastSnapshot(ns.db, aggregates, 1000, "replicate")
+        ns.UpdatePriceHistory(ns.db, aggregates, 1000)
+        snap = ns.db.lastSnapshot[2589]
+        saved = [int(snap.tiers[i].price) for i in range(1, len(snap.tiers) + 1)]
+        self.assertEqual(int(ns.MAX_SAVED_TIERS), 5)
+        self.assertEqual(saved, [100, 200, 300, 400, 500])
+        self.assertIsNone(ns.db.history[2589].tiers)
+        self.assertEqual(int(ns.db.history[2589].minUnit), 100)
+        self.assertEqual(int(ns.db.history[2589].listingCount), 8)
+
+    def test_chunked_finalization_finishes_multi_item_dataset(self):
+        lua, ns = _load_goblin()
+        lua.execute(
+            """
+            scan_status = ""
+            ns.SetScanStatus = function(_, text) scan_status = text end
+            replicate_items = {}
+            for i = 1, 620 do
+                register_item(10000 + i, "测试物品" .. i, 1, 20, 7, 5)
+                replicate_items[i] = {
+                    name = "测试物品" .. i,
+                    count = 1,
+                    quality = 1,
+                    buyout = 50 + i,
+                    itemID = 10000 + i,
+                }
+            end
+            """
+        )
+        ns.BeginProcessReplicateList()
+        self.assertTrue(bool(ns.scanState.processing) or bool(ns.scanState.finalizing))
+        lua.execute("flush_timers(40)")
+        self.assertFalse(bool(ns.scanState.processing))
+        self.assertFalse(bool(ns.scanState.finalizing))
+        self.assertEqual(int(ns.lastAggregates[10001].listingCount), 1)
+        self.assertEqual(int(ns.lastAggregates[10620].minUnit), 670)
+        self.assertEqual(len(list(ns.lastAggregates[10001].listings.values())), 1)
+        self.assertEqual(int(ns.db.lastSnapshot[10001].minUnit), 51)
+        self.assertIsNone(ns.db.history[10001].tiers)
+        printed = [str(msg) for msg in lua.globals().printed.values()]
+        self.assertTrue(any("扫描完成" in msg for msg in printed), printed)
+        self.assertIn("扫描完成", str(lua.globals().scan_status))
+
+        ns.BeginAggregation()
+        ns.IngestListing(
+            lua.table_from(
+                {
+                    "itemID": 2589,
+                    "name": "亚麻布",
+                    "count": 4,
+                    "quality": 1,
+                    "buyoutPrice": 160,
+                    "unitBuyout": 40,
+                    "vendorSellPrice": 25,
+                }
+            )
+        )
+        ns.FinishScan()
+        self.assertEqual(int(ns.lastAggregates[2589].minUnit), 40)
+        self.assertFalse(bool(ns.scanState.processing))
+        self.assertFalse(bool(ns.scanState.finalizing))
+
+
 class GoblinFlipFormatTests(unittest.TestCase):
     def test_format_money_and_default_capital(self):
         lua, ns = _load_goblin()
