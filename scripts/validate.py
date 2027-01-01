@@ -19,6 +19,7 @@ Checks:
   7. CoopSync QLOG/QSYNC idle-timeout, QASK in-flight guard, and 215-byte chunk packing
   8. Knowledge governance: AGENTS.md budget, docs routing, manifest metadata and links
   9. Privacy hygiene: private LAN IPv4, user-home paths, SSH key paths, private keys and WTF IDs
+ 10. WorldMapFrame taint guards: no AddDataProvider/SetScript/ShowUIPanel map opens or writes onto Blizzard map frames
 """
 
 import argparse
@@ -262,6 +263,216 @@ def check_loot_compare_contract(errors: list[str], root: str | None = None) -> N
         errors.append("[LOOT-COMPARE] ScanMyEquippedGear must not iterate EQUIP_LOC_TO_SLOTS with pairs()")
     if "eval and eval.score or 0" in text and "IsItemCached" not in text:
         errors.append("[LOOT-COMPARE] uncached equipped items must not fall back to score 0")
+
+
+WORLDMAP_FORBIDDEN_CALLS = {
+    "ToggleWorldMap",
+    "OpenWorldMap",
+    "QuestMapFrame_OpenToQuestDetails",
+    "ChatEdit_InsertLink",
+}
+WORLDMAP_FORBIDDEN_METHODS = {
+    "AddDataProvider",
+    "RemoveDataProvider",
+    "AddCanvasClickHandler",
+    "RemoveCanvasClickHandler",
+}
+WORLDMAP_FRAME_NAMES = {"WorldMapFrame", "QuestMapFrame", "ScrollContainer"}
+WORLDMAP_SHOW_ARGS = {"WorldMapFrame", "QuestMapFrame", "QuestLogFrame"}
+
+
+def _lua_node_name(node: object) -> str | None:
+    if lua_nodes is not None and isinstance(node, lua_nodes.Name):
+        return node.id
+    return None
+
+
+def _lua_index_parts(node: object) -> tuple[str | None, str | None]:
+    if lua_nodes is None or not isinstance(node, lua_nodes.Index):
+        return None, None
+    base = _lua_node_name(node.value)
+    key = None
+    if isinstance(node.idx, lua_nodes.Name):
+        key = node.idx.id
+    elif isinstance(node.idx, lua_nodes.String):
+        key = _lua_string(node.idx.s)
+    return base, key
+
+
+def _is_getcanvas_expr(node: object) -> bool:
+    return (
+        lua_nodes is not None
+        and isinstance(node, lua_nodes.Invoke)
+        and _lua_node_name(node.source) == "WorldMapFrame"
+        and _lua_node_name(node.func) == "GetCanvas"
+    )
+
+
+def _is_worldmap_frame_expr(node: object, aliases: set[str] | None = None) -> bool:
+    name = _lua_node_name(node)
+    if name in WORLDMAP_FRAME_NAMES or (aliases is not None and name in aliases):
+        return True
+    base, key = _lua_index_parts(node)
+    if base == "WorldMapFrame" and key in {"ScrollContainer", "BorderFrame", "QuestMapFrame"}:
+        return True
+    if aliases is not None and base in aliases:
+        return True
+    or_op = getattr(lua_nodes, "OrLoOp", None) if lua_nodes is not None else None
+    if or_op is not None and isinstance(node, or_op):
+        return _is_worldmap_frame_expr(node.left, aliases) or _is_worldmap_frame_expr(node.right, aliases)
+    return _is_getcanvas_expr(node)
+
+
+def _is_prohibited_map_parent(node: object, aliases: set[str] | None = None) -> bool:
+    """Canvas overlays are allowed; WorldMapFrame/ScrollContainer parents are not."""
+    if _is_getcanvas_expr(node):
+        return False
+    name = _lua_node_name(node)
+    if name in WORLDMAP_FRAME_NAMES or (aliases is not None and name in aliases):
+        return True
+    base, key = _lua_index_parts(node)
+    if base == "WorldMapFrame" and key in {"ScrollContainer", "BorderFrame", "QuestMapFrame"}:
+        return True
+    if aliases is not None and base in aliases:
+        return True
+    or_op = getattr(lua_nodes, "OrLoOp", None) if lua_nodes is not None else None
+    if or_op is not None and isinstance(node, or_op):
+        return _is_prohibited_map_parent(node.left, aliases) or _is_prohibited_map_parent(node.right, aliases)
+    return False
+
+
+def _collect_worldmap_aliases(tree: object) -> set[str]:
+    aliases: set[str] = set()
+    changed = True
+    while changed:
+        changed = False
+        for node in lua_ast.walk(tree):
+            targets = []
+            values = []
+            if isinstance(node, lua_nodes.LocalAssign):
+                targets = node.targets or []
+                values = node.values or []
+            elif isinstance(node, lua_nodes.Assign):
+                targets = node.targets or []
+                values = node.values or []
+            for target, value in zip(targets, values):
+                name = _lua_node_name(target)
+                if name and name not in aliases and _is_prohibited_map_parent(value, aliases):
+                    aliases.add(name)
+                    changed = True
+    return aliases
+
+
+def _unwrap_protected_call(node: object) -> tuple[str | None, list[object]]:
+    call_name = _lua_node_name(getattr(node, "func", None))
+    args = list(getattr(node, "args", None) or [])
+    if call_name == "pcall" and args:
+        return _lua_node_name(args[0]), args[1:]
+    if call_name == "xpcall" and args:
+        return _lua_node_name(args[0]), args[2:]
+    return call_name, args
+
+
+def check_worldmap_taint(errors: list[str], root: str | None = None) -> None:
+    """Reject Lua patterns that taint WorldMapFrame and block native waypoint Shift-clicks."""
+    if lua_ast is None or lua_nodes is None:
+        return
+    repo_root = REPO_ROOT if root is None else root
+    for addon in ADDON_DIRS:
+        addon_dir = os.path.join(repo_root, addon)
+        if not os.path.isdir(addon_dir):
+            continue
+        for fn in sorted(os.listdir(addon_dir)):
+            if not fn.endswith(".lua"):
+                continue
+            rel = f"{addon}/{fn}"
+            path = os.path.join(addon_dir, fn)
+            try:
+                with open(path, "r", encoding="utf-8") as handle:
+                    text = handle.read()
+                tree = lua_ast.parse(text)
+            except OSError as exc:
+                errors.append(f"[WORLDMAP-TAINT] cannot read {rel}: {exc}")
+                continue
+            except Exception:
+                continue  # check_lua_syntax reports the parse failure
+            aliases = _collect_worldmap_aliases(tree)
+            for node in lua_ast.walk(tree):
+                line = getattr(node, "line", "?")
+                if isinstance(node, lua_nodes.Call):
+                    call_name, call_args = _unwrap_protected_call(node)
+                    if call_name in WORLDMAP_FORBIDDEN_CALLS:
+                        errors.append(
+                            f"[WORLDMAP-TAINT] {rel}:{line} forbidden call {call_name}()"
+                        )
+                    if call_name == "ShowUIPanel":
+                        for arg in call_args:
+                            arg_name = _lua_node_name(arg)
+                            if arg_name in WORLDMAP_SHOW_ARGS or (
+                                arg_name is not None and arg_name in aliases
+                            ):
+                                errors.append(
+                                    f"[WORLDMAP-TAINT] {rel}:{line} ShowUIPanel({arg_name}) taints the world map"
+                                )
+                    if call_name == "CreateFrame":
+                        parent = call_args[2] if len(call_args) >= 3 else None
+                        if parent is not None and _is_prohibited_map_parent(parent, aliases):
+                            errors.append(
+                                f"[WORLDMAP-TAINT] {rel}:{line} CreateFrame must not parent to WorldMapFrame/ScrollContainer"
+                            )
+                    if call_name == "hooksecurefunc" and call_args:
+                        target = _lua_node_name(call_args[0])
+                        method = None
+                        if len(call_args) >= 2 and isinstance(call_args[1], lua_nodes.String):
+                            method = _lua_string(call_args[1].s)
+                        if target in WORLDMAP_FRAME_NAMES and method in WORLDMAP_FORBIDDEN_METHODS:
+                            errors.append(
+                                f"[WORLDMAP-TAINT] {rel}:{line} hooksecurefunc on {target}.{method} is forbidden"
+                            )
+                elif isinstance(node, lua_nodes.Invoke):
+                    method = _lua_node_name(node.func)
+                    source_name = _lua_node_name(node.source)
+                    source_base, source_key = _lua_index_parts(node.source)
+                    on_map_frame = source_name in WORLDMAP_FRAME_NAMES or (
+                        source_base == "WorldMapFrame"
+                        and source_key in {"ScrollContainer", "BorderFrame", "QuestMapFrame"}
+                    )
+                    if method in WORLDMAP_FORBIDDEN_METHODS:
+                        errors.append(
+                            f"[WORLDMAP-TAINT] {rel}:{line} forbidden method {method}()"
+                        )
+                    if on_map_frame and method == "SetScript":
+                        errors.append(
+                            f"[WORLDMAP-TAINT] {rel}:{line} {source_name or source_key}:SetScript taints WorldMapFrame"
+                        )
+                    if (
+                        isinstance(node.source, lua_nodes.Invoke)
+                        and _lua_node_name(node.source.source) == "WorldMapFrame"
+                        and _lua_node_name(node.source.func) == "GetCanvas"
+                        and method == "SetScript"
+                    ):
+                        errors.append(
+                            f"[WORLDMAP-TAINT] {rel}:{line} GetCanvas():SetScript taints the map canvas"
+                        )
+                elif isinstance(node, lua_nodes.Assign):
+                    for target in node.targets or []:
+                        base, key = _lua_index_parts(target)
+                        if base in WORLDMAP_FRAME_NAMES or base in aliases or (
+                            isinstance(target, lua_nodes.Index)
+                            and _is_worldmap_frame_expr(target.value, aliases)
+                        ):
+                            errors.append(
+                                f"[WORLDMAP-TAINT] {rel}:{line} must not write field {key or '?'} onto a Blizzard map frame"
+                            )
+                        if (
+                            isinstance(target, lua_nodes.Index)
+                            and isinstance(target.value, lua_nodes.Invoke)
+                            and _lua_node_name(target.value.source) == "WorldMapFrame"
+                            and _lua_node_name(target.value.func) == "GetCanvas"
+                        ):
+                            errors.append(
+                                f"[WORLDMAP-TAINT] {rel}:{line} must not write fields onto WorldMapFrame:GetCanvas()"
+                            )
 
 
 def check_quest_align_contract(errors: list[str], root: str | None = None) -> None:
@@ -1048,6 +1259,7 @@ def main(argv: list[str] | None = None) -> int:
     check_coop_sync_protocol(errors)
     check_loot_compare_contract(errors)
     check_quest_align_contract(errors)
+    check_worldmap_taint(errors)
     check_coop_data_contract(errors)
     check_knowledge_governance(errors)
     check_markdown_links(errors)
@@ -1061,8 +1273,8 @@ def main(argv: list[str] | None = None) -> int:
     print(
         f"OK: Validated {checked} addon files + knowledge governance & privacy gates "
         "(SuiteShell mirror, UTF-8 no-BOM, 100% GBK, no-CLEU, XML/TOC, real Lua syntax, "
-        "TOC/Lua version parity, CoopData contracts, AGENTS<=95L, recursive docs routing, "
-        "manifest freshness/ownership, local Markdown links)."
+        "TOC/Lua version parity, CoopData contracts, WorldMap taint guards, AGENTS<=95L, "
+        "recursive docs routing, manifest freshness/ownership, local Markdown links)."
     )
     return 0
 

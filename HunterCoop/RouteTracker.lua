@@ -161,6 +161,7 @@ end
 local function HideDungeonBoardAll()
     SetSuiteDungeonMapFlag(false)
     if mapBoard then
+        mapBoard:EnableMouse(false)
         mapBoard:Hide()
     end
     for _, p in ipairs(stepPinPool) do p:Hide() end
@@ -247,10 +248,11 @@ local function EnsureDungeonMapBoard(canvas)
         return mapBoard
     end
 
+    -- 独立覆盖层挂到 GetCanvas()，禁止 AddDataProvider / SetScript / 向暴雪地图框写字段。
     mapBoard = CreateFrame("Frame", "HunterCoopDungeonMapBoard", canvas)
     mapBoard:SetAllPoints(canvas)
     mapBoard:SetFrameLevel(canvas:GetFrameLevel() + 140)
-    -- 拦截底层世界地图点击，并支持 Alt+左键在副本地图任意位置向队友打信号点！
+    -- 仅在展示副本地图时拦截点击，并支持 Alt+左键向队友打信号点。
     mapBoard:EnableMouse(true)
     mapBoard:SetScript("OnMouseUp", function(boardSelf, button)
         if button == "LeftButton" and IsAltKeyDown() and boardSelf._dungeonKey then
@@ -462,21 +464,21 @@ function ns:OpenDungeonMapPreview(dungeonKey)
     local curSt = d.steps and d.steps[curIdx]
     viewingFloor = (curSt and curSt.floor) or 1
 
-    if WorldMapFrame then
-        if not WorldMapFrame:IsShown() then
-            if ToggleWorldMap then
-                pcall(ToggleWorldMap)
-            else
-                ShowUIPanel(WorldMapFrame)
-            end
-        end
+    -- 插件代码调用 ToggleWorldMap / ShowUIPanel(WorldMapFrame) 会污染大地图，
+    -- 之后 Shift+点击原生标记就会触发 ADDON_ACTION_BLOCKED。只在玩家已打开地图时刷新覆盖层。
+    if WorldMapFrame and WorldMapFrame:IsShown() then
         self:RefreshDungeonMapPins(true)
+    elseif self.Print then
+        self:Print("请按 M 打开大地图查看副本地图")
     end
 end
 
 function ns:RefreshDungeonMapPins(force)
     if not (WorldMapFrame and WorldMapFrame:IsShown() and WorldMapFrame.GetCanvas and WorldMapFrame.GetMapID) then
-        SetSuiteDungeonMapFlag(false)
+        HideDungeonBoardAll()
+        if mapSwitchBtn then
+            mapSwitchBtn:Hide()
+        end
         return
     end
 
@@ -521,6 +523,7 @@ function ns:RefreshDungeonMapPins(force)
 
     local board = EnsureDungeonMapBoard(canvas)
     board._dungeonKey = dungeon.key
+    board:EnableMouse(true)
     board:Show()
 
     swBtn:SetText(isManualPreview and "返回区域地图" or "切换世界地图")
@@ -1031,26 +1034,50 @@ function ns:InitRouteTracker()
         WorldMapFrame:HookScript("OnShow", function()
             -- 每次在副本内重新按 M 打开地图，默认优先展示副本平面图
             bypassToWorldMap = false
-            viewingFloor = nil
+            -- 排队预览或集合信号已选好楼层时保留，避免 OnShow 把 ping 楼层清掉
+            if not previewDungeonKey then
+                viewingFloor = nil
+            end
             ns:RefreshDungeonMapPins(true)
         end)
         WorldMapFrame:HookScript("OnHide", function()
             previewDungeonKey = nil
+            lastMapID = nil
+            lastCanvasW, lastCanvasH = 0, 0
             SetSuiteDungeonMapFlag(false)
+            HideDungeonBoardAll()
+            if mapSwitchBtn then
+                mapSwitchBtn:Hide()
+            end
         end)
-        local mapWatcher = CreateFrame("Frame", nil, WorldMapFrame)
+        if hooksecurefunc and type(WorldMapFrame.OnMapChanged) == "function" then
+            hooksecurefunc(WorldMapFrame, "OnMapChanged", function()
+                if previewDungeonKey and lastMapID and WorldMapFrame.GetMapID then
+                    local curMap = WorldMapFrame:GetMapID()
+                    if curMap and curMap ~= lastMapID then
+                        -- 玩家在大地图主动切换了下拉区域时，自动退出副本预览
+                        previewDungeonKey = nil
+                    end
+                end
+                ns:RefreshDungeonMapPins(true)
+            end)
+        end
+        -- 监视帧挂到 UIParent，禁止 CreateFrame(..., WorldMapFrame) 以免污染大地图子节点表。
+        local mapWatcher = CreateFrame("Frame", nil, UIParent)
         local mapAcc = 0
         mapWatcher:SetScript("OnUpdate", function(_, elapsed)
+            if not (WorldMapFrame and WorldMapFrame:IsShown()) then
+                return
+            end
             mapAcc = mapAcc + elapsed
             if mapAcc >= 0.20 then
                 mapAcc = 0
-                local canvas = WorldMapFrame:GetCanvas()
-                local curMap = WorldMapFrame:GetMapID()
+                local canvas = WorldMapFrame.GetCanvas and WorldMapFrame:GetCanvas() or nil
+                local curMap = WorldMapFrame.GetMapID and WorldMapFrame:GetMapID() or nil
                 local cw = canvas and canvas:GetWidth() or 0
                 local ch = canvas and canvas:GetHeight() or 0
                 if curMap ~= lastMapID or math.abs(cw - lastCanvasW) > 1 or math.abs(ch - lastCanvasH) > 1 then
                     if previewDungeonKey and lastMapID and curMap ~= lastMapID then
-                        -- 玩家在大地图主动切换了下拉区域时，自动退出副本预览
                         previewDungeonKey = nil
                     end
                     ns:RefreshDungeonMapPins(true)

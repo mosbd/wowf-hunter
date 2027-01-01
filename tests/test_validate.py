@@ -100,6 +100,65 @@ class LuaSyntaxTests(unittest.TestCase):
         self.assertEqual(errors, [])
 
 
+class WorldMapTaintGuardTests(unittest.TestCase):
+    def test_repository_lua_has_no_worldmap_taint_patterns(self):
+        errors: list[str] = []
+        validate.check_worldmap_taint(errors)
+        self.assertEqual(errors, [])
+
+    def test_forbidden_worldmap_patterns_are_detected(self):
+        samples = {
+            "add_provider.lua": "WorldMapFrame:AddDataProvider({})\n",
+            "set_script.lua": 'WorldMapFrame:SetScript("OnShow", function() end)\n',
+            "toggle.lua": "ToggleWorldMap()\n",
+            "show_panel.lua": "ShowUIPanel(WorldMapFrame)\n",
+            "quest_details.lua": "QuestMapFrame_OpenToQuestDetails(12)\n",
+            "chat_link.lua": 'ChatEdit_InsertLink("link")\n',
+            "parent_map.lua": 'CreateFrame("Frame", nil, WorldMapFrame)\n',
+            "parent_scroll.lua": 'CreateFrame("Frame", nil, WorldMapFrame.ScrollContainer)\n',
+            "parent_alias.lua": (
+                "local mapContainer = WorldMapFrame.ScrollContainer or WorldMapFrame.BorderFrame or WorldMapFrame\n"
+                'CreateFrame("Frame", nil, mapContainer)\n'
+            ),
+            "pcall_toggle.lua": "pcall(ToggleWorldMap)\n",
+            "pcall_quest.lua": "pcall(QuestMapFrame_OpenToQuestDetails, 12)\n",
+            "pcall_show.lua": "pcall(ShowUIPanel, WorldMapFrame)\n",
+            "pcall_parent.lua": 'pcall(CreateFrame, "Frame", nil, WorldMapFrame)\n',
+            "write_field.lua": "WorldMapFrame._hcOverlay = true\n",
+            "write_canvas.lua": "WorldMapFrame:GetCanvas().customPin = true\n",
+            "canvas_setscript.lua": 'WorldMapFrame:GetCanvas():SetScript("OnMouseUp", function() end)\n',
+        }
+        for filename, source in samples.items():
+            with tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                (root / "HunterCoop").mkdir()
+                (root / "RareHunter").mkdir()
+                (root / "HunterCoop" / filename).write_text(source, encoding="utf-8")
+                errors: list[str] = []
+                validate.check_worldmap_taint(errors, root=temp)
+                self.assertTrue(
+                    any(error.startswith("[WORLDMAP-TAINT]") for error in errors),
+                    (filename, errors),
+                )
+
+    def test_safe_overlay_hooks_are_allowed(self):
+        source = (
+            "local canvas = WorldMapFrame:GetCanvas()\n"
+            'local overlay = CreateFrame("Frame", nil, canvas)\n'
+            'local direct = CreateFrame("Frame", nil, WorldMapFrame:GetCanvas())\n'
+            'WorldMapFrame:HookScript("OnShow", function() end)\n'
+            'hooksecurefunc(WorldMapFrame, "OnMapChanged", function() end)\n'
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "HunterCoop").mkdir()
+            (root / "RareHunter").mkdir()
+            (root / "HunterCoop" / "safe.lua").write_text(source, encoding="utf-8")
+            errors: list[str] = []
+            validate.check_worldmap_taint(errors, root=temp)
+            self.assertEqual(errors, [])
+
+
 class ContractTests(unittest.TestCase):
     def test_repository_versions_and_contracts_match(self):
         errors: list[str] = []

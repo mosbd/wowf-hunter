@@ -645,29 +645,31 @@ function ns:OpenQuestDetails(qid)
     if not qid then
         return false
     end
+    -- 禁止从插件调用 QuestMapFrame_OpenToQuestDetails / ShowUIPanel：
+    -- 这两条路径会打开并污染 WorldMapFrame，导致随后 Shift+点击原生地图标记被拦截。
     if C_QuestLog and C_QuestLog.SetSelectedQuest then
         pcall(C_QuestLog.SetSelectedQuest, qid)
     end
-    if QuestMapFrame_OpenToQuestDetails then
-        local ok = pcall(QuestMapFrame_OpenToQuestDetails, qid)
-        if ok then
-            return true
+    local title = nil
+    if C_QuestLog and C_QuestLog.GetTitleForQuestID then
+        local okT, tVal = pcall(C_QuestLog.GetTitleForQuestID, qid)
+        if okT and tVal and not ns.IsSecret(tVal) and tVal ~= "" then
+            title = tVal
         end
     end
-    if ShowUIPanel and QuestLogFrame then
-        pcall(ShowUIPanel, QuestLogFrame)
-        local idx = nil
-        if C_QuestLog and C_QuestLog.GetLogIndexForQuestID then
-            idx = SafeQuestCall(C_QuestLog.GetLogIndexForQuestID, qid)
-        elseif GetQuestLogIndexByID then
-            idx = SafeQuestCall(GetQuestLogIndexByID, qid)
-        end
-        if idx and SelectQuestLogEntry then
-            pcall(SelectQuestLogEntry, idx)
-        end
-        return true
+    title = title or ("任务#" .. tostring(qid))
+    local hint = nil
+    if self.GetQuestObjectiveHint then
+        hint = self:GetQuestObjectiveHint(qid)
     end
-    return false
+    if self.Print then
+        if hint and hint ~= "" then
+            self:Print(string.format("任务详情：《%s》 · %s  （按 L 打开任务日志）", title, hint))
+        else
+            self:Print(string.format("任务详情：《%s》  （按 L 打开任务日志）", title))
+        end
+    end
+    return true
 end
 
 local function IsQuestWatchedSafe(qid)

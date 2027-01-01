@@ -51,6 +51,11 @@
 11. **登录瞬间已装备物品的 `GetItemInfo` 经常未缓存**
    * `PLAYER_LOGIN` 时 `GetInventoryItemLink("player", slot)` 往往已有链接，但 `C_Item.GetItemInfo(link)` / `GetItemInfo(link)` 仍返回 `nil`。此时若把该槽记成 `{ score = 0, dps = 0 }`，分装比对会把身上的同款武器误报成巨大升级，并把 `0:0` 通过 `GEAR` 同步给队友。
    * 已装备但未缓存的槽位必须标为未完成，禁止写入 `0/0`；可调用 `C_Item.RequestLoadItemDataByID`，并在 `PLAYER_ENTERING_WORLD` 与 `GET_ITEM_INFO_RECEIVED` 后重扫、再 `SendGearSync()`。悬停比对必须现场读取当前装备槽，不能只信登录快照。
+12. **`WorldMapFrame` 污染会拦截原生地图标记的 Shift+点击**
+   * `1.60.1` 使用现代地图画布。插件若调用 `WorldMapFrame:AddDataProvider`、`AddCanvasClickHandler`、`WorldMapFrame:SetScript`，或向 `WorldMapFrame` / `ScrollContainer` / `GetCanvas()` 写入自定义字段，会污染大地图钉池与点击路径。
+   * 从插件不安全代码调用 `ToggleWorldMap`、`ShowUIPanel(WorldMapFrame)`、`QuestMapFrame_OpenToQuestDetails`，或把监视帧/工具条直接挂到 `WorldMapFrame` / `ScrollContainer`，同样会污染大地图。此后玩家在 `WorldMapFrame` 上 Shift+点击原生用户标记（提示为 `地图标记分享`）会走 `ChatEdit_InsertLink`，并弹出 `ADDON_ACTION_BLOCKED`。
+   * 正确做法：独立覆盖层挂到 `WorldMapFrame:GetCanvas()`；用 `WorldMapFrame:HookScript("OnShow")` / `OnHide` 与 `hooksecurefunc(WorldMapFrame, "OnMapChanged", ...)` 刷新；监视帧挂 `UIParent`。插件引用放在 local / namespace 表，禁止 `SetScript` 替换暴雪脚本，禁止向暴雪地图框写键，禁止拦截原生标记的 Shift+点击，禁止挂钩 `ChatEdit_InsertLink`。
+   * 打开任务详情时只调用 `C_QuestLog.SetSelectedQuest`，并提示玩家按 `L` 打开原生日志。打开副本地图时若大地图尚未显示，提示玩家按 `M`，等硬件按键打开后再刷新覆盖层。
 
 ## 3. UI 布局与模板实测经验
 
