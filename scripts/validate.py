@@ -607,7 +607,7 @@ def check_goblin_flip_contract(errors: list[str], root: str | None = None) -> No
         except OSError as exc:
             errors.append(f"[GOBLIN-FLIP] cannot read {rel}: {exc}")
     toc = texts.get("GoblinFlip/GoblinFlip.toc", "")
-    for needle in ("## Interface: 16001", "## Version: 0.3.1", "## SavedVariables: GoblinFlipDB"):
+    for needle in ("## Interface: 16001", "## Version: 0.3.2", "## SavedVariables: GoblinFlipDB"):
         if needle not in toc:
             errors.append(f"[GOBLIN-FLIP] GoblinFlip.toc missing {needle}")
     toc_files = [line.strip() for line in toc.splitlines() if line.strip() and not line.strip().startswith("#")]
@@ -636,9 +636,36 @@ def check_goblin_flip_contract(errors: list[str], root: str | None = None) -> No
         if needle not in core:
             errors.append(f"[GOBLIN-FLIP] Core.lua missing required guard: {needle}")
     watchlist = texts.get("GoblinFlip/Watchlist.lua", "")
-    for needle in ("WATCHLIST_BUILTIN", "2447", "宁神花", "765", "银叶草", "785", "魔皇草", "watchlistExtra", "watchlistHidden"):
+    for needle in (
+        "WATCHLIST_BUILTIN",
+        "249409",
+        "天蓝染料",
+        "249429",
+        "无瑕鳞片",
+        "273125",
+        "巫妖的食指",
+        "273128",
+        "造物者火花",
+        "249424",
+        "玫瑰盖菇",
+        "250072",
+        "迅击肉排",
+        "12363",
+        "奥术水晶",
+        "16204",
+        "幻影之尘",
+        "watchlistExtra",
+        "watchlistHidden",
+    ):
         if needle not in watchlist:
             errors.append(f"[GOBLIN-FLIP] Watchlist.lua missing required guard: {needle}")
+    builtin_ids = [int(match) for match in re.findall(r"itemID\s*=\s*(\d+)", watchlist)]
+    if len(builtin_ids) != len(set(builtin_ids)):
+        errors.append("[GOBLIN-FLIP] Watchlist.lua builtin itemIDs must be unique")
+    if not (50 <= len(builtin_ids) <= 70):
+        errors.append(
+            f"[GOBLIN-FLIP] Watchlist.lua builtin count {len(builtin_ids)} must stay between 50 and 70"
+        )
     watch_scanner = texts.get("GoblinFlip/WatchlistScanner.lua", "")
     for needle in (
         "C_AuctionHouse.SendSearchQuery",
