@@ -17,8 +17,15 @@ local _, ns = ...
 -- tiers = { { price = p1, qty = q1 }, { price = p2, qty = q2 }, ... }，
 -- 并给出 totalQty、listingCount、minUnit、medianUnit。
 -- 同时保留 minUnitBuyout / secondUnitBuyout 作为最低层与第二层单价。
+-- 全服快照可达 27 万+ 挂单：IngestListing 只累加 tierQty / totalQty / listingCount，
+-- 并用 O(1) 跟踪最便宜 1 条 cheapestListing（listings = { cheapest }），禁止把每条
+-- 挂单塞进 unitPrices 或 listings 后再在单帧里全量排序。
+-- FinalizeAggregates 只对每个物品的 distinct 价格层排序。
+-- lastSnapshot[itemID].tiers 只保留最低 MAX_SAVED_TIERS 层；history[itemID] 不存 tiers。
 -- priceHistory[itemID]：最近 14 次扫描的最低单价样本、medianUnit、seenScans、lastScanAt。
--- 每帧最多处理 CHUNK_SIZE 条，避免 15000+ 挂单卡死客户端。
+-- 每帧最多处理 CHUNK_SIZE 条。实机有 C_Timer 时，扫完后按 FINALIZE_CHUNK_SIZE 个
+-- itemID 分帧整理盘口，状态显示「整理盘口 xx%」，再 PublishDeals 并提示扫描完成。
+-- 单测直接调用 FinalizeAggregates / FinishScan，或客户端没有 C_Timer 时，仍同步完成。
 -- StartFullScan 必须在 pcall(ReplicateItems) 之前设置 waiting=true，防止同步
 -- REPLICATE_ITEM_LIST_UPDATE 被漏接。若事件未到但 GetNumReplicateItems()>0，
 -- 2.5s 早检立即 BeginProcessReplicateList，不必空等 12s。
@@ -29,22 +36,31 @@ local SCAN_COOLDOWN_SEC = 15 * 60
 local HISTORY_CAP = 14
 local SCAN_WAIT_SEC = 12
 local SCAN_EARLY_CHECK_SEC = 2.5
+local MAX_SAVED_TIERS = 5
+local FINALIZE_CHUNK_SIZE = 500
 
 ns.SCAN_CHUNK_SIZE = CHUNK_SIZE
 ns.SCAN_COOLDOWN_SEC = SCAN_COOLDOWN_SEC
 ns.SCAN_WAIT_SEC = SCAN_WAIT_SEC
 ns.SCAN_EARLY_CHECK_SEC = SCAN_EARLY_CHECK_SEC
 ns.PRICE_HISTORY_CAP = HISTORY_CAP
+ns.MAX_SAVED_TIERS = MAX_SAVED_TIERS
+ns.FINALIZE_CHUNK_SIZE = FINALIZE_CHUNK_SIZE
 
 local scanState = {
     waiting = false,
     processing = false,
+    finalizing = false,
     reeval = false,
     index = 0,
     total = 0,
     startedAt = 0,
     aggregates = {},
     pendingItems = {},
+    finalizeIDs = {},
+    finalizeIndex = 1,
+    finalizePhase = nil,
+    finalizeNow = 0,
 }
 
 ns.scanState = scanState
@@ -249,7 +265,33 @@ end
 function ns.BeginAggregation()
     scanState.aggregates = {}
     scanState.pendingItems = {}
+    scanState.finalizing = false
+    scanState.finalizeIDs = {}
+    scanState.finalizeIndex = 1
+    scanState.finalizePhase = nil
+    scanState.finalizeNow = 0
     return scanState.aggregates
+end
+
+local function ListingIsCheaper(listing, current)
+    if type(current) ~= "table" then
+        return true
+    end
+    local unit = tonumber(listing.unitBuyout) or 0
+    local curUnit = tonumber(current.unitBuyout) or 0
+    if unit ~= curUnit then
+        return unit < curUnit
+    end
+    return (tonumber(listing.buyoutPrice) or 0) < (tonumber(current.buyoutPrice) or 0)
+end
+
+local function RememberCheapestListing(bucket, listing)
+    if ListingIsCheaper(listing, bucket.cheapestListing) then
+        bucket.cheapestListing = listing
+    end
+    bucket.listings = bucket.listings or {}
+    bucket.listings[1] = bucket.cheapestListing
+    bucket.listings[2] = nil
 end
 
 function ns.IngestListing(listing, aggregates)
@@ -280,7 +322,7 @@ function ns.IngestListing(listing, aggregates)
             minUnitBuyout = nil,
             secondUnitBuyout = nil,
             listings = {},
-            unitPrices = {},
+            cheapestListing = nil,
             tierQty = {},
             tiers = {},
             classID = listing.classID,
@@ -296,9 +338,8 @@ function ns.IngestListing(listing, aggregates)
     end
     bucket.listingCount = bucket.listingCount + 1
     bucket.totalQty = bucket.totalQty + count
-    bucket.unitPrices[#bucket.unitPrices + 1] = unit
     bucket.tierQty[unit] = (bucket.tierQty[unit] or 0) + count
-    bucket.listings[#bucket.listings + 1] = listing
+    RememberCheapestListing(bucket, listing)
     if listing.name and listing.name ~= "" then
         bucket.name = listing.name
     end
@@ -316,47 +357,62 @@ function ns.IngestListing(listing, aggregates)
     end
 end
 
+function ns.FinalizeBucket(bucket)
+    if type(bucket) ~= "table" then
+        return bucket
+    end
+    local prices = {}
+    for price in pairs(bucket.tierQty or {}) do
+        prices[#prices + 1] = price
+    end
+    table.sort(prices)
+    local tiers = {}
+    for i = 1, #prices do
+        local price = prices[i]
+        tiers[i] = { price = price, qty = bucket.tierQty[price] }
+    end
+    bucket.tiers = tiers
+    bucket.minUnit = prices[1]
+    bucket.minUnitBuyout = prices[1]
+    bucket.secondUnitBuyout = prices[2]
+    bucket.medianUnit = ns.QuantityMedian(tiers, bucket.totalQty)
+    local cheapest = bucket.cheapestListing
+    if type(cheapest) ~= "table" and type(bucket.listings) == "table" then
+        cheapest = bucket.listings[1]
+    end
+    if type(cheapest) == "table" then
+        cheapest.listingCount = bucket.listingCount
+        cheapest.name = cheapest.name or bucket.name
+        cheapest.classID = cheapest.classID or bucket.classID
+        cheapest.vendorSellPrice = cheapest.vendorSellPrice or bucket.vendorSellPrice
+        bucket.cheapestListing = cheapest
+        bucket.listings = { cheapest }
+    else
+        bucket.listings = {}
+    end
+    bucket.unitPrices = nil
+    return bucket
+end
+
 function ns.FinalizeAggregates(aggregates)
     aggregates = aggregates or scanState.aggregates
     for _, bucket in pairs(aggregates) do
-        table.sort(bucket.unitPrices)
-        table.sort(bucket.listings, function(a, b)
-            if a.unitBuyout ~= b.unitBuyout then
-                return a.unitBuyout < b.unitBuyout
-            end
-            return a.buyoutPrice < b.buyoutPrice
-        end)
-        local prices = {}
-        for price in pairs(bucket.tierQty or {}) do
-            prices[#prices + 1] = price
-        end
-        table.sort(prices)
-        local tiers = {}
-        for i = 1, #prices do
-            local price = prices[i]
-            tiers[i] = { price = price, qty = bucket.tierQty[price] }
-        end
-        bucket.tiers = tiers
-        bucket.minUnit = prices[1]
-        bucket.minUnitBuyout = prices[1]
-        bucket.secondUnitBuyout = prices[2]
-        bucket.medianUnit = ns.QuantityMedian(tiers, bucket.totalQty)
-        for i = 1, #bucket.listings do
-            bucket.listings[i].listingCount = bucket.listingCount
-            bucket.listings[i].name = bucket.listings[i].name or bucket.name
-            bucket.listings[i].classID = bucket.listings[i].classID or bucket.classID
-            bucket.listings[i].vendorSellPrice = bucket.listings[i].vendorSellPrice or bucket.vendorSellPrice
-        end
+        ns.FinalizeBucket(bucket)
     end
     return aggregates
 end
 
-local function CopyTiers(tiers)
+local function CopyTiers(tiers, maxCount)
     local out = {}
     if type(tiers) ~= "table" then
         return out
     end
-    for i = 1, #tiers do
+    local n = #tiers
+    maxCount = tonumber(maxCount)
+    if maxCount and maxCount > 0 and n > maxCount then
+        n = maxCount
+    end
+    for i = 1, n do
         local tier = tiers[i]
         out[i] = {
             price = tonumber(tier.price) or 0,
@@ -385,7 +441,7 @@ function ns.MergeLastSnapshot(db, aggregates, scanAt, source)
                 totalQty = bucket.totalQty,
                 vendorSellPrice = bucket.vendorSellPrice,
                 quality = bucket.quality,
-                tiers = CopyTiers(bucket.tiers),
+                tiers = CopyTiers(bucket.tiers, MAX_SAVED_TIERS),
                 scannedAt = scanAt,
                 source = source or "scan",
             }
@@ -395,7 +451,6 @@ function ns.MergeLastSnapshot(db, aggregates, scanAt, source)
                 medianUnit = snap.medianUnit,
                 listingCount = snap.listingCount,
                 totalQty = snap.totalQty,
-                tiers = CopyTiers(bucket.tiers),
                 lastSeenAt = scanAt,
                 source = snap.source,
             }
@@ -436,7 +491,7 @@ function ns.UpdatePriceHistory(db, aggregates, scanAt)
             rich.medianUnit = hist.medianUnit
             rich.listingCount = bucket.listingCount
             rich.totalQty = bucket.totalQty
-            rich.tiers = CopyTiers(bucket.tiers)
+            rich.tiers = nil
             rich.lastSeenAt = scanAt
         end
     end
@@ -456,8 +511,18 @@ function ns.ReevaluatePendingItems()
             bucket.subClassID = meta.subClassID or bucket.subClassID
             bucket.vendorSellPrice = meta.vendorSellPrice or bucket.vendorSellPrice
             bucket.quality = meta.itemQuality or bucket.quality
-            for i = 1, #bucket.listings do
-                local listing = bucket.listings[i]
+            local listings = bucket.listings or {}
+            for i = 1, #listings do
+                local listing = listings[i]
+                listing.name = meta.itemName or listing.name
+                listing.classID = meta.classID or listing.classID
+                listing.subClassID = meta.subClassID or listing.subClassID
+                listing.vendorSellPrice = meta.vendorSellPrice or listing.vendorSellPrice
+                listing.quality = meta.itemQuality or listing.quality
+                listing.pendingItem = false
+            end
+            if type(bucket.cheapestListing) == "table" then
+                local listing = bucket.cheapestListing
                 listing.name = meta.itemName or listing.name
                 listing.classID = meta.classID or listing.classID
                 listing.subClassID = meta.subClassID or listing.subClassID
@@ -510,18 +575,35 @@ local function PublishDeals()
     end
 end
 
-function ns.FinishScan()
+local function CollectAggregateIDs(aggregates)
+    local ids = {}
+    for itemID in pairs(aggregates or {}) do
+        ids[#ids + 1] = itemID
+    end
+    return ids
+end
+
+local function PersistScanSlice(ids, startIndex, lastIndex, scanAt)
+    if not ns.db then
+        return
+    end
+    local slice = {}
+    local aggregates = scanState.aggregates or {}
+    for i = startIndex, lastIndex do
+        local itemID = ids[i]
+        slice[itemID] = aggregates[itemID]
+    end
+    ns.UpdatePriceHistory(ns.db, slice, scanAt)
+    ns.MergeLastSnapshot(ns.db, slice, scanAt, "replicate")
+end
+
+local function CompleteScan()
     scanState.processing = false
     scanState.waiting = false
-    ns.FinalizeAggregates(scanState.aggregates)
-    local now = (time and time()) or 0
-    -- 先按扫描前的历史估价，再写入本次最低价，避免当次低价把参考中位价拉低。
-    ns.evalPriceHistory = ns.SnapshotPriceHistory(ns.db)
-    PublishDeals()
+    scanState.finalizing = false
+    scanState.finalizePhase = nil
     if ns.db then
-        ns.UpdatePriceHistory(ns.db, scanState.aggregates, now)
-        ns.MergeLastSnapshot(ns.db, scanState.aggregates, now, "replicate")
-        ns.db.lastScanAt = now
+        ns.db.lastScanAt = scanState.finalizeNow or ((time and time()) or 0)
     end
     if next(scanState.pendingItems) ~= nil then
         scanState.reeval = true
@@ -544,6 +626,129 @@ function ns.FinishScan()
     if ns.SetScanStatus then
         ns:SetScanStatus("扫描完成 " .. tostring(dealCount) .. " 条")
     end
+end
+
+local function PublishScanDeals()
+    -- 先按扫描前的历史估价，再写入本次最低价，避免当次低价把参考中位价拉低。
+    ns.evalPriceHistory = ns.SnapshotPriceHistory(ns.db)
+    PublishDeals()
+end
+
+function ns.FinishScan()
+    scanState.waiting = false
+    scanState.finalizing = false
+    ns.FinalizeAggregates(scanState.aggregates)
+    scanState.finalizeNow = (time and time()) or 0
+    PublishScanDeals()
+    if ns.db then
+        ns.UpdatePriceHistory(ns.db, scanState.aggregates, scanState.finalizeNow)
+        ns.MergeLastSnapshot(ns.db, scanState.aggregates, scanState.finalizeNow, "replicate")
+    end
+    CompleteScan()
+end
+
+local function SetFinalizeStatus()
+    local ids = scanState.finalizeIDs or {}
+    local total = #ids
+    local done = math.max(0, (scanState.finalizeIndex or 1) - 1)
+    local pct = 0
+    if total > 0 then
+        pct = math.floor((done / total) * 100)
+        if pct > 100 then
+            pct = 100
+        end
+    else
+        pct = 100
+    end
+    if scanState.finalizePhase == "persist" then
+        pct = 50 + math.floor(pct / 2)
+        if pct > 100 then
+            pct = 100
+        end
+    else
+        pct = math.floor(pct / 2)
+    end
+    if ns.SetScanStatus then
+        ns:SetScanStatus("整理盘口 " .. tostring(pct) .. "%")
+    end
+end
+
+function ns.ProcessFinishChunk()
+    if not scanState.finalizing then
+        return false
+    end
+    local ids = scanState.finalizeIDs or {}
+    local total = #ids
+    local startIndex = scanState.finalizeIndex or 1
+    if scanState.finalizePhase == "finalize" then
+        local last = math.min(total, startIndex + FINALIZE_CHUNK_SIZE - 1)
+        local aggregates = scanState.aggregates or {}
+        for i = startIndex, last do
+            ns.FinalizeBucket(aggregates[ids[i]])
+        end
+        scanState.finalizeIndex = last + 1
+        SetFinalizeStatus()
+        if scanState.finalizeIndex <= total then
+            if _G.C_Timer and _G.C_Timer.After then
+                _G.C_Timer.After(0, function()
+                    ns.ProcessFinishChunk()
+                end)
+            else
+                return ns.ProcessFinishChunk()
+            end
+            return false
+        end
+        PublishScanDeals()
+        scanState.finalizePhase = "persist"
+        scanState.finalizeIndex = 1
+        if total <= 0 then
+            CompleteScan()
+            return true
+        end
+        if _G.C_Timer and _G.C_Timer.After then
+            _G.C_Timer.After(0, function()
+                ns.ProcessFinishChunk()
+            end)
+            return false
+        end
+        return ns.ProcessFinishChunk()
+    end
+    if scanState.finalizePhase == "persist" then
+        local last = math.min(total, startIndex + FINALIZE_CHUNK_SIZE - 1)
+        if total > 0 then
+            PersistScanSlice(ids, startIndex, last, scanState.finalizeNow)
+        end
+        scanState.finalizeIndex = last + 1
+        SetFinalizeStatus()
+        if scanState.finalizeIndex <= total then
+            if _G.C_Timer and _G.C_Timer.After then
+                _G.C_Timer.After(0, function()
+                    ns.ProcessFinishChunk()
+                end)
+            else
+                return ns.ProcessFinishChunk()
+            end
+            return false
+        end
+        CompleteScan()
+        return true
+    end
+    CompleteScan()
+    return true
+end
+
+function ns.BeginChunkedFinishScan()
+    scanState.waiting = false
+    scanState.processing = true
+    scanState.finalizing = true
+    scanState.finalizeNow = (time and time()) or 0
+    scanState.finalizeIDs = CollectAggregateIDs(scanState.aggregates)
+    scanState.finalizeIndex = 1
+    scanState.finalizePhase = "finalize"
+    if ns.SetScanStatus then
+        ns:SetScanStatus("整理盘口 0%")
+    end
+    return ns.ProcessFinishChunk()
 end
 
 function ns.ProcessScanChunk(chunkSize)
@@ -573,7 +778,11 @@ function ns.ProcessScanChunk(chunkSize)
         ns:SetScanStatus("扫描中 " .. tostring(pct) .. "%...")
     end
     if done then
-        ns.FinishScan()
+        if _G.C_Timer and _G.C_Timer.After then
+            ns.BeginChunkedFinishScan()
+        else
+            ns.FinishScan()
+        end
         return true
     end
     if _G.C_Timer and _G.C_Timer.After then
@@ -646,7 +855,7 @@ function ns.OnReplicateScanTimeout()
 end
 
 function ns.StartFullScan()
-    if scanState.processing or scanState.waiting then
+    if scanState.processing or scanState.waiting or scanState.finalizing then
         ns:Print("正在扫描中，请稍候。")
         return false
     end

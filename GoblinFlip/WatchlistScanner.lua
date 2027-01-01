@@ -419,7 +419,7 @@ function ns.StartWatchlistScan()
     if watchState.running then
         return ns.StopWatchlistScan()
     end
-    if ns.scanState and (ns.scanState.processing or ns.scanState.waiting) then
+    if ns.scanState and (ns.scanState.processing or ns.scanState.waiting or ns.scanState.finalizing) then
         ns:Print("正在全服快照扫描中，请稍候。")
         return false
     end

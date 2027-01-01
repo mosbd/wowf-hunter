@@ -672,6 +672,11 @@ def check_goblin_flip_contract(errors: list[str], root: str | None = None) -> No
         "OnReplicateEarlyCheck",
         "SCAN_EARLY_CHECK_SEC",
         "快照冷却中，可先用扫硬通货",
+        "MAX_SAVED_TIERS",
+        "FINALIZE_CHUNK_SIZE",
+        "cheapestListing",
+        "整理盘口",
+        "BeginChunkedFinishScan",
     ):
         if needle not in scanner:
             errors.append(f"[GOBLIN-FLIP] Scanner.lua missing required guard: {needle}")
@@ -679,6 +684,10 @@ def check_goblin_flip_contract(errors: list[str], root: str | None = None) -> No
         errors.append("[GOBLIN-FLIP] Scanner.lua must not call QueryAuctionItems on 16001")
     if re.search(r"\bminBid\b", scanner) and "不使用 minBid" not in scanner and "绝不回退到 minBid" not in scanner:
         errors.append("[GOBLIN-FLIP] Scanner.lua must ignore bid-only listings and not fall back to minBid")
+    if "unitPrices[#bucket.unitPrices" in scanner or "bucket.listings[#bucket.listings" in scanner:
+        errors.append("[GOBLIN-FLIP] Scanner.lua must not retain every replicate listing in unitPrices/listings")
+    if "table.sort(bucket.listings" in scanner or "table.sort(bucket.unitPrices" in scanner:
+        errors.append("[GOBLIN-FLIP] Scanner.lua must not sort every replicate listing at scan finish")
     arbitrage = texts.get("GoblinFlip/Arbitrage.lua", "")
     for needle in ("VENDOR", "GAP", "SNIPE", "maxSingleRatio", "ahCutRate", "EvaluateGapDeal", "EvaluateVendorSweep"):
         if needle not in arbitrage:

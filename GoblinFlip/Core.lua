@@ -93,6 +93,19 @@ function ns.SanitizeDB(db)
     if type(db.lastSnapshot) ~= "table" then
         db.lastSnapshot = {}
     end
+    local maxSavedTiers = math.max(1, math.floor(tonumber(ns.MAX_SAVED_TIERS) or 5))
+    for _, snap in pairs(db.lastSnapshot) do
+        if type(snap) == "table" and type(snap.tiers) == "table" then
+            while #snap.tiers > maxSavedTiers do
+                table.remove(snap.tiers)
+            end
+        end
+    end
+    for _, hist in pairs(db.history) do
+        if type(hist) == "table" then
+            hist.tiers = nil
+        end
+    end
     if type(db.watchlistExtra) ~= "table" then
         db.watchlistExtra = {}
     end
