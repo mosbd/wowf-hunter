@@ -14,7 +14,7 @@ local filterKind = "ALL"
 local scrollOffset = 0
 local dismissed = {}
 local rowPool = {}
-local scanStatusText = "打开拍卖行后可全服扫漏"
+local scanStatusText = "打开拍卖行后可扫硬通货或拉全服快照"
 
 local function ApplyShadow(fontStr)
     if not fontStr then
@@ -181,16 +181,25 @@ local function RefreshScanButton()
     if not panel then
         return
     end
+    if panel.watchBtn then
+        if ns.IsWatchlistScanRunning and ns.IsWatchlistScanRunning() then
+            panel.watchBtn.label:SetText("停止扫描")
+            panel.watchBtn.bg:SetColorTexture(0.42, 0.18, 0.10, 0.95)
+        else
+            panel.watchBtn.label:SetText("扫硬通货")
+            panel.watchBtn.bg:SetColorTexture(0.28, 0.22, 0.08, 0.95)
+        end
+    end
     local state = ns.scanState
     if state and (state.processing or state.waiting) then
-        panel.scanBtn.label:SetText(scanStatusText)
+        panel.scanBtn.label:SetText("快照扫描中")
         return
     end
     local remain = ns.GetScanCooldownRemaining and ns.GetScanCooldownRemaining() or 0
     if remain > 0 then
         panel.scanBtn.label:SetText("冷却 " .. ns.FormatCooldown(remain))
     else
-        panel.scanBtn.label:SetText("全服扫漏")
+        panel.scanBtn.label:SetText("全服快照")
     end
 end
 
@@ -472,8 +481,20 @@ function ns:InitFlipPanel()
         prev = btn
     end
 
-    local scanBtn = MakeButton(panel, 120, 22, "全服扫漏")
-    scanBtn:SetPoint("TOPLEFT", minusBtn, "BOTTOMLEFT", 0, -8)
+    local watchBtn = MakeButton(panel, 148, 22, "扫硬通货")
+    watchBtn:SetPoint("TOPLEFT", minusBtn, "BOTTOMLEFT", 0, -8)
+    watchBtn.bg:SetColorTexture(0.28, 0.22, 0.08, 0.95)
+    watchBtn:SetScript("OnClick", function()
+        dismissed = {}
+        if ns.StartWatchlistScan then
+            ns.StartWatchlistScan()
+        end
+        RefreshScanButton()
+    end)
+    panel.watchBtn = watchBtn
+
+    local scanBtn = MakeButton(panel, 148, 22, "全服快照")
+    scanBtn:SetPoint("LEFT", watchBtn, "RIGHT", 8, 0)
     scanBtn:SetScript("OnClick", function()
         dismissed = {}
         if ns.StartFullScan then
@@ -484,7 +505,7 @@ function ns:InitFlipPanel()
     panel.scanBtn = scanBtn
 
     local statusLine = MakeFont(panel, 11)
-    statusLine:SetPoint("TOPLEFT", scanBtn, "BOTTOMLEFT", 0, -6)
+    statusLine:SetPoint("TOPLEFT", watchBtn, "BOTTOMLEFT", 0, -6)
     statusLine:SetPoint("RIGHT", panel, "RIGHT", -12, 0)
     statusLine:SetJustifyH("LEFT")
     panel.statusLine = statusLine
@@ -523,7 +544,7 @@ function ns:InitFlipPanel()
 
     local emptyText = MakeFont(list, 12)
     emptyText:SetPoint("CENTER", list, "CENTER", 0, 0)
-    emptyText:SetText("暂无捡漏结果，先点【全服扫漏】")
+    emptyText:SetText("暂无捡漏结果，先点【扫硬通货】")
     panel.emptyText = emptyText
 
     for slot = 1, VISIBLE_ROWS do

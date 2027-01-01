@@ -18,7 +18,7 @@ HunterCoop/          双人任务对齐、30大副本多层平面图与闭环路
   MainPanel.lua      【副本导游】主页签（按初/进/中阶可折叠导航 + 任务/跑图双子视图）
   RouteTracker.lua   屏幕侧边路牌 + WorldMapFrame 副本地图拼接画布与 Alt+左键双机打点
   TacticalHUD.lua    顶部通知卡、指哪讲哪双人对照卡、双猎战术坞与快捷键代理
-GoblinFlip/          独立拍卖行捡漏：ReplicateItems 全服快照、30金本金套利与无污染侧栏
+GoblinFlip/          独立拍卖行捡漏：硬通货精扫、全服快照、30金本金套利与无污染侧栏
 scripts/
   validate.py        强制静态门禁（GBK/真实 Lua 语法/版本与数据契约/镜像/隐私/文档治理）
   deploy.example.ps1 本地与双机 SSH 部署脱敏模板（实际 deploy.ps1 已由 .gitignore 忽略）

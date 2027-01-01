@@ -345,12 +345,65 @@ function ns.FinalizeAggregates(aggregates)
     return aggregates
 end
 
+local function CopyTiers(tiers)
+    local out = {}
+    if type(tiers) ~= "table" then
+        return out
+    end
+    for i = 1, #tiers do
+        local tier = tiers[i]
+        out[i] = {
+            price = tonumber(tier.price) or 0,
+            qty = tonumber(tier.qty) or 0,
+        }
+    end
+    return out
+end
+
+function ns.MergeLastSnapshot(db, aggregates, scanAt, source)
+    db = db or ns.db
+    if type(db) ~= "table" then
+        return
+    end
+    db.lastSnapshot = db.lastSnapshot or {}
+    db.history = db.history or {}
+    scanAt = scanAt or ((time and time()) or 0)
+    for itemID, bucket in pairs(aggregates or {}) do
+        if type(bucket) == "table" then
+            local snap = {
+                itemID = bucket.itemID or itemID,
+                name = bucket.name,
+                minUnit = bucket.minUnit or bucket.minUnitBuyout,
+                medianUnit = bucket.medianUnit,
+                listingCount = bucket.listingCount,
+                totalQty = bucket.totalQty,
+                vendorSellPrice = bucket.vendorSellPrice,
+                quality = bucket.quality,
+                tiers = CopyTiers(bucket.tiers),
+                scannedAt = scanAt,
+                source = source or "scan",
+            }
+            db.lastSnapshot[itemID] = snap
+            db.history[itemID] = {
+                minUnit = snap.minUnit,
+                medianUnit = snap.medianUnit,
+                listingCount = snap.listingCount,
+                totalQty = snap.totalQty,
+                tiers = CopyTiers(bucket.tiers),
+                lastSeenAt = scanAt,
+                source = snap.source,
+            }
+        end
+    end
+end
+
 function ns.UpdatePriceHistory(db, aggregates, scanAt)
     db = db or ns.db
     if type(db) ~= "table" then
         return
     end
     db.priceHistory = db.priceHistory or {}
+    db.history = db.history or {}
     scanAt = scanAt or ((time and time()) or 0)
     for itemID, bucket in pairs(aggregates or {}) do
         local unit = bucket.minUnit or bucket.minUnitBuyout
@@ -368,6 +421,17 @@ function ns.UpdatePriceHistory(db, aggregates, scanAt)
             hist.medianUnit = ns.Median(hist.samples)
             hist.seenScans = (tonumber(hist.seenScans) or 0) + 1
             hist.lastScanAt = scanAt
+            local rich = db.history[itemID]
+            if type(rich) ~= "table" then
+                rich = {}
+                db.history[itemID] = rich
+            end
+            rich.minUnit = unit
+            rich.medianUnit = hist.medianUnit
+            rich.listingCount = bucket.listingCount
+            rich.totalQty = bucket.totalQty
+            rich.tiers = CopyTiers(bucket.tiers)
+            rich.lastSeenAt = scanAt
         end
     end
 end
@@ -401,7 +465,7 @@ function ns.ReevaluatePendingItems()
     return not stillPending
 end
 
-local function SnapshotPriceHistory(db)
+function ns.SnapshotPriceHistory(db)
     local snap = {}
     if type(db) ~= "table" or type(db.priceHistory) ~= "table" then
         return snap
@@ -446,10 +510,11 @@ function ns.FinishScan()
     ns.FinalizeAggregates(scanState.aggregates)
     local now = (time and time()) or 0
     -- 先按扫描前的历史估价，再写入本次最低价，避免当次低价把参考中位价拉低。
-    ns.evalPriceHistory = SnapshotPriceHistory(ns.db)
+    ns.evalPriceHistory = ns.SnapshotPriceHistory(ns.db)
     PublishDeals()
     if ns.db then
         ns.UpdatePriceHistory(ns.db, scanState.aggregates, now)
+        ns.MergeLastSnapshot(ns.db, scanState.aggregates, now, "replicate")
         ns.db.lastScanAt = now
     end
     if next(scanState.pendingItems) ~= nil then
@@ -534,13 +599,40 @@ function ns.BeginProcessReplicateList()
     ns.ProcessScanChunk(CHUNK_SIZE)
 end
 
+function ns.OnReplicateScanTimeout()
+    if not scanState.waiting then
+        return false
+    end
+    scanState.waiting = false
+    local api = _G.C_AuctionHouse
+    local total = 0
+    if api and api.GetNumReplicateItems then
+        local ok, n = pcall(api.GetNumReplicateItems)
+        total = ok and SafeNumber(n) or 0
+    end
+    if total and total > 0 then
+        ns:Print("全服快照等待超时，改用已缓存的 " .. tostring(total) .. " 条挂单。")
+        ns.BeginProcessReplicateList()
+        return true
+    end
+    ns:Print("快照冷却中，可先用扫硬通货。")
+    if ns.SetScanStatus then
+        ns:SetScanStatus("快照冷却中，可先用扫硬通货")
+    end
+    return false
+end
+
 function ns.StartFullScan()
     if scanState.processing or scanState.waiting then
         ns:Print("正在扫描中，请稍候。")
         return false
     end
+    if ns.IsWatchlistScanRunning and ns.IsWatchlistScanRunning() then
+        ns:Print("正在扫硬通货，请先停止或等它完成。")
+        return false
+    end
     if not ns.IsAuctionHouseShown() then
-        ns:Print("请先打开拍卖行，再点【全服扫漏】。")
+        ns:Print("请先打开拍卖行，再点【全服快照】。")
         return false
     end
     local remain = ns.GetScanCooldownRemaining()
@@ -569,13 +661,7 @@ function ns.StartFullScan()
     ns:Print("已请求全服拍卖快照，正在等待服务器返回。")
     if _G.C_Timer and _G.C_Timer.After then
         _G.C_Timer.After(SCAN_WAIT_SEC, function()
-            if scanState.waiting then
-                scanState.waiting = false
-                ns:Print("等待全服快照超时，请确认拍卖行仍打开后重试。")
-                if ns.SetScanStatus then
-                    ns:SetScanStatus("快照超时")
-                end
-            end
+            ns.OnReplicateScanTimeout()
         end)
     end
     return true
@@ -614,6 +700,9 @@ function ns:InitScanner()
             end
         elseif event == "AUCTION_HOUSE_CLOSED" then
             scanState.waiting = false
+            if ns.StopWatchlistScan then
+                ns.StopWatchlistScan()
+            end
             if ns.HideFlipPanel then
                 ns:HideFlipPanel()
             end
