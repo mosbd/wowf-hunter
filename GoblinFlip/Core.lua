@@ -3,7 +3,7 @@ local addonName, ns = ...
 -- GoblinFlip 核心：SavedVariables 默认值、秘密值守卫、货币格式化与斜杠指令。
 -- 本插件独立于 RareHunter / HunterCoop，不写入 WowfHunterFrame 四页签顶栏。
 
-local ADDON_VER = "0.1.0"
+local ADDON_VER = "0.2.0"
 ns.ADDON_VER = ADDON_VER
 
 local issecretvalue = _G.issecretvalue
@@ -28,6 +28,10 @@ local DEFAULTS = {
     ahCutRate = 0.05,
     lastScanAt = 0,
     priceHistory = {},
+    history = {},
+    lastSnapshot = {},
+    watchlistExtra = {},
+    watchlistHidden = {},
     point = "TOPLEFT",
     relPoint = "TOPRIGHT",
     x = 8,
@@ -82,6 +86,18 @@ function ns.SanitizeDB(db)
     db.lastScanAt = math.max(0, math.floor(tonumber(db.lastScanAt) or 0))
     if type(db.priceHistory) ~= "table" then
         db.priceHistory = {}
+    end
+    if type(db.history) ~= "table" then
+        db.history = {}
+    end
+    if type(db.lastSnapshot) ~= "table" then
+        db.lastSnapshot = {}
+    end
+    if type(db.watchlistExtra) ~= "table" then
+        db.watchlistExtra = {}
+    end
+    if type(db.watchlistHidden) ~= "table" then
+        db.watchlistHidden = {}
     end
 end
 
@@ -142,7 +158,10 @@ function ns.SetCapitalCopper(copper)
 end
 
 local function HandleSlash(msg)
-    local cmd = strtrim(tostring(msg or "")):lower()
+    local raw = strtrim(tostring(msg or ""))
+    local cmd, rest = raw:match("^(%S+)%s*(.-)$")
+    cmd = cmd and cmd:lower() or ""
+    rest = rest or ""
     if cmd == "" or cmd == "toggle" then
         if ns.ToggleFlipPanel then
             ns:ToggleFlipPanel()
@@ -157,7 +176,34 @@ local function HandleSlash(msg)
         end
         return
     end
-    ns:Print("指令：|cffffd100/gf|r 打开捡漏面板 | |cffffd100/gf scan|r 全服扫漏（需打开拍卖行）")
+    if cmd == "watch" or cmd == "hard" then
+        if ns.StartWatchlistScan then
+            ns.StartWatchlistScan()
+        end
+        return
+    end
+    if cmd == "add" or cmd == "del" then
+        local itemID = ns.ParseItemID and ns.ParseItemID(rest)
+        if not itemID then
+            ns:Print("用法：|cffffd100/gf " .. cmd .. " <物品链接或物品ID>|r")
+            return
+        end
+        local ok, info
+        if cmd == "add" then
+            ok, info = ns.AddWatchlistItem(itemID, ns.db)
+        else
+            ok, info = ns.RemoveWatchlistItem(itemID, ns.db)
+        end
+        ns:Print(info or (ok and "已更新观察名单" or "观察名单未改动"))
+        return
+    end
+    if cmd == "list" then
+        if ns.PrintWatchlist then
+            ns.PrintWatchlist(ns.db)
+        end
+        return
+    end
+    ns:Print("指令：|cffffd100/gf|r 面板 | |cffffd100/gf watch|r 扫硬通货 | |cffffd100/gf scan|r 全服快照 | |cffffd100/gf add/del/list|r 观察名单")
 end
 
 _G.SLASH_GOBLINFLIP1 = "/gf"
@@ -181,6 +227,9 @@ coreFrame:SetScript("OnEvent", function(_, event, arg1)
         if ns.InitScanner then
             ns:InitScanner()
         end
-        ns:Print("已加载 v" .. ADDON_VER .. "。打开拍卖行后点【全服扫漏】，或输入 /gf。")
+        if ns.InitWatchlistScanner then
+            ns:InitWatchlistScanner()
+        end
+        ns:Print("已加载 v" .. ADDON_VER .. "。打开拍卖行后点【扫硬通货】或【全服快照】，或输入 /gf。")
     end
 end)

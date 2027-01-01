@@ -54,6 +54,10 @@
 12. **拍卖行全服快照走 `C_AuctionHouse.ReplicateItems`，禁止 Parent 到 `AuctionHouseFrame`**
    * `1.60.1` 实测：`C_AuctionHouse` 与 `C_AuctionHouse.ReplicateItems` 存在，`QueryAuctionItems` 不存在，`AuctionHouseFrame` 存在。全服扫描必须调用 `ReplicateItems()`，监听 `REPLICATE_ITEM_LIST_UPDATE`，再用 `GetNumReplicateItems` / `GetReplicateItemInfo(i)`（索引 `0 .. n-1`）分帧读取。该接口有约 15 分钟冷却。
    * `GetReplicateItemInfo` 返回值与外部物品缓存一样可能是秘密值，必须先 `pcall` 再 `ns.IsSecret`。实机核对：`buyoutPrice` 是该条挂单总价，单价用 `math.floor(buyoutPrice / count)`；例如金矿石 `count=3`、`buyoutPrice=2697` 得到单价 `899`。`1.60.1` 拍卖行为纯一口价，无有效 `buyoutPrice` 的挂单直接丢弃，不回退 `minBid`。商品按单价层合并，买家可以从最低价层起买任意数量。
+   * `StartFullScan` 必须在 `pcall(ReplicateItems)` **之前**设置 `waiting=true`。`1.60.1` 上 `ReplicateItems()` 可能同步触发 `REPLICATE_ITEM_LIST_UPDATE`；若此时仍未进入等待，事件会被漏接，随后空等到超时。
+   * 若事件未到，约 2.5s 后若 `GetNumReplicateItems() > 0`，立即解析已缓存快照，不必空等 12s。12s 仍超时则同样先看缓存；缓存条数为 0 时提示 `快照冷却中，可先用扫硬通货`。
+   * 硬通货精扫走 `C_AuctionHouse.MakeItemKey` + `SendSearchQuery(itemKey, sorts, false)`，一次只查一件。商品读 `GetNumCommoditySearchResults` / `GetCommoditySearchResultInfo`（`unitPrice` + `quantity`）；非商品回退 `GetNumItemSearchResults` / `GetItemSearchResultInfo`（`buyoutAmount` 为该条总价）。结果事件是 `COMMODITY_SEARCH_RESULTS_UPDATED` / `ITEM_SEARCH_RESULTS_UPDATED`，限流恢复事件是 `AUCTION_HOUSE_THROTTLED_SYSTEM_READY`。精确询价大约每分钟 100 次，禁止拿它扫全服。玩家手动搜索时只读已返回结果写入 `GoblinFlipDB.history` / `lastSnapshot`，不追加查询。
+   * 观察名单 itemID 必须对照 `ItemSparse.db2`（`1.60.1.71346`）核对：宁神花 `2447`、银叶草 `765`、魔皇草 `785`，禁止沿用过时或口误编号。
    * `Blizzard_AuctionHouseUI` 为按需加载，只能在 `AUCTION_HOUSE_SHOW` 后惰性 `HookScript` `AuctionHouseFrame` 的 `OnShow`/`OnHide`。
    * 捡漏侧栏必须 `CreateFrame(..., UIParent)`，严禁 Parent 到 `AuctionHouseFrame` 或其子框体，严禁 `SetScript` 替换拍卖行脚本，严禁向 `AuctionHouseFrame` 写自定义字段。
 13. **`WorldMapFrame` 污染会拦截原生地图标记的 Shift+点击**

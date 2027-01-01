@@ -69,6 +69,15 @@ C_Item = {
 }
 
 replicate_items = {}
+commodity_results = {}
+item_results = {}
+search_queries = {}
+printed = {}
+DEFAULT_CHAT_FRAME = {
+    AddMessage = function(_, msg)
+        printed[#printed + 1] = msg
+    end,
+}
 C_AuctionHouse = {
     ReplicateItems = function()
         replicate_called = (replicate_called or 0) + 1
@@ -83,6 +92,43 @@ C_AuctionHouse = {
         end
         return row.name, row.texture, row.count, row.quality, true, 1, nil,
             row.minBid or 0, 0, row.buyout, 0, nil, nil, nil, nil, row.saleStatus or 0, row.itemID, true
+    end,
+    MakeItemKey = function(itemID)
+        return { itemID = itemID, itemLevel = 0, itemSuffix = 0, battlePetSpeciesID = 0 }
+    end,
+    SendSearchQuery = function(itemKey, sorts, separate)
+        search_queries[#search_queries + 1] = itemKey.itemID
+    end,
+    IsThrottledMessageSystemReady = function()
+        return throttle_ready ~= false
+    end,
+    GetNumCommoditySearchResults = function(itemID)
+        local rows = commodity_results[itemID]
+        if not rows then
+            return 0
+        end
+        return #rows
+    end,
+    GetCommoditySearchResultInfo = function(itemID, i)
+        local rows = commodity_results[itemID]
+        if not rows then
+            return nil
+        end
+        return rows[i]
+    end,
+    GetNumItemSearchResults = function(itemKey)
+        local rows = item_results[itemKey.itemID]
+        if not rows then
+            return 0
+        end
+        return #rows
+    end,
+    GetItemSearchResultInfo = function(itemKey, i)
+        local rows = item_results[itemKey.itemID]
+        if not rows then
+            return nil
+        end
+        return rows[i]
     end,
 }
 
@@ -99,19 +145,24 @@ def _load_goblin():
     lua.execute(GOBLIN_STUBS)
     lua.execute("ns = {}")
     loader = lua.eval("function(path, ns) assert(loadfile(path))(nil, ns) end")
-    for name in ("Core.lua", "Arbitrage.lua", "Scanner.lua"):
+    for name in ("Core.lua", "Watchlist.lua", "Arbitrage.lua", "Scanner.lua", "WatchlistScanner.lua"):
         loader(str(REPO_ROOT / "GoblinFlip" / name), lua.globals().ns)
     lua.execute(
         """
         GoblinFlipDB = GoblinFlipDB or {}
         ns.db = GoblinFlipDB
+        ns.SanitizeDB(ns.db)
         ns.db.capitalCopper = 300000
         ns.db.maxSingleRatio = 0.30
         ns.db.minProfitCopper = 1000
         ns.db.minRoiPct = 20
         ns.db.minListings = 3
         ns.db.ahCutRate = 0.05
-        ns.db.priceHistory = {}
+        ns.db.priceHistory = ns.db.priceHistory or {}
+        ns.db.history = ns.db.history or {}
+        ns.db.lastSnapshot = ns.db.lastSnapshot or {}
+        ns.db.watchlistExtra = ns.db.watchlistExtra or {}
+        ns.db.watchlistHidden = ns.db.watchlistHidden or {}
         ns.db.lastScanAt = 0
         """
     )
@@ -570,6 +621,288 @@ class GoblinFlipFormatTests(unittest.TestCase):
         self.assertEqual(ns.FormatMoney(90000), "9金")
         self.assertEqual(ns.FormatMoney(1000), "10银")
         self.assertEqual(int(ns.GetMaxSingleCopper(ns.db)), 90000)
+
+
+def _hide_builtin_watchlist(lua, keep=()):
+    keep_ids = set(keep)
+    lua.execute("ns.db.watchlistHidden = {}; ns.db.watchlistExtra = {}")
+    builtin = lua.globals().ns.WATCHLIST_BUILTIN
+    for i in range(1, len(builtin) + 1):
+        item_id = int(builtin[i].itemID)
+        if item_id not in keep_ids:
+            lua.globals().ns.db.watchlistHidden[item_id] = True
+
+
+class GoblinFlipWatchlistTests(unittest.TestCase):
+    def test_builtin_ids_match_verified_160_names(self):
+        lua, ns = _load_goblin()
+        expected = {
+            2770: "铜矿石",
+            2840: "铜锭",
+            2771: "锡矿石",
+            2841: "青铜锭",
+            2772: "铁矿石",
+            3575: "铁锭",
+            2776: "金矿石",
+            3577: "金锭",
+            3858: "秘银矿石",
+            3860: "秘银锭",
+            10620: "瑟银矿石",
+            12359: "瑟银锭",
+            2589: "亚麻布",
+            14047: "符文布",
+            2318: "轻皮",
+            8170: "硬甲皮",
+            2447: "宁神花",
+            765: "银叶草",
+            785: "魔皇草",
+            2450: "石南草",
+            13468: "黑莲花",
+            10940: "奇异之尘",
+            16203: "强效不灭精华",
+            1710: "强效治疗药水",
+            13452: "猫鼬药剂",
+            5634: "自由行动药剂",
+            2459: "迅捷药水",
+        }
+        builtin = ns.WATCHLIST_BUILTIN
+        self.assertGreaterEqual(len(builtin), 45)
+        self.assertLessEqual(len(builtin), 55)
+        found = {}
+        seen_ids = set()
+        for i in range(1, len(builtin) + 1):
+            item_id = int(builtin[i].itemID)
+            name = str(builtin[i].name)
+            self.assertNotIn(item_id, seen_ids)
+            seen_ids.add(item_id)
+            found[item_id] = name
+        for item_id, name in expected.items():
+            self.assertEqual(found.get(item_id), name, f"{item_id} should be {name}")
+        self.assertEqual(found[2447], "宁神花")
+        self.assertNotEqual(found.get(765), "宁神花")
+        self.assertNotEqual(found.get(785), "宁神花")
+        self.assertEqual(int(ns.GetWatchlistCount(ns.db)), len(builtin))
+
+    def test_slash_add_del_and_list_persist_overrides(self):
+        lua, ns = _load_goblin()
+        handler = lua.globals().SlashCmdList["GOBLINFLIP"]
+        builtin_count = int(ns.GetWatchlistCount(ns.db))
+        handler("add 2589")
+        self.assertTrue(ns.IsWatchlistItem(2589, ns.db))
+        handler("add |cffffffff|Hitem:6948:0:0:0:0:0:0:0|h[炉石]|h|r")
+        self.assertTrue(ns.db.watchlistExtra[6948])
+        self.assertEqual(int(ns.GetWatchlistCount(ns.db)), builtin_count + 1)
+        handler("del 2589")
+        self.assertFalse(ns.IsWatchlistItem(2589, ns.db))
+        self.assertTrue(ns.db.watchlistHidden[2589])
+        handler("del 6948")
+        self.assertFalse(ns.IsWatchlistItem(6948, ns.db))
+        handler("list")
+        printed = [str(msg) for msg in lua.globals().printed.values()]
+        self.assertTrue(any("硬通货观察名单" in msg for msg in printed), printed)
+        handler("add 2589")
+        self.assertTrue(ns.IsWatchlistItem(2589, ns.db))
+        self.assertFalse(bool(ns.db.watchlistHidden[2589]))
+
+
+class GoblinFlipWatchlistScanTests(unittest.TestCase):
+    def test_commodity_tiers_feed_gap_and_vendor_scoring(self):
+        lua, ns = _load_goblin()
+        lua.execute(
+            """
+            register_item(2776, "金矿石", 1, 50, 7, 7)
+            register_item(2589, "亚麻布", 1, 50, 7, 5)
+            commodity_results[2776] = {
+                { unitPrice = 1000, quantity = 8 },
+                { unitPrice = 1800, quantity = 4 },
+            }
+            commodity_results[2589] = {
+                { unitPrice = 40, quantity = 20 },
+            }
+            """
+        )
+        gold = ns.ReadCommoditySearchAggregate(2776)
+        linen = ns.ReadCommoditySearchAggregate(2589)
+        self.assertEqual(int(gold.tiers[1].price), 1000)
+        self.assertEqual(int(gold.tiers[1].qty), 8)
+        self.assertEqual(int(gold.tiers[2].price), 1800)
+        self.assertEqual(int(gold.minUnit), 1000)
+        settings = _settings(lua)
+        gap = ns.EvaluateGapDeal(gold, None, settings)
+        self.assertIsNotNone(gap)
+        self.assertEqual(gap.kind, "GAP")
+        vendor = ns.EvaluateVendorSweep(linen, settings)
+        self.assertIsNotNone(vendor)
+        self.assertEqual(vendor.kind, "VENDOR")
+
+    def test_item_search_falls_back_when_commodity_results_are_empty(self):
+        lua, ns = _load_goblin()
+        lua.execute(
+            """
+            register_item(13452, "猫鼬药剂", 1, 0, 0, 1)
+            commodity_results[13452] = {}
+            item_results[13452] = {
+                { buyoutAmount = 2697, quantity = 3, itemKey = { itemID = 13452, itemSuffix = 0 } },
+                { buyoutAmount = 4000, quantity = 2, itemKey = { itemID = 13452, itemSuffix = 0 } },
+            }
+            """
+        )
+        bucket = ns.ReadSearchAggregate(13452)
+        self.assertIsNotNone(bucket)
+        self.assertEqual(int(bucket.minUnit), 899)
+        self.assertEqual(int(bucket.tiers[1].qty), 3)
+        self.assertEqual(int(bucket.secondUnitBuyout), 2000)
+
+    def test_watchlist_queue_paces_and_skips_timeouts(self):
+        lua, ns = _load_goblin()
+        lua.execute(
+            """
+            register_item(2776, "金矿石", 1, 50, 7, 7)
+            register_item(2589, "亚麻布", 1, 25, 7, 5)
+            commodity_results[2776] = {
+                { unitPrice = 1000, quantity = 8 },
+                { unitPrice = 1800, quantity = 4 },
+            }
+            """
+        )
+        _hide_builtin_watchlist(lua, keep=(2776, 2589))
+        ns.StartWatchlistScan()
+        queries = [int(x) for x in lua.globals().search_queries.values()]
+        self.assertEqual(queries, [2589])
+        lua.execute("flush_timers(5)")
+        queries = [int(x) for x in lua.globals().search_queries.values()]
+        self.assertEqual(queries, [2589, 2776])
+        ns.OnWatchlistSearchResult(2776, None)
+        lua.execute("flush_timers(5)")
+        self.assertFalse(bool(ns.IsWatchlistScanRunning()))
+        self.assertEqual(int(ns.lastAggregates[2776].minUnit), 1000)
+        self.assertGreaterEqual(int(ns.db.history[2776].minUnit), 1000)
+        self.assertEqual(int(ns.db.lastSnapshot[2776].minUnit), 1000)
+        kinds = [ns.lastDeals[i].kind for i in range(1, len(ns.lastDeals) + 1)]
+        self.assertIn("GAP", kinds)
+
+    def test_passive_recording_when_idle_does_not_query(self):
+        lua, ns = _load_goblin()
+        lua.execute(
+            """
+            register_item(2589, "亚麻布", 1, 25, 7, 5)
+            commodity_results[2589] = {
+                { unitPrice = 40, quantity = 10 },
+                { unitPrice = 80, quantity = 10 },
+            }
+            """
+        )
+        ns.InitWatchlistScanner()
+        frame = ns.watchlistScannerFrame
+        frame.scripts["OnEvent"](frame, "COMMODITY_SEARCH_RESULTS_UPDATED", 2589)
+        self.assertEqual(len(list(lua.globals().search_queries.values())), 0)
+        self.assertEqual(int(ns.db.history[2589].minUnit), 40)
+        self.assertEqual(int(ns.db.lastSnapshot[2589].tiers[1].price), 40)
+        self.assertEqual(int(ns.db.priceHistory[2589].seenScans), 1)
+        frame.scripts["OnEvent"](frame, "COMMODITY_SEARCH_RESULTS_UPDATED", 2589)
+        self.assertEqual(int(ns.db.priceHistory[2589].seenScans), 1)
+
+
+class GoblinFlipReplicateTimeoutTests(unittest.TestCase):
+    def test_timeout_parses_cached_replicate_list(self):
+        lua, ns = _load_goblin()
+        lua.execute(
+            """
+            register_item(2589, "亚麻布", 1, 80, 7, 5)
+            replicate_items = {
+                { name = "亚麻布", count = 10, quality = 1, buyout = 400, itemID = 2589 },
+                { name = "亚麻布", count = 10, quality = 1, buyout = 800, itemID = 2589 },
+            }
+            """
+        )
+        self.assertTrue(ns.StartFullScan())
+        self.assertTrue(bool(ns.scanState.waiting))
+        self.assertTrue(ns.OnReplicateScanTimeout())
+        lua.execute("flush_timers(20)")
+        self.assertEqual(int(ns.lastAggregates[2589].listingCount), 2)
+        self.assertEqual(int(ns.lastAggregates[2589].minUnit), 40)
+        self.assertEqual(int(ns.db.lastSnapshot[2589].minUnit), 40)
+
+    def test_timeout_with_empty_cache_hints_watchlist_scan(self):
+        lua, ns = _load_goblin()
+        lua.execute(
+            """
+            replicate_items = {}
+            scan_status = ""
+            ns.SetScanStatus = function(_, text) scan_status = text end
+            """
+        )
+        self.assertTrue(ns.StartFullScan())
+        self.assertFalse(ns.OnReplicateScanTimeout())
+        self.assertEqual(lua.globals().scan_status, "快照冷却中，可先用扫硬通货")
+        printed = [str(msg) for msg in lua.globals().printed.values()]
+        self.assertTrue(any("快照冷却中，可先用扫硬通货" in msg for msg in printed), printed)
+
+    def test_synchronous_replicate_event_inside_replicate_items_is_handled(self):
+        lua, ns = _load_goblin()
+        lua.execute(
+            """
+            register_item(2589, "亚麻布", 1, 80, 7, 5)
+            replicate_items = {
+                { name = "亚麻布", count = 10, quality = 1, buyout = 400, itemID = 2589 },
+                { name = "亚麻布", count = 10, quality = 1, buyout = 800, itemID = 2589 },
+            }
+            """
+        )
+        ns.InitScanner()
+        lua.execute(
+            """
+            C_AuctionHouse.ReplicateItems = function()
+                replicate_called = (replicate_called or 0) + 1
+                local frame = ns.scannerFrame
+                frame.scripts.OnEvent(frame, "REPLICATE_ITEM_LIST_UPDATE")
+            end
+            """
+        )
+        self.assertTrue(ns.StartFullScan())
+        lua.execute("flush_timers(20)")
+        self.assertFalse(bool(ns.scanState.waiting))
+        self.assertFalse(bool(ns.scanState.processing))
+        self.assertEqual(int(ns.lastAggregates[2589].listingCount), 2)
+        self.assertEqual(int(ns.lastAggregates[2589].minUnit), 40)
+        printed = [str(msg) for msg in lua.globals().printed.values()]
+        self.assertFalse(any("快照超时" in msg or "快照冷却中" in msg for msg in printed), printed)
+
+    def test_early_check_processes_cached_replicate_list_without_event(self):
+        lua, ns = _load_goblin()
+        lua.execute(
+            """
+            register_item(2589, "亚麻布", 1, 80, 7, 5)
+            replicate_items = {
+                { name = "亚麻布", count = 10, quality = 1, buyout = 400, itemID = 2589 },
+            }
+            """
+        )
+        self.assertTrue(ns.StartFullScan())
+        self.assertTrue(bool(ns.scanState.waiting))
+        self.assertTrue(ns.OnReplicateEarlyCheck())
+        lua.execute("flush_timers(20)")
+        self.assertFalse(bool(ns.scanState.waiting))
+        self.assertEqual(int(ns.lastAggregates[2589].listingCount), 1)
+        self.assertEqual(int(ns.lastAggregates[2589].minUnit), 40)
+
+
+class GoblinFlipPanelContractTests(unittest.TestCase):
+    def test_flip_panel_buttons_and_taint_guards(self):
+        panel = (REPO_ROOT / "GoblinFlip" / "FlipPanel.lua").read_text(encoding="utf-8")
+        self.assertIn('CreateFrame("Frame", "GoblinFlipFrame", _G.UIParent)', panel)
+        self.assertIn("扫硬通货", panel)
+        self.assertIn("全服快照", panel)
+        self.assertIn("停止扫描", panel)
+        self.assertIn("硬通货", panel)
+        self.assertNotIn("AuctionHouseFrame,", panel)
+        self.assertNotIn('SetScript("OnShow"', panel)
+        toc = (REPO_ROOT / "GoblinFlip" / "GoblinFlip.toc").read_text(encoding="utf-8")
+        self.assertIn("## Version: 0.2.0", toc)
+        self.assertIn("Watchlist.lua", toc)
+        self.assertIn("WatchlistScanner.lua", toc)
+        core = (REPO_ROOT / "GoblinFlip" / "Core.lua").read_text(encoding="utf-8")
+        self.assertIn('ADDON_VER = "0.2.0"', core)
 
 
 if __name__ == "__main__":

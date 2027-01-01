@@ -587,7 +587,9 @@ def check_goblin_flip_contract(errors: list[str], root: str | None = None) -> No
     required_files = (
         "GoblinFlip/GoblinFlip.toc",
         "GoblinFlip/Core.lua",
+        "GoblinFlip/Watchlist.lua",
         "GoblinFlip/Scanner.lua",
+        "GoblinFlip/WatchlistScanner.lua",
         "GoblinFlip/Arbitrage.lua",
         "GoblinFlip/FlipPanel.lua",
     )
@@ -603,17 +605,49 @@ def check_goblin_flip_contract(errors: list[str], root: str | None = None) -> No
         except OSError as exc:
             errors.append(f"[GOBLIN-FLIP] cannot read {rel}: {exc}")
     toc = texts.get("GoblinFlip/GoblinFlip.toc", "")
-    for needle in ("## Interface: 16001", "## Version: 0.1.0", "## SavedVariables: GoblinFlipDB"):
+    for needle in ("## Interface: 16001", "## Version: 0.2.0", "## SavedVariables: GoblinFlipDB"):
         if needle not in toc:
             errors.append(f"[GOBLIN-FLIP] GoblinFlip.toc missing {needle}")
     toc_files = [line.strip() for line in toc.splitlines() if line.strip() and not line.strip().startswith("#")]
-    for lua_name in ("Core.lua", "Arbitrage.lua", "Scanner.lua", "FlipPanel.lua"):
+    for lua_name in ("Core.lua", "Watchlist.lua", "Arbitrage.lua", "Scanner.lua", "WatchlistScanner.lua", "FlipPanel.lua"):
         if lua_name not in toc_files:
             errors.append(f"[GOBLIN-FLIP] GoblinFlip.toc must list {lua_name}")
     core = texts.get("GoblinFlip/Core.lua", "")
-    for needle in ("function ns.IsSecret", "function ns.FormatMoney", 'SLASH_GOBLINFLIP1 = "/gf"', 'SLASH_GOBLINFLIP2 = "/goblinflip"'):
+    for needle in (
+        "function ns.IsSecret",
+        "function ns.FormatMoney",
+        'SLASH_GOBLINFLIP1 = "/gf"',
+        'SLASH_GOBLINFLIP2 = "/goblinflip"',
+        'cmd == "add"',
+        'cmd == "del"',
+        'cmd == "list"',
+        "watchlistExtra",
+        "watchlistHidden",
+    ):
         if needle not in core:
             errors.append(f"[GOBLIN-FLIP] Core.lua missing required guard: {needle}")
+    watchlist = texts.get("GoblinFlip/Watchlist.lua", "")
+    for needle in ("WATCHLIST_BUILTIN", "2447", "宁神花", "765", "银叶草", "785", "魔皇草", "watchlistExtra", "watchlistHidden"):
+        if needle not in watchlist:
+            errors.append(f"[GOBLIN-FLIP] Watchlist.lua missing required guard: {needle}")
+    watch_scanner = texts.get("GoblinFlip/WatchlistScanner.lua", "")
+    for needle in (
+        "C_AuctionHouse.SendSearchQuery",
+        "MakeItemKey",
+        "GetNumCommoditySearchResults",
+        "GetCommoditySearchResultInfo",
+        "GetNumItemSearchResults",
+        "GetItemSearchResultInfo",
+        "COMMODITY_SEARCH_RESULTS_UPDATED",
+        "ITEM_SEARCH_RESULTS_UPDATED",
+        "AUCTION_HOUSE_THROTTLED_SYSTEM_READY",
+        "WATCH_PACE_SEC",
+        "WATCH_ITEM_TIMEOUT_SEC",
+        "unitPrice",
+        "buyoutAmount",
+    ):
+        if needle not in watch_scanner:
+            errors.append(f"[GOBLIN-FLIP] WatchlistScanner.lua missing required guard: {needle}")
     scanner = texts.get("GoblinFlip/Scanner.lua", "")
     for needle in (
         "C_AuctionHouse.ReplicateItems",
@@ -622,12 +656,18 @@ def check_goblin_flip_contract(errors: list[str], root: str | None = None) -> No
         "REPLICATE_ITEM_LIST_UPDATE",
         "secondUnitBuyout",
         "priceHistory",
+        "lastSnapshot",
+        "history",
         "ns.IsSecret",
         "CHUNK_SIZE",
         "math.floor(buyoutPrice / count)",
         "tiers",
         "minUnit",
         "medianUnit",
+        "OnReplicateScanTimeout",
+        "OnReplicateEarlyCheck",
+        "SCAN_EARLY_CHECK_SEC",
+        "快照冷却中，可先用扫硬通货",
     ):
         if needle not in scanner:
             errors.append(f"[GOBLIN-FLIP] Scanner.lua missing required guard: {needle}")
@@ -644,7 +684,9 @@ def check_goblin_flip_contract(errors: list[str], root: str | None = None) -> No
         'CreateFrame("Frame", "GoblinFlipFrame", _G.UIParent)',
         'HookScript("OnShow"',
         'HookScript("OnHide"',
-        "全服扫漏",
+        "扫硬通货",
+        "全服快照",
+        "停止扫描",
         "卖店",
         "断层",
         "抄底",
