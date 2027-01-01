@@ -79,6 +79,19 @@ local function FormatDealAction(deal)
     if deal.kind == "VENDOR" then
         return "买" .. tostring(qty) .. "个(共" .. ns.FormatMoney(cost) .. ") -> 卖店净赚" .. ns.FormatMoney(deal.netProfit)
     end
+    if deal.kind == "DISENCHANT" then
+        local roiPct = math.floor((deal.roiPct or ((deal.roi or 0) * 100)) + 0.5)
+        return "拆装等"
+            .. tostring(deal.itemLevel or 0)
+            .. tostring(deal.gearLabel or "绿甲")
+            .. " 买"
+            .. ns.FormatMoney(deal.unitBuyout or cost)
+            .. " -> 期望净赚"
+            .. ns.FormatMoney(deal.netProfit)
+            .. " (+"
+            .. tostring(roiPct)
+            .. "%)"
+    end
     if deal.kind == "GAP" then
         return "扫"
             .. tostring(qty)
@@ -154,6 +167,10 @@ local function ShowDealTooltip(row, deal)
     if deal.kind == "VENDOR" then
         tip:AddLine("卖店价  " .. ns.FormatMoney(deal.vendorSellPrice or deal.refUnit), 0.4, 1, 0.5)
         tip:AddLine("扣0%抽成后净利  " .. ns.FormatMoney(deal.netProfit), 0.4, 1, 0.5)
+    elseif deal.kind == "DISENCHANT" then
+        tip:AddLine("装等  " .. tostring(deal.itemLevel or 0) .. "  " .. tostring(deal.gearLabel or ""), 0.85, 0.55, 1)
+        tip:AddLine("期望拆出净值  " .. ns.FormatMoney(deal.expectedNet or deal.refUnit), 0.85, 0.55, 1)
+        tip:AddLine("扣5%抽成后净利  " .. ns.FormatMoney(deal.netProfit), 0.85, 0.55, 1)
     elseif deal.kind == "GAP" then
         tip:AddLine("下一堵价格墙  " .. ns.FormatMoney(deal.nextWallPrice or 0), 1, 0.82, 0.25)
         tip:AddLine("保守卖价  " .. ns.FormatMoney(deal.sellPrice or deal.refUnit), 0.55, 0.8, 1)
@@ -241,7 +258,9 @@ local function RefreshRows()
             row:Show()
             row.deal = deal
             local tagColor = "|cff55dd77"
-            if deal.kind == "GAP" then
+            if deal.kind == "DISENCHANT" then
+                tagColor = "|cffcc66ff"
+            elseif deal.kind == "GAP" then
                 tagColor = "|cffffd100"
             elseif deal.kind == "SNIPE" then
                 tagColor = "|cff66b3ff"
@@ -514,18 +533,19 @@ function ns:InitFlipPanel()
     local filterDefs = {
         { kind = "ALL", label = "全部" },
         { kind = "VENDOR", label = "卖店" },
+        { kind = "DISENCHANT", label = "拆魔" },
         { kind = "GAP", label = "断层" },
         { kind = "SNIPE", label = "抄底" },
     }
     local filterPrev
     for i = 1, #filterDefs do
         local def = filterDefs[i]
-        local tab = MakeButton(panel, 72, 20, def.label)
+        local tab = MakeButton(panel, 58, 20, def.label)
         tab.kind = def.kind
         if i == 1 then
             tab:SetPoint("TOPLEFT", statusLine, "BOTTOMLEFT", 0, -8)
         else
-            tab:SetPoint("LEFT", filterPrev, "RIGHT", 6, 0)
+            tab:SetPoint("LEFT", filterPrev, "RIGHT", 4, 0)
         end
         tab:SetScript("OnClick", function()
             filterKind = def.kind

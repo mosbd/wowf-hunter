@@ -17,13 +17,17 @@ local _, ns = ...
 --   minProfitCopper, ahCutRate
 --
 -- 成交分类:
---   VENDOR [卖店]  低于卖店价的数量扫货，0% 抽成，受单笔上限截断
---   GAP    [断层]  扫掉可负担的薄 tier1，按保守价重挂，扣 5% 抽成
---   SNIPE  [抄底]  相对历史/中位参考价严重低估，扣 5% 抽成，净 ROI >= 30%
+--   VENDOR     [卖店]  低于卖店价的数量扫货，0% 抽成，受单笔上限截断
+--   DISENCHANT [拆魔]  绿色护甲/武器按装等拆出材料期望净利，扣 5% 抽成
+--   GAP        [断层]  扫掉可负担的薄 tier1，按保守价重挂，扣 5% 抽成
+--   SNIPE      [抄底]  相对历史/中位参考价严重低估，扣 5% 抽成，净 ROI >= 30%
+-- [断层] 反钓鱼：quality<=1 仅保留 Trade Goods(7)/Consumable(0)/Recipe(9)/Container(1)；
+--   tier2 > tier1 * 6 视为钓饵墙；要求 totalQty >= 10 或 listingCount >= 4。
 -- 排序:
 --   1) VENDOR 按 netProfit 降序
---   2) GAP 按 netProfit 降序
---   3) SNIPE 按 netProfit 降序
+--   2) DISENCHANT 按 netProfit 降序
+--   3) GAP 按 netProfit 降序
+--   4) SNIPE 按 netProfit 降序
 -- ============================================================================
 
 local function Num(value, fallback)
@@ -170,9 +174,13 @@ function ns.EvaluateGapDeal(itemAgg, history, settings)
     if quality < 1 then
         return nil
     end
+    local classID = Num(itemAgg.classID, -1)
+    if quality <= 1 and classID ~= 0 and classID ~= 1 and classID ~= 7 and classID ~= 9 then
+        return nil
+    end
     local totalQty = Num(itemAgg.totalQty, 0)
     local listingCount = Num(itemAgg.listingCount, 0)
-    if totalQty < 3 and listingCount < 2 then
+    if totalQty < 10 and listingCount < 4 then
         return nil
     end
     local tier1 = itemAgg.tiers[1]
@@ -181,6 +189,9 @@ function ns.EvaluateGapDeal(itemAgg, history, settings)
     local t1Qty = math.floor(Num(tier1.qty, 0))
     local t2Price = math.floor(Num(tier2.price, 0))
     if t1Price <= 0 or t1Qty <= 0 or t2Price <= 0 then
+        return nil
+    end
+    if t2Price > t1Price * 6 then
         return nil
     end
     local maxBuy = settings.maxSingleBuy or settings.maxSingleCopper
@@ -319,10 +330,13 @@ local function DealSortKey(deal)
     if deal.kind == "VENDOR" then
         return 1
     end
-    if deal.kind == "GAP" then
+    if deal.kind == "DISENCHANT" then
         return 2
     end
-    return 3
+    if deal.kind == "GAP" then
+        return 3
+    end
+    return 4
 end
 
 function ns.SortDeals(deals)
@@ -340,7 +354,7 @@ function ns.SortDeals(deals)
     return deals
 end
 
-function ns.EvaluateItemDeals(itemAgg, history, settings)
+function ns.EvaluateItemDeals(itemAgg, history, settings, aggregates)
     settings = settings or ns.BuildArbitrageSettings()
     local deals = {}
     if type(itemAgg) ~= "table" then
@@ -350,6 +364,13 @@ function ns.EvaluateItemDeals(itemAgg, history, settings)
     if vendorDeal then
         deals[#deals + 1] = vendorDeal
         return deals
+    end
+    if ns.EvaluateDisenchantDeal then
+        local deDeal = ns.EvaluateDisenchantDeal(itemAgg, settings, aggregates)
+        if deDeal then
+            deals[#deals + 1] = deDeal
+            return deals
+        end
     end
     local gapDeal = ns.EvaluateGapDeal(itemAgg, history, settings)
     if gapDeal then
@@ -373,7 +394,7 @@ function ns.EvaluateScan(aggregates, priceHistory, settings)
     for itemID, itemAgg in pairs(aggregates) do
         itemAgg.itemID = itemAgg.itemID or itemID
         local history = priceHistory[itemID] or priceHistory[tostring(itemID)]
-        local itemDeals = ns.EvaluateItemDeals(itemAgg, history, settings)
+        local itemDeals = ns.EvaluateItemDeals(itemAgg, history, settings, aggregates)
         for i = 1, #itemDeals do
             deals[#deals + 1] = itemDeals[i]
         end

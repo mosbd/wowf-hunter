@@ -14,8 +14,10 @@ local _, ns = ...
 -- 避免 0 挂单或 SendSearchQuery 被限流静默丢弃后卡死队列。
 -- AUCTION_HOUSE_CLOSED 或点【停止扫描】立即收束。
 -- 商品价层读 GetNumCommoditySearchResults / GetCommoditySearchResultInfo
--- （unitPrice + quantity）；非商品回退 GetNumItemSearchResults /
--- GetItemSearchResultInfo（buyoutAmount 为该条总价，quantity 为堆叠数）。
+-- （unitPrice + quantity）。非商品回退 GetNumItemSearchResults /
+-- GetItemSearchResultInfo：1.60.1 实测分组非商品（如图样：信念外衣 14512）
+-- 的 buyoutAmount 已是单件一口价，quantity 是同价挂单条数，禁止再除 quantity。
+-- 全服快照 GetReplicateItemInfo 仍按 buyoutPrice / count 取单价。
 -- 聚合结果写入与全服快照相同的 tiers = { { price, qty }, ... }，再交给 Arbitrage.lua。
 -- 玩家在原生拍卖行手动搜索时，同样监听上述结果事件，被动写入 history /
 -- lastSnapshot，不额外发查询。
@@ -145,6 +147,7 @@ function ns.ReadCommoditySearchAggregate(itemID)
                     vendorSellPrice = meta and meta.vendorSellPrice or 0,
                     classID = meta and meta.classID,
                     subClassID = meta and meta.subClassID,
+                    itemLevel = meta and meta.itemLevel,
                 }, aggregates)
             end
         end
@@ -181,7 +184,10 @@ function ns.ReadItemSearchAggregate(itemID, itemKey)
             local quantity = SafeNumber(result.quantity)
             local buyoutAmount = SafeNumber(result.buyoutAmount)
             if quantity and quantity > 0 and buyoutAmount and buyoutAmount > 0 then
-                local unit = math.floor(buyoutAmount / quantity)
+                -- 1.60.1 实测：分组非商品的 buyoutAmount 已是单件一口价。
+                -- 图样：信念外衣 14512 返回 buyoutAmount=30016、quantity=8，
+                -- 单价就是 30016；若再除 quantity 会得到假的 3752 卖店差价。
+                local unit = math.floor(buyoutAmount)
                 if unit > 0 then
                     local suffixID = 0
                     if result.itemKey and not ns.IsSecret(result.itemKey) then
@@ -198,11 +204,12 @@ function ns.ReadItemSearchAggregate(itemID, itemKey)
                         name = (meta and meta.itemName) or ("物品" .. tostring(itemID)),
                         count = quantity,
                         quality = meta and meta.itemQuality or 1,
-                        buyoutPrice = buyoutAmount,
+                        buyoutPrice = unit * quantity,
                         unitBuyout = unit,
                         vendorSellPrice = meta and meta.vendorSellPrice or 0,
                         classID = meta and meta.classID,
                         subClassID = meta and meta.subClassID,
+                        itemLevel = meta and meta.itemLevel,
                     }, aggregates)
                 end
             end
