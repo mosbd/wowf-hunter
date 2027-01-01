@@ -59,9 +59,11 @@ function ns:RefreshWorldMapPins(force)
         overlayFrame = CreateFrame("Frame", nil, canvas)
         overlayFrame:SetAllPoints(canvas)
         overlayFrame:SetFrameLevel(canvas:GetFrameLevel() + 120)
+        overlayFrame:EnableMouse(false)
     elseif overlayFrame:GetParent() ~= canvas then
         overlayFrame:SetParent(canvas)
         overlayFrame:SetAllPoints(canvas)
+        overlayFrame:EnableMouse(false)
     end
 
     HideAllPins()
@@ -152,12 +154,24 @@ function ns:InitWorldMapPins()
         return
     end
 
-    local mapContainer = WorldMapFrame.ScrollContainer or WorldMapFrame.BorderFrame or WorldMapFrame
-    toolbarFrame = CreateFrame("Frame", "RareHunterWorldMapToolbar", mapContainer)
+    -- 工具条挂到 UIParent，只锚到大地图；禁止把子框体挂到 WorldMapFrame / ScrollContainer。
+    toolbarFrame = CreateFrame("Frame", "RareHunterWorldMapToolbar", UIParent)
     toolbarFrame:SetSize(224, 24)
-    toolbarFrame:SetPoint("BOTTOMLEFT", mapContainer, "BOTTOMLEFT", 28, 16)
     toolbarFrame:SetFrameStrata("HIGH")
-    toolbarFrame:SetFrameLevel(mapContainer:GetFrameLevel() + 50)
+    local anchor = (WorldMapFrame.GetCanvas and WorldMapFrame:GetCanvas()) or WorldMapFrame
+    toolbarFrame:SetPoint("BOTTOMLEFT", anchor, "BOTTOMLEFT", 28, 16)
+    toolbarFrame:SetFrameLevel((anchor.GetFrameLevel and anchor:GetFrameLevel() or 1) + 50)
+    toolbarFrame:Hide()
+
+    local function AnchorWorldMapToolbar()
+        if not toolbarFrame or not WorldMapFrame then
+            return
+        end
+        local canvas = WorldMapFrame.GetCanvas and WorldMapFrame:GetCanvas() or WorldMapFrame
+        toolbarFrame:ClearAllPoints()
+        toolbarFrame:SetPoint("BOTTOMLEFT", canvas, "BOTTOMLEFT", 28, 16)
+        toolbarFrame:SetFrameLevel((canvas.GetFrameLevel and canvas:GetFrameLevel() or 1) + 50)
+    end
 
     local ok1, guideBtn = pcall(CreateFrame, "Button", nil, toolbarFrame, "SharedButtonSmallTemplate")
     if not ok1 or not guideBtn then
@@ -187,12 +201,20 @@ function ns:InitWorldMapPins()
     end)
     toolbarFrame.pinToggleBtn = pinToggleBtn
 
+    -- 监视帧常驻 UIParent：工具条隐藏后 OnUpdate 会停，不能把刷新挂在工具条自己身上。
+    local watchFrame = CreateFrame("Frame", nil, UIParent)
     local acc = 0
-    toolbarFrame:SetScript("OnUpdate", function(_, elapsed)
+    watchFrame:SetScript("OnUpdate", function(_, elapsed)
+        if not (WorldMapFrame and WorldMapFrame:IsShown()) then
+            if toolbarFrame and toolbarFrame:IsShown() then
+                toolbarFrame:Hide()
+            end
+            return
+        end
         acc = acc + elapsed
         if acc >= 0.20 then
             acc = 0
-            local mapID = WorldMapFrame:GetMapID()
+            local mapID = WorldMapFrame.GetMapID and WorldMapFrame:GetMapID() or nil
             local changed = (mapID ~= lastRenderedMapID)
             ns:RefreshWorldMapPins(false)
             if changed and ns.IsRareCanvasVisible and ns:IsRareCanvasVisible() then
@@ -203,6 +225,23 @@ function ns:InitWorldMapPins()
 
     WorldMapFrame:HookScript("OnShow", function()
         lastRenderedMapID = nil
+        AnchorWorldMapToolbar()
+        if toolbarFrame then
+            toolbarFrame:Show()
+        end
         ns:RefreshWorldMapPins(true)
     end)
+    WorldMapFrame:HookScript("OnHide", function()
+        if toolbarFrame then
+            toolbarFrame:Hide()
+        end
+        HideAllPins()
+    end)
+    if hooksecurefunc and type(WorldMapFrame.OnMapChanged) == "function" then
+        hooksecurefunc(WorldMapFrame, "OnMapChanged", function()
+            lastRenderedMapID = nil
+            AnchorWorldMapToolbar()
+            ns:RefreshWorldMapPins(true)
+        end)
+    end
 end
