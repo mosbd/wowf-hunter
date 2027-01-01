@@ -99,22 +99,12 @@ local function FormatDealAction(deal)
         .. ns.FormatMoney(deal.netProfit)
 end
 
-local function SearchAuctionItem(itemID, itemName)
-    local ah = _G.C_AuctionHouse
-    if ah and ah.MakeItemKey and ah.SendSearchQuery then
-        local ok, key = pcall(ah.MakeItemKey, itemID)
-        if ok and key ~= nil and not ns.IsSecret(key) then
-            local sent = pcall(ah.SendSearchQuery, key, {}, false)
-            if sent then
-                return true
-            end
-        end
-    end
-    local frame = _G.AuctionHouseFrame
-    if not frame or not itemName or ns.IsSecret(itemName) then
+local function DriveNativeSearchBar(itemName)
+    local ahFrame = _G.AuctionHouseFrame
+    if not ahFrame or not itemName or ns.IsSecret(itemName) then
         return false
     end
-    local bar = frame.SearchBar
+    local bar = ahFrame.SearchBar
     if not bar then
         return false
     end
@@ -131,6 +121,19 @@ local function SearchAuctionItem(itemID, itemName)
         return true
     end
     return false
+end
+
+local function SearchAuctionItem(itemID, itemName)
+    -- 先走原生搜索栏，让拍卖行界面真正切到该物品；再补一次精确 itemKey 查询。
+    local navigated = DriveNativeSearchBar(itemName)
+    local ah = _G.C_AuctionHouse
+    if ah and ah.MakeItemKey and ah.SendSearchQuery then
+        local ok, key = pcall(ah.MakeItemKey, itemID)
+        if ok and key ~= nil and not ns.IsSecret(key) then
+            pcall(ah.SendSearchQuery, key, {}, false)
+        end
+    end
+    return navigated
 end
 
 local function ShowDealTooltip(row, deal)
@@ -470,7 +473,7 @@ function ns:InitFlipPanel()
     end
 
     local scanBtn = MakeButton(panel, 120, 22, "全服扫漏")
-    scanBtn:SetPoint("TOPRIGHT", panel, "TOPRIGHT", -10, -62)
+    scanBtn:SetPoint("TOPLEFT", minusBtn, "BOTTOMLEFT", 0, -8)
     scanBtn:SetScript("OnClick", function()
         dismissed = {}
         if ns.StartFullScan then
@@ -481,7 +484,7 @@ function ns:InitFlipPanel()
     panel.scanBtn = scanBtn
 
     local statusLine = MakeFont(panel, 11)
-    statusLine:SetPoint("TOPLEFT", minusBtn, "BOTTOMLEFT", 0, -8)
+    statusLine:SetPoint("TOPLEFT", scanBtn, "BOTTOMLEFT", 0, -6)
     statusLine:SetPoint("RIGHT", panel, "RIGHT", -12, 0)
     statusLine:SetJustifyH("LEFT")
     panel.statusLine = statusLine
@@ -514,7 +517,7 @@ function ns:InitFlipPanel()
     panel.filterTabs = filterTabs
 
     local list = CreateFrame("Frame", nil, panel)
-    list:SetPoint("TOPLEFT", panel, "TOPLEFT", 8, -148)
+    list:SetPoint("TOPLEFT", panel, "TOPLEFT", 8, -176)
     list:SetPoint("BOTTOMRIGHT", panel, "BOTTOMRIGHT", -8, 12)
     panel.list = list
 
@@ -534,6 +537,13 @@ function ns:InitFlipPanel()
             scrollOffset = 0
         end
         RefreshRows()
+    end)
+    panel:SetScript("OnUpdate", function(self, elapsed)
+        self._cdElapsed = (self._cdElapsed or 0) + (elapsed or 0)
+        if self._cdElapsed >= 1 then
+            self._cdElapsed = 0
+            RefreshScanButton()
+        end
     end)
 
     ns.flipPanel = panel

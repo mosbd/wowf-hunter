@@ -364,6 +364,23 @@ class GoblinFlipSnipeTests(unittest.TestCase):
         )
         self.assertIsNone(ns.EvaluateSnipeDeal(expensive, history, settings))
 
+    def test_random_suffix_equipment_is_excluded_from_resale(self):
+        lua, ns = _load_goblin()
+        settings = _settings(lua)
+        item_agg = _agg(
+            lua,
+            quality=2,
+            listingCount=3,
+            totalQty=3,
+            medianUnit=10000,
+            classID=4,
+            tiers=[(2000, 1), (8000, 2)],
+        )
+        item_agg.hasRandomSuffix = True
+        history = lua.table_from({"seenScans": 3, "medianUnit": 10000})
+        self.assertIsNone(ns.EvaluateGapDeal(item_agg, history, settings))
+        self.assertIsNone(ns.EvaluateSnipeDeal(item_agg, history, settings))
+
     def test_gray_junk_is_skipped_unless_vendor_flip(self):
         lua, ns = _load_goblin()
         settings = _settings(lua)
@@ -523,6 +540,27 @@ class GoblinFlipHistoryTests(unittest.TestCase):
         self.assertEqual(int(aggregates[2589].minUnit), 10)
         self.assertEqual(int(aggregates[2589].secondUnitBuyout), 20)
         self.assertGreaterEqual(int(ns.db.priceHistory[2589].seenScans), 1)
+
+
+class GoblinFlipHistoryOrderTests(unittest.TestCase):
+    def test_finish_scan_evaluates_against_pre_scan_history(self):
+        lua, ns = _load_goblin()
+        lua.execute(
+            """
+            register_item(4306, "图样", 2, 100, 9, 0)
+            ns.db.priceHistory[4306] = { samples = {10000, 10000}, medianUnit = 10000, seenScans = 2, lastScanAt = 1 }
+            replicate_items = {
+                { name = "图样", count = 1, quality = 2, buyout = 4000, itemID = 4306 },
+            }
+            """
+        )
+        ns.BeginProcessReplicateList()
+        lua.execute("flush_timers(20)")
+        deals = ns.lastDeals
+        self.assertGreaterEqual(len(deals), 1)
+        self.assertEqual(deals[1].kind, "SNIPE")
+        self.assertEqual(int(deals[1].refUnit), 10000)
+        self.assertEqual(int(ns.db.priceHistory[4306].seenScans), 3)
 
 
 class GoblinFlipFormatTests(unittest.TestCase):

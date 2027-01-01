@@ -163,6 +163,9 @@ function ns.EvaluateGapDeal(itemAgg, history, settings)
     if type(itemAgg) ~= "table" or type(itemAgg.tiers) ~= "table" or #itemAgg.tiers < 2 then
         return nil
     end
+    if itemAgg.hasRandomSuffix then
+        return nil
+    end
     local quality = Num(itemAgg.quality, 1)
     if quality < 1 then
         return nil
@@ -234,6 +237,9 @@ end
 function ns.EvaluateSnipeDeal(itemAgg, history, settings)
     settings = settings or ns.BuildArbitrageSettings()
     if type(itemAgg) ~= "table" then
+        return nil
+    end
+    if itemAgg.hasRandomSuffix then
         return nil
     end
     local quality = Num(itemAgg.quality, 0)

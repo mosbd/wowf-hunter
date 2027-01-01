@@ -106,11 +106,11 @@ function ns.Median(samples)
 end
 
 function ns.IsAuctionHouseShown()
-    local frame = _G.AuctionHouseFrame
-    if not frame or not frame.IsShown then
+    local ahFrame = _G.AuctionHouseFrame
+    if not ahFrame or not ahFrame.IsShown then
         return false
     end
-    local ok, shown = pcall(frame.IsShown, frame)
+    local ok, shown = pcall(ahFrame.IsShown, ahFrame)
     return ok and shown == true
 end
 
@@ -169,6 +169,26 @@ function ns.LookupItemMeta(itemID)
     }, false
 end
 
+function ns.ParseItemSuffix(link)
+    if not link or ns.IsSecret(link) or type(link) ~= "string" then
+        return 0
+    end
+    local suffix = link:match("item:%-?%d+:%-?%d+:%-?%d+:%-?%d+:%-?%d+:%-?%d+:(%-?%d+)")
+    return tonumber(suffix) or 0
+end
+
+function ns.ReadReplicateItemLink(index)
+    local api = _G.C_AuctionHouse
+    if not api or not api.GetReplicateItemLink then
+        return nil
+    end
+    local ok, link = pcall(api.GetReplicateItemLink, index)
+    if not ok or ns.IsSecret(link) then
+        return nil
+    end
+    return link
+end
+
 function ns.ReadReplicateItem(index)
     local api = _G.C_AuctionHouse
     if not api or not api.GetReplicateItemInfo then
@@ -198,9 +218,13 @@ function ns.ReadReplicateItem(index)
         return nil
     end
     local meta, pending = ns.LookupItemMeta(itemID)
+    local link = ns.ReadReplicateItemLink(index)
+    local suffixID = ns.ParseItemSuffix(link)
     local listing = {
         index = index,
         itemID = itemID,
+        suffixID = suffixID,
+        itemLink = link,
         name = (meta and meta.itemName) or name or ("物品" .. tostring(itemID)),
         count = count,
         quality = (meta and meta.itemQuality) or quality or 0,
@@ -257,8 +281,12 @@ function ns.IngestListing(listing, aggregates)
             subClassID = listing.subClassID,
             vendorSellPrice = listing.vendorSellPrice or 0,
             quality = listing.quality or 0,
+            hasRandomSuffix = false,
         }
         aggregates[itemID] = bucket
+    end
+    if listing.suffixID and listing.suffixID ~= 0 then
+        bucket.hasRandomSuffix = true
     end
     bucket.listingCount = bucket.listingCount + 1
     bucket.totalQty = bucket.totalQty + count
@@ -373,9 +401,34 @@ function ns.ReevaluatePendingItems()
     return not stillPending
 end
 
+local function SnapshotPriceHistory(db)
+    local snap = {}
+    if type(db) ~= "table" or type(db.priceHistory) ~= "table" then
+        return snap
+    end
+    for itemID, hist in pairs(db.priceHistory) do
+        if type(hist) == "table" then
+            local samples = {}
+            if type(hist.samples) == "table" then
+                for i = 1, #hist.samples do
+                    samples[i] = hist.samples[i]
+                end
+            end
+            snap[itemID] = {
+                samples = samples,
+                medianUnit = hist.medianUnit,
+                seenScans = hist.seenScans,
+                lastScanAt = hist.lastScanAt,
+            }
+        end
+    end
+    return snap
+end
+
 function ns.RecomputeDeals()
     local settings = ns.BuildArbitrageSettings(ns.db)
-    ns.lastDeals = ns.EvaluateScan(ns.lastAggregates or scanState.aggregates, ns.db and ns.db.priceHistory, settings)
+    local history = ns.evalPriceHistory or (ns.db and ns.db.priceHistory)
+    ns.lastDeals = ns.EvaluateScan(ns.lastAggregates or scanState.aggregates, history, settings)
     return ns.lastDeals
 end
 
@@ -392,11 +445,13 @@ function ns.FinishScan()
     scanState.waiting = false
     ns.FinalizeAggregates(scanState.aggregates)
     local now = (time and time()) or 0
+    -- 先按扫描前的历史估价，再写入本次最低价，避免当次低价把参考中位价拉低。
+    ns.evalPriceHistory = SnapshotPriceHistory(ns.db)
+    PublishDeals()
     if ns.db then
         ns.UpdatePriceHistory(ns.db, scanState.aggregates, now)
         ns.db.lastScanAt = now
     end
-    PublishDeals()
     if next(scanState.pendingItems) ~= nil then
         scanState.reeval = true
         if _G.C_Timer and _G.C_Timer.After then

@@ -481,6 +481,57 @@ def check_worldmap_taint(errors: list[str], root: str | None = None) -> None:
 AUCTIONHOUSE_FRAME_NAMES = {"AuctionHouseFrame"}
 
 
+def _is_g_auctionhouse_expr(node: object) -> bool:
+    if lua_nodes is None or not isinstance(node, lua_nodes.Index):
+        return False
+    base = _lua_node_name(node.value)
+    key = None
+    if isinstance(node.idx, lua_nodes.Name):
+        key = node.idx.id
+    elif isinstance(node.idx, lua_nodes.String):
+        key = _lua_string(node.idx.s)
+    return base == "_G" and key == "AuctionHouseFrame"
+
+
+def _is_auctionhouse_frame_expr(node: object, aliases: set[str] | None = None) -> bool:
+    name = _lua_node_name(node)
+    if name in AUCTIONHOUSE_FRAME_NAMES or (aliases is not None and name in aliases):
+        return True
+    if _is_g_auctionhouse_expr(node):
+        return True
+    base, key = _lua_index_parts(node)
+    if base == "AuctionHouseFrame" or (aliases is not None and base in aliases):
+        return True
+    if base == "_G" and key == "AuctionHouseFrame":
+        return True
+    or_op = getattr(lua_nodes, "OrLoOp", None) if lua_nodes is not None else None
+    if or_op is not None and isinstance(node, or_op):
+        return _is_auctionhouse_frame_expr(node.left, aliases) or _is_auctionhouse_frame_expr(node.right, aliases)
+    return False
+
+
+def _collect_auctionhouse_aliases(tree: object) -> set[str]:
+    aliases: set[str] = set()
+    changed = True
+    while changed:
+        changed = False
+        for node in lua_ast.walk(tree):
+            targets = []
+            values = []
+            if isinstance(node, lua_nodes.LocalAssign):
+                targets = node.targets or []
+                values = node.values or []
+            elif isinstance(node, lua_nodes.Assign):
+                targets = node.targets or []
+                values = node.values or []
+            for target, value in zip(targets, values):
+                name = _lua_node_name(target)
+                if name and name not in aliases and _is_auctionhouse_frame_expr(value, aliases):
+                    aliases.add(name)
+                    changed = True
+    return aliases
+
+
 def check_auctionhouse_taint(errors: list[str], root: str | None = None) -> None:
     """Reject Lua patterns that parent GoblinFlip UI to AuctionHouseFrame or replace its scripts."""
     if lua_ast is None or lua_nodes is None:
@@ -504,31 +555,27 @@ def check_auctionhouse_taint(errors: list[str], root: str | None = None) -> None
             continue
         except Exception:
             continue
+        aliases = _collect_auctionhouse_aliases(tree)
         for node in lua_ast.walk(tree):
             line = getattr(node, "line", "?")
             if isinstance(node, lua_nodes.Call):
                 call_name, call_args = _unwrap_protected_call(node)
                 if call_name == "CreateFrame":
                     parent = call_args[2] if len(call_args) >= 3 else None
-                    parent_name = _lua_node_name(parent)
-                    parent_base, _parent_key = _lua_index_parts(parent) if parent is not None else (None, None)
-                    if parent_name in AUCTIONHOUSE_FRAME_NAMES or parent_base == "AuctionHouseFrame":
+                    if parent is not None and _is_auctionhouse_frame_expr(parent, aliases):
                         errors.append(
                             f"[AH-TAINT] {rel}:{line} CreateFrame must not parent to AuctionHouseFrame"
                         )
             elif isinstance(node, lua_nodes.Invoke):
                 method = _lua_node_name(node.func)
-                source_name = _lua_node_name(node.source)
-                source_base, _source_key = _lua_index_parts(node.source)
-                on_ah = source_name in AUCTIONHOUSE_FRAME_NAMES or source_base == "AuctionHouseFrame"
-                if on_ah and method == "SetScript":
+                if _is_auctionhouse_frame_expr(node.source, aliases) and method == "SetScript":
                     errors.append(
                         f"[AH-TAINT] {rel}:{line} AuctionHouseFrame:SetScript taints the auction house"
                     )
             elif isinstance(node, lua_nodes.Assign):
                 for target in node.targets or []:
-                    base, key = _lua_index_parts(target)
-                    if base == "AuctionHouseFrame":
+                    if isinstance(target, lua_nodes.Index) and _is_auctionhouse_frame_expr(target.value, aliases):
+                        _base, key = _lua_index_parts(target)
                         errors.append(
                             f"[AH-TAINT] {rel}:{line} must not write field {key or '?'} onto AuctionHouseFrame"
                         )
