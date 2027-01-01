@@ -607,7 +607,7 @@ def check_goblin_flip_contract(errors: list[str], root: str | None = None) -> No
         except OSError as exc:
             errors.append(f"[GOBLIN-FLIP] cannot read {rel}: {exc}")
     toc = texts.get("GoblinFlip/GoblinFlip.toc", "")
-    for needle in ("## Interface: 16001", "## Version: 0.3.0", "## SavedVariables: GoblinFlipDB"):
+    for needle in ("## Interface: 16001", "## Version: 0.3.1", "## SavedVariables: GoblinFlipDB"):
         if needle not in toc:
             errors.append(f"[GOBLIN-FLIP] GoblinFlip.toc missing {needle}")
     toc_files = [line.strip() for line in toc.splitlines() if line.strip() and not line.strip().startswith("#")]
@@ -626,6 +626,10 @@ def check_goblin_flip_contract(errors: list[str], root: str | None = None) -> No
         'cmd == "add"',
         'cmd == "del"',
         'cmd == "list"',
+        'cmd == "minprofit"',
+        'cmd == "minunit"',
+        "minProfit",
+        "minUnitProfit",
         "watchlistExtra",
         "watchlistHidden",
     ):
@@ -691,6 +695,11 @@ def check_goblin_flip_contract(errors: list[str], root: str | None = None) -> No
         "CHUNK_SIZE",
         "math.floor(buyoutPrice / count)",
         "itemLevel",
+        "maxStack",
+        "itemStackCount",
+        "LookupItemMetaCached",
+        "ComputeReplicateUnitBuyout",
+        "IsNonStackable",
         "tiers",
         "minUnit",
         "medianUnit",
@@ -727,6 +736,10 @@ def check_goblin_flip_contract(errors: list[str], root: str | None = None) -> No
         "EvaluateDisenchantDeal",
         "t1Price * 6",
         "listingCount < 4",
+        "IsNonStackable",
+        "PassesDealProfitGates",
+        "minUnitProfit",
+        "minProfit",
     ):
         if needle not in arbitrage:
             errors.append(f"[GOBLIN-FLIP] Arbitrage.lua missing required guard: {needle}")
@@ -744,6 +757,7 @@ def check_goblin_flip_contract(errors: list[str], root: str | None = None) -> No
         "抄底",
         "DISENCHANT",
         "SendSearchQuery",
+        "/gf minprofit",
     ):
         if needle not in panel:
             errors.append(f"[GOBLIN-FLIP] FlipPanel.lua missing required guard: {needle}")

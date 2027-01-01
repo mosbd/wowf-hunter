@@ -14,7 +14,11 @@ local _, ns = ...
 --   samples[], medianUnit, seenScans, lastScanAt
 -- 输入 settings:
 --   capitalCopper, maxSingleRatio, maxSingleCopper/maxSingleBuy,
---   minProfitCopper, ahCutRate
+--   minProfit / minProfitCopper, minUnitProfit, ahCutRate
+-- 利润门槛：四类成交都必须 totalProfit >= minProfit（默认 50 银）。
+-- 非堆叠物品（maxStack==1，或 maxStack 未知且 classID 为武器/护甲/配方）
+-- 还必须 unitProfit >= minUnitProfit（默认 20 银）。可堆叠商品一次点击买整组，
+-- 只看总利润。
 --
 -- 成交分类:
 --   VENDOR     [卖店]  低于卖店价的数量扫货，0% 抽成，受单笔上限截断
@@ -38,17 +42,43 @@ local function Num(value, fallback)
     return n
 end
 
+function ns.IsNonStackable(record)
+    if type(record) ~= "table" then
+        return false
+    end
+    local maxStack = tonumber(record.maxStack)
+    if maxStack and maxStack > 1 then
+        return false
+    end
+    if maxStack == 1 then
+        return true
+    end
+    local classID = tonumber(record.classID)
+    return classID == 2 or classID == 4 or classID == 9
+end
+
 function ns.BuildArbitrageSettings(db)
     db = db or ns.db or ns.DEFAULTS or {}
     local capital = math.max(1, math.floor(Num(db.capitalCopper, 300000)))
     local ratio = Num(db.maxSingleRatio, 0.30)
     local maxSingle = math.floor(capital * ratio)
+    local minProfit
+    if db.minProfit ~= nil then
+        minProfit = math.max(0, math.floor(Num(db.minProfit, 5000)))
+    elseif db.minProfitCopper ~= nil then
+        minProfit = math.max(0, math.floor(Num(db.minProfitCopper, 1000)))
+    else
+        minProfit = 5000
+    end
+    local minUnitProfit = math.max(0, math.floor(Num(db.minUnitProfit, 2000)))
     return {
         capitalCopper = capital,
         maxSingleRatio = ratio,
         maxSingleCopper = maxSingle,
         maxSingleBuy = maxSingle,
-        minProfitCopper = math.max(1, math.floor(Num(db.minProfitCopper, 1000))),
+        minProfit = minProfit,
+        minProfitCopper = minProfit,
+        minUnitProfit = minUnitProfit,
         minRoiPct = Num(db.minRoiPct, 20),
         snipeMinRoiPct = 30,
         gapMinMargin = 0.25,
@@ -57,6 +87,27 @@ function ns.BuildArbitrageSettings(db)
         vendorMinProfit = 100,
         snipeRefRatio = 0.65,
     }
+end
+
+function ns.PassesDealProfitGates(deal, itemAgg, settings)
+    settings = settings or ns.BuildArbitrageSettings()
+    if type(deal) ~= "table" then
+        return false
+    end
+    local totalProfit = math.floor(Num(deal.netProfit, 0))
+    local minProfit = math.floor(Num(settings.minProfit, Num(settings.minProfitCopper, 5000)))
+    if totalProfit < minProfit then
+        return false
+    end
+    local record = itemAgg or deal
+    if ns.IsNonStackable(record) then
+        local unitProfit = math.floor(Num(deal.netUnitProfit, totalProfit))
+        local minUnitProfit = math.floor(Num(settings.minUnitProfit, 2000))
+        if unitProfit < minUnitProfit then
+            return false
+        end
+    end
+    return true
 end
 
 function ns.PassesLiquidityGuard(itemAgg, history, settings)
@@ -158,6 +209,7 @@ function ns.EvaluateVendorSweep(itemAgg, settings)
         listingCount = itemAgg.listingCount,
         totalQty = itemAgg.totalQty,
         classID = itemAgg.classID,
+        maxStack = itemAgg.maxStack,
         ahCutRate = 0,
     }
 end
@@ -241,6 +293,7 @@ function ns.EvaluateGapDeal(itemAgg, history, settings)
         listingCount = listingCount,
         totalQty = totalQty,
         classID = itemAgg.classID,
+        maxStack = itemAgg.maxStack,
         ahCutRate = cut,
     }
 end
@@ -321,6 +374,7 @@ function ns.EvaluateSnipeDeal(itemAgg, history, settings)
         listingCount = itemAgg.listingCount,
         totalQty = itemAgg.totalQty,
         classID = itemAgg.classID,
+        maxStack = itemAgg.maxStack,
         ahCutRate = cut,
         medianUnit = history and history.medianUnit or itemAgg.medianUnit,
     }
@@ -362,23 +416,29 @@ function ns.EvaluateItemDeals(itemAgg, history, settings, aggregates)
     end
     local vendorDeal = ns.EvaluateVendorSweep(itemAgg, settings)
     if vendorDeal then
-        deals[#deals + 1] = vendorDeal
+        if ns.PassesDealProfitGates(vendorDeal, itemAgg, settings) then
+            deals[#deals + 1] = vendorDeal
+        end
         return deals
     end
     if ns.EvaluateDisenchantDeal then
         local deDeal = ns.EvaluateDisenchantDeal(itemAgg, settings, aggregates)
         if deDeal then
-            deals[#deals + 1] = deDeal
+            if ns.PassesDealProfitGates(deDeal, itemAgg, settings) then
+                deals[#deals + 1] = deDeal
+            end
             return deals
         end
     end
     local gapDeal = ns.EvaluateGapDeal(itemAgg, history, settings)
     if gapDeal then
-        deals[#deals + 1] = gapDeal
+        if ns.PassesDealProfitGates(gapDeal, itemAgg, settings) then
+            deals[#deals + 1] = gapDeal
+        end
         return deals
     end
     local snipeDeal = ns.EvaluateSnipeDeal(itemAgg, history, settings)
-    if snipeDeal then
+    if snipeDeal and ns.PassesDealProfitGates(snipeDeal, itemAgg, settings) then
         deals[#deals + 1] = snipeDeal
     end
     return deals

@@ -564,7 +564,7 @@ function ns:InitFlipPanel()
 
     local emptyText = MakeFont(list, 12)
     emptyText:SetPoint("CENTER", list, "CENTER", 0, 0)
-    emptyText:SetText("暂无捡漏结果，先点【扫硬通货】")
+    emptyText:SetText("暂无捡漏结果。可先扫硬通货，或输入 /gf minprofit 调整门槛")
     panel.emptyText = emptyText
 
     for slot = 1, VISIBLE_ROWS do
