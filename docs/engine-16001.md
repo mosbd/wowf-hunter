@@ -51,7 +51,12 @@
 11. **登录瞬间已装备物品的 `GetItemInfo` 经常未缓存**
    * `PLAYER_LOGIN` 时 `GetInventoryItemLink("player", slot)` 往往已有链接，但 `C_Item.GetItemInfo(link)` / `GetItemInfo(link)` 仍返回 `nil`。此时若把该槽记成 `{ score = 0, dps = 0 }`，分装比对会把身上的同款武器误报成巨大升级，并把 `0:0` 通过 `GEAR` 同步给队友。
    * 已装备但未缓存的槽位必须标为未完成，禁止写入 `0/0`；可调用 `C_Item.RequestLoadItemDataByID`，并在 `PLAYER_ENTERING_WORLD` 与 `GET_ITEM_INFO_RECEIVED` 后重扫、再 `SendGearSync()`。悬停比对必须现场读取当前装备槽，不能只信登录快照。
-12. **`WorldMapFrame` 污染会拦截原生地图标记的 Shift+点击**
+12. **拍卖行全服快照走 `C_AuctionHouse.ReplicateItems`，禁止 Parent 到 `AuctionHouseFrame`**
+   * `1.60.1` 实测：`C_AuctionHouse` 与 `C_AuctionHouse.ReplicateItems` 存在，`QueryAuctionItems` 不存在，`AuctionHouseFrame` 存在。全服扫描必须调用 `ReplicateItems()`，监听 `REPLICATE_ITEM_LIST_UPDATE`，再用 `GetNumReplicateItems` / `GetReplicateItemInfo(i)`（索引 `0 .. n-1`）分帧读取。该接口有约 15 分钟冷却。
+   * `GetReplicateItemInfo` 返回值与外部物品缓存一样可能是秘密值，必须先 `pcall` 再 `ns.IsSecret`。实机核对：`buyoutPrice` 是该条挂单总价，单价用 `math.floor(buyoutPrice / count)`；例如金矿石 `count=3`、`buyoutPrice=2697` 得到单价 `899`。`1.60.1` 拍卖行为纯一口价，无有效 `buyoutPrice` 的挂单直接丢弃，不回退 `minBid`。商品按单价层合并，买家可以从最低价层起买任意数量。
+   * `Blizzard_AuctionHouseUI` 为按需加载，只能在 `AUCTION_HOUSE_SHOW` 后惰性 `HookScript` `AuctionHouseFrame` 的 `OnShow`/`OnHide`。
+   * 捡漏侧栏必须 `CreateFrame(..., UIParent)`，严禁 Parent 到 `AuctionHouseFrame` 或其子框体，严禁 `SetScript` 替换拍卖行脚本，严禁向 `AuctionHouseFrame` 写自定义字段。
+13. **`WorldMapFrame` 污染会拦截原生地图标记的 Shift+点击**
    * `1.60.1` 使用现代地图画布。插件若调用 `WorldMapFrame:AddDataProvider`、`AddCanvasClickHandler`、`WorldMapFrame:SetScript`，或向 `WorldMapFrame` / `ScrollContainer` / `GetCanvas()` 写入自定义字段，会污染大地图钉池与点击路径。
    * 从插件不安全代码调用 `ToggleWorldMap`、`ShowUIPanel(WorldMapFrame)`、`QuestMapFrame_OpenToQuestDetails`，或把监视帧/工具条直接挂到 `WorldMapFrame` / `ScrollContainer`，同样会污染大地图。此后玩家在 `WorldMapFrame` 上 Shift+点击原生用户标记（提示为 `地图标记分享`）会走 `ChatEdit_InsertLink`，并弹出 `ADDON_ACTION_BLOCKED`。
    * 正确做法：独立覆盖层挂到 `WorldMapFrame:GetCanvas()`；用 `WorldMapFrame:HookScript("OnShow")` / `OnHide` 与 `hooksecurefunc(WorldMapFrame, "OnMapChanged", ...)` 刷新；监视帧挂 `UIParent`。插件引用放在 local / namespace 表，禁止 `SetScript` 替换暴雪脚本，禁止向暴雪地图框写键，禁止拦截原生标记的 Shift+点击，禁止挂钩 `ChatEdit_InsertLink`。
