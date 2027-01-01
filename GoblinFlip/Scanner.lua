@@ -19,15 +19,21 @@ local _, ns = ...
 -- 同时保留 minUnitBuyout / secondUnitBuyout 作为最低层与第二层单价。
 -- priceHistory[itemID]：最近 14 次扫描的最低单价样本、medianUnit、seenScans、lastScanAt。
 -- 每帧最多处理 CHUNK_SIZE 条，避免 15000+ 挂单卡死客户端。
+-- StartFullScan 必须在 pcall(ReplicateItems) 之前设置 waiting=true，防止同步
+-- REPLICATE_ITEM_LIST_UPDATE 被漏接。若事件未到但 GetNumReplicateItems()>0，
+-- 2.5s 早检立即 BeginProcessReplicateList，不必空等 12s。
 -- ============================================================================
 
 local CHUNK_SIZE = 400
 local SCAN_COOLDOWN_SEC = 15 * 60
 local HISTORY_CAP = 14
 local SCAN_WAIT_SEC = 12
+local SCAN_EARLY_CHECK_SEC = 2.5
 
 ns.SCAN_CHUNK_SIZE = CHUNK_SIZE
 ns.SCAN_COOLDOWN_SEC = SCAN_COOLDOWN_SEC
+ns.SCAN_WAIT_SEC = SCAN_WAIT_SEC
+ns.SCAN_EARLY_CHECK_SEC = SCAN_EARLY_CHECK_SEC
 ns.PRICE_HISTORY_CAP = HISTORY_CAP
 
 local scanState = {
@@ -599,6 +605,23 @@ function ns.BeginProcessReplicateList()
     ns.ProcessScanChunk(CHUNK_SIZE)
 end
 
+function ns.OnReplicateEarlyCheck()
+    if not scanState.waiting then
+        return false
+    end
+    local api = _G.C_AuctionHouse
+    local total = 0
+    if api and api.GetNumReplicateItems then
+        local ok, n = pcall(api.GetNumReplicateItems)
+        total = ok and SafeNumber(n) or 0
+    end
+    if total and total > 0 then
+        ns.BeginProcessReplicateList()
+        return true
+    end
+    return false
+end
+
 function ns.OnReplicateScanTimeout()
     if not scanState.waiting then
         return false
@@ -648,18 +671,24 @@ function ns.StartFullScan()
         ns:Print("当前客户端不支持 C_AuctionHouse.ReplicateItems。")
         return false
     end
-    local ok = pcall(api.ReplicateItems)
-    if not ok then
-        ns:Print("全服快照请求失败，请稍后再试。")
-        return false
-    end
+    -- 必须先进入 waiting，再调 ReplicateItems。1.60.1 上该调用可能同步触发
+    -- REPLICATE_ITEM_LIST_UPDATE；若 waiting 仍为 false，OnReplicateItemListUpdate 会漏接。
     scanState.waiting = true
     scanState.startedAt = (_G.GetTime and GetTime()) or 0
     if ns.SetScanStatus then
         ns:SetScanStatus("等待全服快照...")
     end
     ns:Print("已请求全服拍卖快照，正在等待服务器返回。")
-    if _G.C_Timer and _G.C_Timer.After then
+    local ok = pcall(api.ReplicateItems)
+    if not ok then
+        scanState.waiting = false
+        ns:Print("全服快照请求失败，请稍后再试。")
+        return false
+    end
+    if scanState.waiting and _G.C_Timer and _G.C_Timer.After then
+        _G.C_Timer.After(SCAN_EARLY_CHECK_SEC, function()
+            ns.OnReplicateEarlyCheck()
+        end)
         _G.C_Timer.After(SCAN_WAIT_SEC, function()
             ns.OnReplicateScanTimeout()
         end)

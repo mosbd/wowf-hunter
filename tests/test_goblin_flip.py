@@ -838,6 +838,54 @@ class GoblinFlipReplicateTimeoutTests(unittest.TestCase):
         printed = [str(msg) for msg in lua.globals().printed.values()]
         self.assertTrue(any("快照冷却中，可先用扫硬通货" in msg for msg in printed), printed)
 
+    def test_synchronous_replicate_event_inside_replicate_items_is_handled(self):
+        lua, ns = _load_goblin()
+        lua.execute(
+            """
+            register_item(2589, "亚麻布", 1, 80, 7, 5)
+            replicate_items = {
+                { name = "亚麻布", count = 10, quality = 1, buyout = 400, itemID = 2589 },
+                { name = "亚麻布", count = 10, quality = 1, buyout = 800, itemID = 2589 },
+            }
+            """
+        )
+        ns.InitScanner()
+        lua.execute(
+            """
+            C_AuctionHouse.ReplicateItems = function()
+                replicate_called = (replicate_called or 0) + 1
+                local frame = ns.scannerFrame
+                frame.scripts.OnEvent(frame, "REPLICATE_ITEM_LIST_UPDATE")
+            end
+            """
+        )
+        self.assertTrue(ns.StartFullScan())
+        lua.execute("flush_timers(20)")
+        self.assertFalse(bool(ns.scanState.waiting))
+        self.assertFalse(bool(ns.scanState.processing))
+        self.assertEqual(int(ns.lastAggregates[2589].listingCount), 2)
+        self.assertEqual(int(ns.lastAggregates[2589].minUnit), 40)
+        printed = [str(msg) for msg in lua.globals().printed.values()]
+        self.assertFalse(any("快照超时" in msg or "快照冷却中" in msg for msg in printed), printed)
+
+    def test_early_check_processes_cached_replicate_list_without_event(self):
+        lua, ns = _load_goblin()
+        lua.execute(
+            """
+            register_item(2589, "亚麻布", 1, 80, 7, 5)
+            replicate_items = {
+                { name = "亚麻布", count = 10, quality = 1, buyout = 400, itemID = 2589 },
+            }
+            """
+        )
+        self.assertTrue(ns.StartFullScan())
+        self.assertTrue(bool(ns.scanState.waiting))
+        self.assertTrue(ns.OnReplicateEarlyCheck())
+        lua.execute("flush_timers(20)")
+        self.assertFalse(bool(ns.scanState.waiting))
+        self.assertEqual(int(ns.lastAggregates[2589].listingCount), 1)
+        self.assertEqual(int(ns.lastAggregates[2589].minUnit), 40)
+
 
 class GoblinFlipPanelContractTests(unittest.TestCase):
     def test_flip_panel_buttons_and_taint_guards(self):

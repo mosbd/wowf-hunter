@@ -665,6 +665,8 @@ def check_goblin_flip_contract(errors: list[str], root: str | None = None) -> No
         "minUnit",
         "medianUnit",
         "OnReplicateScanTimeout",
+        "OnReplicateEarlyCheck",
+        "SCAN_EARLY_CHECK_SEC",
         "快照冷却中，可先用扫硬通货",
     ):
         if needle not in scanner:
