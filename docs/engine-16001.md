@@ -48,6 +48,9 @@
    * 副本/团队判定只认 `Dungeon=81`、`Heroic=85`、`Raid=62`、`Raid10=88`、`Raid25=89`，或 `tagName` 含 `地下城` / `团队` / `Dungeon` / `Raid`。`tagID == 1` 与 `精英` / `组队` 一律排除。
    * `knownQuests[].isDungeon` / `isElite` 必须允许被新扫描结果覆盖；登录时若实时标签明确则刷新缓存。标签接口暂不可用时保留原缓存，避免把真正的副本/团队任务误清掉。
    * 任务对齐行：副本/团队任务标 `[副本]` 并进入【副本任务】；精英/组队任务标 `[精英]`，不进入【副本任务】。`[不可共享]` / `[卡前置]` 仍接在类型标签后面。
+11. **登录瞬间已装备物品的 `GetItemInfo` 经常未缓存**
+   * `PLAYER_LOGIN` 时 `GetInventoryItemLink("player", slot)` 往往已有链接，但 `C_Item.GetItemInfo(link)` / `GetItemInfo(link)` 仍返回 `nil`。此时若把该槽记成 `{ score = 0, dps = 0 }`，分装比对会把身上的同款武器误报成巨大升级，并把 `0:0` 通过 `GEAR` 同步给队友。
+   * 已装备但未缓存的槽位必须标为未完成，禁止写入 `0/0`；可调用 `C_Item.RequestLoadItemDataByID`，并在 `PLAYER_ENTERING_WORLD` 与 `GET_ITEM_INFO_RECEIVED` 后重扫、再 `SendGearSync()`。悬停比对必须现场读取当前装备槽，不能只信登录快照。
 
 ## 3. UI 布局与模板实测经验
 

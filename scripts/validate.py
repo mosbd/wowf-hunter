@@ -236,6 +236,34 @@ def check_coop_sync_protocol(errors: list[str], root: str | None = None) -> None
         errors.append("[SYNC-PROTOCOL] QLOG_DAT/QSYNC_DAT chunk packing still uses the 180-byte threshold")
 
 
+def check_loot_compare_contract(errors: list[str], root: str | None = None) -> None:
+    """Keep equipped-gear scoring from treating uncached login items as empty slots."""
+    repo_root = REPO_ROOT if root is None else root
+    path = os.path.join(repo_root, "HunterCoop", "LootCompare.lua")
+    if not os.path.isfile(path):
+        errors.append("[LOOT-COMPARE] missing HunterCoop/LootCompare.lua")
+        return
+    with open(path, "r", encoding="utf-8") as handle:
+        text = handle.read()
+    required = (
+        "CANONICAL_CAT_SLOTS",
+        "CANONICAL_CAT_ORDER",
+        "function ns:EvaluateMyEquippedCategory(lookupCat)",
+        'RegisterEvent("GET_ITEM_INFO_RECEIVED")',
+        'RegisterEvent("PLAYER_ENTERING_WORLD")',
+        "RequestLoadItemDataByID",
+        "正在读取已装备物品",
+        "已装备同款",
+    )
+    for needle in required:
+        if needle not in text:
+            errors.append(f"[LOOT-COMPARE] LootCompare.lua missing required guard: {needle}")
+    if "pairs(EQUIP_LOC_TO_SLOTS)" in text:
+        errors.append("[LOOT-COMPARE] ScanMyEquippedGear must not iterate EQUIP_LOC_TO_SLOTS with pairs()")
+    if "eval and eval.score or 0" in text and "IsItemCached" not in text:
+        errors.append("[LOOT-COMPARE] uncached equipped items must not fall back to score 0")
+
+
 def check_quest_align_contract(errors: list[str], root: str | None = None) -> None:
     """Keep the redesigned quest-align sidebar and toc load order from regressing."""
     repo_root = REPO_ROOT if root is None else root
@@ -1018,6 +1046,7 @@ def main(argv: list[str] | None = None) -> int:
 
     check_version_consistency(errors)
     check_coop_sync_protocol(errors)
+    check_loot_compare_contract(errors)
     check_quest_align_contract(errors)
     check_coop_data_contract(errors)
     check_knowledge_governance(errors)

@@ -1,5 +1,13 @@
 local _, ns = ...
 
+-- ============================================================================
+-- [数据契约] 双猎分装比对
+-- ns.myGearScores[cat] = { score, dps }  仅在该分类全部已装备物品的 GetItemInfo 已缓存后写入
+-- 已装备但物品信息未缓存时，该分类保持缺席，严禁写入 { score = 0, dps = 0 }
+-- EvaluateMyEquippedCategory(cat) 返回 { score, dps, itemIDs, incomplete }
+-- GEAR 摘要只发送已完成扫描的分类；未完成分类由对端显示“等待同步装备数据”
+-- ============================================================================
+
 -- 猎人升级与满级综合装备评分权重（适配《无限》1.60：精确瞄准转化智力为攻强、宠物继承装备属性与暴击）
 local STAT_WEIGHTS = {
     ITEM_MOD_DAMAGE_PER_SECOND_SHORT   = 5.5,
@@ -37,40 +45,57 @@ local HUNTER_WEAPON_SUBCLASS = {
     [18] = true, -- 弩
 }
 
-local EQUIP_LOC_TO_SLOTS = {}
+-- 规范化分类 -> 固定槽位。禁止 pairs 遍历，避免 INVTYPE_WEAPON 被主手/副手别名抢先写成单槽。
+local CANONICAL_CAT_ORDER = {
+    "INVTYPE_HEAD",
+    "INVTYPE_NECK",
+    "INVTYPE_SHOULDER",
+    "INVTYPE_CHEST",
+    "INVTYPE_WAIST",
+    "INVTYPE_LEGS",
+    "INVTYPE_FEET",
+    "INVTYPE_WRIST",
+    "INVTYPE_HAND",
+    "INVTYPE_FINGER",
+    "INVTYPE_TRINKET",
+    "INVTYPE_CLOAK",
+    "INVTYPE_WEAPON",
+    "INVTYPE_RANGED",
+    "INVTYPE_2HWEAPON",
+}
+
+local CANONICAL_CAT_SLOTS = {}
 
 local function ResolveSlotIDs()
-    if next(EQUIP_LOC_TO_SLOTS) then
+    if next(CANONICAL_CAT_SLOTS) then
         return
     end
     local function sid(slotName)
         if GetInventorySlotInfo then
             local ok, id = pcall(GetInventorySlotInfo, slotName)
-            if ok and id then return id end
+            if ok and id and not ns.IsSecret(id) then
+                return id
+            end
         end
         return nil
     end
 
-    EQUIP_LOC_TO_SLOTS = {
-        INVTYPE_HEAD           = { sid("HeadSlot") or 1 },
-        INVTYPE_NECK           = { sid("NeckSlot") or 2 },
-        INVTYPE_SHOULDER       = { sid("ShoulderSlot") or 3 },
-        INVTYPE_CHEST          = { sid("ChestSlot") or 5 },
-        INVTYPE_ROBE           = { sid("ChestSlot") or 5 },
-        INVTYPE_WAIST          = { sid("WaistSlot") or 6 },
-        INVTYPE_LEGS           = { sid("LegsSlot") or 7 },
-        INVTYPE_FEET           = { sid("FeetSlot") or 8 },
-        INVTYPE_WRIST          = { sid("WristSlot") or 9 },
-        INVTYPE_HAND           = { sid("HandsSlot") or 10 },
-        INVTYPE_FINGER         = { sid("Finger0Slot") or 11, sid("Finger1Slot") or 12 },
-        INVTYPE_TRINKET        = { sid("Trinket0Slot") or 13, sid("Trinket1Slot") or 14 },
-        INVTYPE_CLOAK          = { sid("BackSlot") or 15 },
-        INVTYPE_2HWEAPON       = { sid("MainHandSlot") or 16 },
-        INVTYPE_WEAPON         = { sid("MainHandSlot") or 16, sid("SecondaryHandSlot") or 17 },
-        INVTYPE_WEAPONMAINHAND = { sid("MainHandSlot") or 16 },
-        INVTYPE_WEAPONOFFHAND  = { sid("SecondaryHandSlot") or 17 },
-        INVTYPE_RANGED         = { sid("RangedSlot") or 18 },
-        INVTYPE_RANGEDRIGHT    = { sid("RangedSlot") or 18 },
+    CANONICAL_CAT_SLOTS = {
+        INVTYPE_HEAD      = { sid("HeadSlot") or 1 },
+        INVTYPE_NECK      = { sid("NeckSlot") or 2 },
+        INVTYPE_SHOULDER  = { sid("ShoulderSlot") or 3 },
+        INVTYPE_CHEST     = { sid("ChestSlot") or 5 },
+        INVTYPE_WAIST     = { sid("WaistSlot") or 6 },
+        INVTYPE_LEGS      = { sid("LegsSlot") or 7 },
+        INVTYPE_FEET      = { sid("FeetSlot") or 8 },
+        INVTYPE_WRIST     = { sid("WristSlot") or 9 },
+        INVTYPE_HAND      = { sid("HandsSlot") or 10 },
+        INVTYPE_FINGER    = { sid("Finger0Slot") or 11, sid("Finger1Slot") or 12 },
+        INVTYPE_TRINKET   = { sid("Trinket0Slot") or 13, sid("Trinket1Slot") or 14 },
+        INVTYPE_CLOAK     = { sid("BackSlot") or 15 },
+        INVTYPE_WEAPON    = { sid("MainHandSlot") or 16, sid("SecondaryHandSlot") or 17 },
+        INVTYPE_RANGED    = { sid("RangedSlot") or 18 },
+        INVTYPE_2HWEAPON  = { sid("MainHandSlot") or 16, sid("SecondaryHandSlot") or 17 },
     }
 end
 
@@ -85,7 +110,21 @@ local function NormalizeSlotCategory(equipLoc)
     return equipLoc
 end
 
-local function GetItemBasicInfo(itemLink)
+local function ExtractItemID(itemRef)
+    if itemRef == nil or ns.IsSecret(itemRef) then
+        return nil
+    end
+    if type(itemRef) == "number" then
+        return itemRef
+    end
+    if type(itemRef) ~= "string" then
+        return nil
+    end
+    local id = itemRef:match("item:(%d+)")
+    return id and tonumber(id) or nil
+end
+
+local function QueryItemInfo(itemLink)
     if not itemLink or ns.IsSecret(itemLink) then
         return nil
     end
@@ -93,8 +132,23 @@ local function GetItemBasicInfo(itemLink)
     if not fn then
         return nil
     end
-    local ok, _, _, quality, ilvl, _, _, _, _, equipLoc, _, _, classID, subClassID = pcall(fn, itemLink)
-    if not ok or not equipLoc or equipLoc == "" then
+    local ok, itemName, _, quality, ilvl, _, _, _, _, equipLoc, _, _, classID, subClassID = pcall(fn, itemLink)
+    if not ok or not itemName or ns.IsSecret(itemName) then
+        return nil
+    end
+    if ns.IsSecret(quality) or ns.IsSecret(ilvl) or ns.IsSecret(equipLoc) or ns.IsSecret(classID) or ns.IsSecret(subClassID) then
+        return nil
+    end
+    return itemName, quality, ilvl or 0, equipLoc, classID, subClassID
+end
+
+local function IsItemCached(itemLink)
+    return QueryItemInfo(itemLink) ~= nil
+end
+
+local function GetItemBasicInfo(itemLink)
+    local itemName, quality, ilvl, equipLoc, classID, subClassID = QueryItemInfo(itemLink)
+    if not itemName or not equipLoc or equipLoc == "" then
         return nil
     end
     return quality, ilvl or 0, equipLoc, classID, subClassID
@@ -110,6 +164,50 @@ local function IsHunterRelevantGear(equipLoc, classID, subClassID)
         return HUNTER_ARMOR_SUBCLASS[subClassID or -1] == true
     end
     return false
+end
+
+local function SafeInventoryLink(slotID)
+    if not GetInventoryItemLink then
+        return nil
+    end
+    local ok, link = pcall(GetInventoryItemLink, "player", slotID)
+    if not ok or not link or ns.IsSecret(link) then
+        return nil
+    end
+    return link
+end
+
+local function GetInventoryTooltipLines(slotID)
+    if not (C_TooltipInfo and C_TooltipInfo.GetInventoryItem) then
+        return nil
+    end
+    local ok, tipData = pcall(C_TooltipInfo.GetInventoryItem, "player", slotID)
+    if not ok or not tipData or ns.IsSecret(tipData) then
+        return nil
+    end
+    local lines = tipData.lines
+    if not lines or ns.IsSecret(lines) then
+        return nil
+    end
+    return lines
+end
+
+local function RequestItemCache(itemID)
+    if not itemID or ns.IsSecret(itemID) then
+        return
+    end
+    if C_Item and C_Item.RequestLoadItemDataByID then
+        pcall(C_Item.RequestLoadItemDataByID, itemID)
+    end
+end
+
+local function MarkPendingGearItem(itemID)
+    if not itemID then
+        return
+    end
+    ns._pendingGearItemIDs = ns._pendingGearItemIDs or {}
+    ns._pendingGearItemIDs[itemID] = true
+    RequestItemCache(itemID)
 end
 
 -- 双路属性提取：优先 GetItemStats，缺失时回退解析 Tooltip 中文属性行（兼容《无限》新增自定义词条）
@@ -133,7 +231,7 @@ local function EvaluateHunterItem(itemLink, tooltipLines)
         local ok, stats = pcall(getStatsFn, itemLink)
         if ok and type(stats) == "table" and not ns.IsSecret(stats) then
             for k, v in pairs(stats) do
-                if type(v) == "number" then
+                if type(k) == "string" and not ns.IsSecret(k) and type(v) == "number" and not ns.IsSecret(v) then
                     if k == "ITEM_MOD_DAMAGE_PER_SECOND_SHORT" then
                         dps = v
                         -- 猎人远程武器秒伤权重极高；近战武器主要做属性杖，不把近战秒伤算进核心分以防误导
@@ -192,6 +290,7 @@ local function EvaluateHunterItem(itemLink, tooltipLines)
     return {
         cat = NormalizeSlotCategory(equipLoc),
         equipLoc = equipLoc,
+        itemID = ExtractItemID(itemLink),
         score = math.floor(score * 10 + 0.5) / 10,
         dps = math.floor(dps * 10 + 0.5) / 10,
         isRanged = isRanged,
@@ -200,53 +299,116 @@ end
 
 ns.myGearScores = {}      -- [cat] = { score, dps }
 ns.partnerGearScores = {} -- [cat] = { score, dps }
+ns._pendingGearItemIDs = {}
+ns._gearScanIncomplete = false
+
+function ns:EvaluateMyEquippedCategory(lookupCat)
+    ResolveSlotIDs()
+    local cat = NormalizeSlotCategory(lookupCat)
+    if lookupCat == "INVTYPE_2HWEAPON" then
+        cat = "INVTYPE_2HWEAPON"
+    end
+    local slots = CANONICAL_CAT_SLOTS[cat]
+    if not slots then
+        return nil
+    end
+
+    local itemIDs = {}
+    local incomplete = false
+    local slotScores = {}
+    local slotDps = {}
+
+    for i, slotID in ipairs(slots) do
+        local link = SafeInventoryLink(slotID)
+        if not link then
+            slotScores[i] = 0
+            slotDps[i] = 0
+        else
+            local itemID = ExtractItemID(link)
+            if itemID then
+                itemIDs[#itemIDs + 1] = itemID
+            end
+            if not IsItemCached(link) then
+                incomplete = true
+                MarkPendingGearItem(itemID)
+            else
+                local eval = EvaluateHunterItem(link, GetInventoryTooltipLines(slotID))
+                slotScores[i] = eval and eval.score or 0
+                slotDps[i] = eval and eval.dps or 0
+            end
+        end
+    end
+
+    if incomplete then
+        self._gearScanIncomplete = true
+        return {
+            score = nil,
+            dps = nil,
+            itemIDs = itemIDs,
+            incomplete = true,
+            cat = cat,
+        }
+    end
+
+    local score = 0
+    local dps = 0
+    if cat == "INVTYPE_2HWEAPON" then
+        for i = 1, #slots do
+            score = score + (slotScores[i] or 0)
+        end
+        dps = 0
+    else
+        local weakestScore = nil
+        local weakestDps = 0
+        for i = 1, #slots do
+            local sc = slotScores[i] or 0
+            local dp = slotDps[i] or 0
+            if weakestScore == nil or sc < weakestScore then
+                weakestScore = sc
+                weakestDps = dp
+            end
+        end
+        score = weakestScore or 0
+        dps = weakestDps or 0
+    end
+
+    local result = {
+        score = score,
+        dps = dps,
+        itemIDs = itemIDs,
+        incomplete = false,
+        cat = cat,
+    }
+    self.myGearScores[cat] = { score = score, dps = dps }
+    return result
+end
 
 function ns:ScanMyEquippedGear()
     ResolveSlotIDs()
     wipe(self.myGearScores)
+    wipe(self._pendingGearItemIDs)
+    self._gearScanIncomplete = false
 
-    for rawLoc, slots in pairs(EQUIP_LOC_TO_SLOTS) do
-        local cat = NormalizeSlotCategory(rawLoc)
-        if not self.myGearScores[cat] then
-            local weakestScore = nil
-            local weakestDps = 0
-            for _, slotID in ipairs(slots) do
-                local link = GetInventoryItemLink and GetInventoryItemLink("player", slotID) or nil
-                if link and not ns.IsSecret(link) then
-                    local tipData = (C_TooltipInfo and C_TooltipInfo.GetInventoryItem) and C_TooltipInfo.GetInventoryItem("player", slotID) or nil
-                    local eval = EvaluateHunterItem(link, tipData and tipData.lines or nil)
-                    local sc = eval and eval.score or 0
-                    local dp = eval and eval.dps or 0
-                    if weakestScore == nil or sc < weakestScore then
-                        weakestScore = sc
-                        weakestDps = dp
-                    end
-                else
-                    weakestScore = 0
-                    weakestDps = 0
-                end
-            end
-            self.myGearScores[cat] = { score = weakestScore or 0, dps = weakestDps or 0 }
+    for i = 1, #CANONICAL_CAT_ORDER do
+        local cat = CANONICAL_CAT_ORDER[i]
+        local result = self:EvaluateMyEquippedCategory(cat)
+        if result and result.incomplete then
+            self.myGearScores[cat] = nil
+            self._gearScanIncomplete = true
         end
     end
-
-    -- 若当前穿的是双持单手武器，计算双手主副手合计分供双手长柄/法杖公平对比
-    local mhLink = GetInventoryItemLink and GetInventoryItemLink("player", 16) or nil
-    local ohLink = GetInventoryItemLink and GetInventoryItemLink("player", 17) or nil
-    local mhEval = mhLink and EvaluateHunterItem(mhLink, nil) or nil
-    local ohEval = ohLink and EvaluateHunterItem(ohLink, nil) or nil
-    self.myGearScores["INVTYPE_2HWEAPON"] = {
-        score = (mhEval and mhEval.score or 0) + (ohEval and ohEval.score or 0),
-        dps = 0,
-    }
 end
 
 function ns:SerializeMyGearDigest()
     self:ScanMyEquippedGear()
     local parts = {}
-    for cat, v in pairs(self.myGearScores) do
-        local shortKey = cat:gsub("^INVTYPE_", "")
-        parts[#parts + 1] = string.format("%s:%.1f:%.1f", shortKey, v.score or 0, v.dps or 0)
+    for i = 1, #CANONICAL_CAT_ORDER do
+        local cat = CANONICAL_CAT_ORDER[i]
+        local v = self.myGearScores[cat]
+        if v then
+            local shortKey = cat:gsub("^INVTYPE_", "")
+            parts[#parts + 1] = string.format("%s:%.1f:%.1f", shortKey, v.score or 0, v.dps or 0)
+        end
     end
     return table.concat(parts, ",")
 end
@@ -269,13 +431,32 @@ function ns:ApplyPartnerGearDigest(digest, append)
     end
 end
 
-local function FormatUpgradeLine(whoName, roleIcon, itemEval, curEntry)
+local function ItemIDsContain(itemIDs, itemID)
+    if not itemIDs or not itemID then
+        return false
+    end
+    for i = 1, #itemIDs do
+        if itemIDs[i] == itemID then
+            return true
+        end
+    end
+    return false
+end
+
+local function FormatUpgradeLine(whoName, roleIcon, itemEval, curEntry, opts)
+    opts = opts or {}
+    if opts.incomplete then
+        return string.format("%s %s：|cff888892正在读取已装备物品|r", roleIcon, whoName)
+    end
     if not curEntry then
         return string.format("%s %s：|cff888892等待同步装备数据|r", roleIcon, whoName)
     end
     local diffScore = itemEval.score - (curEntry.score or 0)
+    local diffDps = (itemEval.dps or 0) - (curEntry.dps or 0)
+    if opts.sameItem and math.abs(diffScore) < 0.5 and math.abs(diffDps) < 0.2 then
+        return string.format("%s %s：|cffc8c8d0已装备同款 (%+.1f)|r", roleIcon, whoName, diffScore), diffScore
+    end
     if itemEval.isRanged and itemEval.dps > 0 then
-        local diffDps = itemEval.dps - (curEntry.dps or 0)
         if diffDps >= 0.4 or diffScore >= 2.5 then
             return string.format("%s %s：|cff5ce67e秒伤 %+.1f / 综合 %+.1f [优先拿!]|r", roleIcon, whoName, diffDps, diffScore), diffScore
         elseif math.abs(diffDps) < 0.4 and math.abs(diffScore) < 2.0 then
@@ -301,8 +482,14 @@ function ns:ComputeLootVerdict(itemLink, tooltipLines)
     end
 
     local lookupCat = (eval.equipLoc == "INVTYPE_2HWEAPON") and "INVTYPE_2HWEAPON" or eval.cat
-    local myCur = self.myGearScores[lookupCat]
+    local live = self:EvaluateMyEquippedCategory(lookupCat)
+    local myIncomplete = live and live.incomplete
+    local myCur = nil
+    if live and not live.incomplete then
+        myCur = live
+    end
     local pCur = self.partnerName and self.partnerGearScores[lookupCat] or nil
+    local sameItem = live and ItemIDsContain(live.itemIDs, eval.itemID or ExtractItemID(itemLink))
 
     local myRole = self:GetMyRole()
     local myIcon = (myRole == "sniper") and ns.ICONS.SPIDER or ns.ICONS.BEAR
@@ -311,13 +498,22 @@ function ns:ComputeLootVerdict(itemLink, tooltipLines)
     local myShort = ns.ShortPlayerName(UnitName("player")) or "我"
     local pShort = self.partnerName or (myRole == "tank" and "郝无聊" or "郝漂亮")
 
-    local myText, myDiff = FormatUpgradeLine(myShort .. "(我)", myIcon, eval, myCur)
+    local myText, myDiff = FormatUpgradeLine(myShort .. "(我)", myIcon, eval, myCur, {
+        incomplete = myIncomplete,
+        sameItem = sameItem,
+    })
     local pText, pDiff = FormatUpgradeLine(pShort, pIcon, eval, pCur)
-    myDiff = myDiff or 0
+    if myIncomplete then
+        myDiff = 0
+    else
+        myDiff = myDiff or 0
+    end
 
     local recSuffix = ""
     local rollBadge = ""
-    if pCur and pDiff then
+    if myIncomplete then
+        rollBadge = "|cff888892正在读取已装备物品|r"
+    elseif pCur and pDiff then
         if myDiff >= 2.0 and myDiff > pDiff + 2.0 then
             recSuffix = "  |cffffd100-> 推荐归你|r"
             rollBadge = string.format("|cff5ce67e推荐你需求 (%+.1f)|r  |cff9a9aa4(%s %+.1f)|r", myDiff, pShort, pDiff)
@@ -396,20 +592,66 @@ function ns:RunDebugLootTest()
     end
 end
 
+local gearRescanScheduled = false
+local gearRescanNeedSync = false
+
+local function ScheduleGearCacheRescan(syncPartner)
+    if syncPartner then
+        gearRescanNeedSync = true
+    end
+    if gearRescanScheduled then
+        return
+    end
+    gearRescanScheduled = true
+    local function run()
+        gearRescanScheduled = false
+        local shouldSync = gearRescanNeedSync
+        gearRescanNeedSync = false
+        ns:ScanMyEquippedGear()
+        if shouldSync and ns.SendGearSync then
+            ns:SendGearSync()
+        end
+    end
+    if C_Timer and C_Timer.After then
+        C_Timer.After(0.35, run)
+    else
+        run()
+    end
+end
+
 function ns:InitLootCompare()
     self:ScanMyEquippedGear()
 
     local eqFrame = CreateFrame("Frame")
     eqFrame:RegisterEvent("PLAYER_EQUIPMENT_CHANGED")
+    eqFrame:RegisterEvent("PLAYER_ENTERING_WORLD")
+    eqFrame:RegisterEvent("GET_ITEM_INFO_RECEIVED")
     eqFrame:RegisterEvent("START_LOOT_ROLL")
     eqFrame:SetScript("OnEvent", function(_, event, arg1)
         if event == "PLAYER_EQUIPMENT_CHANGED" then
-            C_Timer.After(0.5, function()
+            local function afterEquip()
                 ns:ScanMyEquippedGear()
                 if ns.SendGearSync then
                     ns:SendGearSync()
                 end
-            end)
+            end
+            if C_Timer and C_Timer.After then
+                C_Timer.After(0.5, afterEquip)
+            else
+                afterEquip()
+            end
+        elseif event == "PLAYER_ENTERING_WORLD" then
+            ScheduleGearCacheRescan(true)
+        elseif event == "GET_ITEM_INFO_RECEIVED" then
+            local itemID = arg1
+            if itemID and not ns.IsSecret(itemID) then
+                itemID = tonumber(itemID) or itemID
+                if ns._pendingGearItemIDs and ns._pendingGearItemIDs[itemID] then
+                    ScheduleGearCacheRescan(true)
+                elseif ns._gearScanIncomplete then
+                    ScheduleGearCacheRescan(true)
+                end
+            end
         elseif event == "START_LOOT_ROLL" then
             if not (ns.db and ns.db.enabled and ns.db.lootCompare) then
                 return

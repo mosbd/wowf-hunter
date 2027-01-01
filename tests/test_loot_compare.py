@@ -1,0 +1,342 @@
+import unittest
+from pathlib import Path
+
+from lupa import LuaRuntime
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+LOOT_STUBS = r"""
+HunterCoopDB = { enabled = true, lootCompare = true, role = "tank" }
+SlashCmdList = {}
+wipe = function(t) for k in pairs(t) do t[k] = nil end end
+strtrim = function(s) return (tostring(s or ""):gsub("^%s+", ""):gsub("%s+$", "")) end
+strsplit = function(sep, s, limit)
+    local out, start, count = {}, 1, 1
+    s = tostring(s or "")
+    while true do
+        if limit and count >= limit then
+            out[#out + 1] = s:sub(start)
+            break
+        end
+        local i, j = s:find(sep, start, true)
+        if not i then
+            out[#out + 1] = s:sub(start)
+            break
+        end
+        out[#out + 1] = s:sub(start, i - 1)
+        start = j + 1
+        count = count + 1
+    end
+    return table.unpack(out)
+end
+
+created_frames = {}
+CreateFrame = function()
+    local f = { events = {}, scripts = {} }
+    function f:RegisterEvent(event) self.events[event] = true end
+    function f:SetScript(kind, fn) self.scripts[kind] = fn end
+    created_frames[#created_frames + 1] = f
+    return f
+end
+
+timers = {}
+C_Timer = {
+    After = function(_, fn)
+        timers[#timers + 1] = fn
+    end,
+}
+function flush_timers()
+    local pending = timers
+    timers = {}
+    for i = 1, #pending do
+        pending[i]()
+    end
+end
+function fire_event(event, arg1)
+    for i = 1, #created_frames do
+        local f = created_frames[i]
+        if f.events[event] and f.scripts.OnEvent then
+            f.scripts.OnEvent(f, event, arg1)
+        end
+    end
+end
+
+UnitName = function() return "郝漂亮" end
+GetTime = function() return 10 end
+
+SLOT_IDS = {
+    HeadSlot = 1, NeckSlot = 2, ShoulderSlot = 3, ChestSlot = 5, WaistSlot = 6,
+    LegsSlot = 7, FeetSlot = 8, WristSlot = 9, HandsSlot = 10, Finger0Slot = 11,
+    Finger1Slot = 12, Trinket0Slot = 13, Trinket1Slot = 14, BackSlot = 15,
+    MainHandSlot = 16, SecondaryHandSlot = 17, RangedSlot = 18,
+}
+GetInventorySlotInfo = function(name) return SLOT_IDS[name] end
+
+equipped_links = {}
+item_cache_ready = true
+requested_item_ids = {}
+item_db = {}
+item_stats = {}
+
+function reset_gear_world()
+    equipped_links = {}
+    item_cache_ready = true
+    uncached_links = {}
+    requested_item_ids = {}
+    item_db = {}
+    item_stats = {}
+    timers = {}
+end
+
+function register_item(itemID, name, quality, ilvl, equipLoc, classID, subClassID, stats)
+    item_db[itemID] = {
+        name = name,
+        quality = quality,
+        ilvl = ilvl,
+        equipLoc = equipLoc,
+        classID = classID,
+        subClassID = subClassID,
+    }
+    item_stats[itemID] = stats or {}
+end
+
+function make_link(itemID, uniqueID)
+    local info = item_db[itemID]
+    local name = info and info.name or ("item" .. tostring(itemID))
+    uniqueID = uniqueID or 0
+    return "|cff1eff00|Hitem:" .. tostring(itemID) .. ":0:0:0:0:0:0:" .. tostring(uniqueID) .. "|h[" .. name .. "]|h|r"
+end
+
+GetInventoryItemLink = function(_, slotID)
+    return equipped_links[slotID]
+end
+
+uncached_links = {}
+
+local function lookup_item(itemRef)
+    if type(itemRef) == "number" then
+        return item_db[itemRef], itemRef
+    end
+    local id = tonumber(tostring(itemRef or ""):match("item:(%d+)"))
+    if id then
+        return item_db[id], id
+    end
+    return nil, nil
+end
+
+local function link_is_cached(itemRef)
+    if not item_cache_ready then
+        return false
+    end
+    if type(itemRef) == "string" and uncached_links[itemRef] then
+        return false
+    end
+    return true
+end
+
+GetItemInfo = function(itemRef)
+    if not link_is_cached(itemRef) then
+        return nil
+    end
+    local info, itemID = lookup_item(itemRef)
+    if not info then
+        return nil
+    end
+    return info.name, make_link(itemID), info.quality, info.ilvl, 30,
+        "Weapon", "Crossbow", 1, info.equipLoc, 1, 0, info.classID, info.subClassID
+end
+
+GetItemStats = function(itemRef)
+    if not link_is_cached(itemRef) then
+        return nil
+    end
+    local _, itemID = lookup_item(itemRef)
+    if not itemID then
+        return nil
+    end
+    return item_stats[itemID]
+end
+
+C_Item = {
+    GetItemInfo = GetItemInfo,
+    GetItemStats = GetItemStats,
+    RequestLoadItemDataByID = function(itemID)
+        requested_item_ids[itemID] = true
+    end,
+}
+
+gear_sync_calls = 0
+"""
+
+
+CROSSBOW_ID = 13038
+MH_SWORD_ID = 22001
+OH_SWORD_ID = 22002
+
+
+def _load_loot_compare():
+    lua = LuaRuntime(unpack_returned_tuples=True)
+    lua.execute(LOOT_STUBS)
+    lua.execute("ns = {}")
+    loader = lua.eval("function(path, ns) assert(loadfile(path))(nil, ns) end")
+    loader(str(REPO_ROOT / "HunterCoop" / "Core.lua"), lua.globals().ns)
+    loader(str(REPO_ROOT / "HunterCoop" / "LootCompare.lua"), lua.globals().ns)
+    lua.execute("ns.db = HunterCoopDB")
+    lua.execute(
+        """
+        ns.SendGearSync = function()
+            gear_sync_calls = gear_sync_calls + 1
+        end
+        """
+    )
+    return lua, lua.globals().ns
+
+
+def _setup_crossbow_world(lua, cached=True, equipped=True):
+    lua.execute("reset_gear_world()")
+    lua.execute(
+        f"""
+        register_item({CROSSBOW_ID}, "迅捷之风", 3, 35, "INVTYPE_RANGEDRIGHT", 2, 18, {{
+            ITEM_MOD_DAMAGE_PER_SECOND_SHORT = 21.25,
+            ITEM_MOD_AGILITY_SHORT = 7,
+        }})
+        """
+    )
+    if equipped:
+        lua.execute(f'equipped_links[18] = make_link({CROSSBOW_ID}, 77)')
+    lua.execute(f"item_cache_ready = {'true' if cached else 'false'}")
+
+
+def _setup_dual_wield_world(lua):
+    lua.execute("reset_gear_world()")
+    lua.execute(
+        f"""
+        register_item({MH_SWORD_ID}, "主手剑", 3, 30, "INVTYPE_WEAPONMAINHAND", 2, 7, {{
+            ITEM_MOD_AGILITY_SHORT = 10,
+        }})
+        register_item({OH_SWORD_ID}, "副手剑", 2, 25, "INVTYPE_WEAPONOFFHAND", 2, 7, {{
+            ITEM_MOD_AGILITY_SHORT = 4,
+        }})
+        equipped_links[16] = make_link({MH_SWORD_ID})
+        equipped_links[17] = make_link({OH_SWORD_ID})
+        """
+    )
+
+
+class LootCompareGearCacheTests(unittest.TestCase):
+    def test_identical_equipped_crossbow_is_not_reported_as_upgrade(self):
+        lua, ns = _load_loot_compare()
+        _setup_crossbow_world(lua, cached=True, equipped=True)
+        ns.ScanMyEquippedGear(ns)
+
+        ranged = ns.myGearScores["INVTYPE_RANGED"]
+        self.assertIsNotNone(ranged)
+        self.assertAlmostEqual(float(ranged.dps), 21.3, places=1)
+        self.assertAlmostEqual(float(ranged.score), 153.5, places=1)
+
+        hover_link = lua.eval(f"make_link({CROSSBOW_ID})")
+        verdict = ns.ComputeLootVerdict(ns, hover_link, None)
+        self.assertIsNotNone(verdict)
+        self.assertIn("已装备同款", verdict.myText)
+        self.assertIn("+0.0", verdict.myText)
+        self.assertNotIn("优先拿", verdict.myText)
+        self.assertNotIn("+21.3", verdict.myText)
+        self.assertNotIn("+153.5", verdict.myText)
+        self.assertNotIn("建议需求", verdict.rollBadge)
+
+    def test_uncached_login_scan_does_not_store_zero_upgrade(self):
+        lua, ns = _load_loot_compare()
+        _setup_crossbow_world(lua, cached=False, equipped=True)
+        ns.ScanMyEquippedGear(ns)
+
+        self.assertIsNone(ns.myGearScores["INVTYPE_RANGED"])
+        self.assertTrue(bool(ns._gearScanIncomplete))
+        self.assertTrue(bool(lua.globals().requested_item_ids[CROSSBOW_ID]))
+
+        hover_link = lua.eval(f"make_link({CROSSBOW_ID})")
+        verdict = ns.ComputeLootVerdict(ns, hover_link, None)
+        # Hovered item itself is uncached, so EvaluateHunterItem returns nil.
+        self.assertIsNone(verdict)
+
+        lua.execute(
+            f"""
+            -- 拍卖行悬停链接已缓存，但身上同款链接仍未进缓存
+            item_cache_ready = true
+            uncached_links[equipped_links[18]] = true
+            """
+        )
+        hover_link = lua.eval(f"make_link({CROSSBOW_ID})")
+        verdict = ns.ComputeLootVerdict(ns, hover_link, None)
+        self.assertIsNotNone(verdict)
+        self.assertIn("正在读取已装备物品", verdict.myText)
+        self.assertNotIn("优先拿", verdict.myText)
+        self.assertNotIn("+21.3", verdict.myText)
+        self.assertNotIn("+153.5", verdict.myText)
+        self.assertIn("正在读取已装备物品", verdict.rollBadge)
+
+        digest = ns.SerializeMyGearDigest(ns)
+        self.assertNotIn("RANGED:0.0:0.0", digest)
+
+    def test_item_info_received_rescan_restores_equipped_score(self):
+        lua, ns = _load_loot_compare()
+        _setup_crossbow_world(lua, cached=False, equipped=True)
+        ns.InitLootCompare(ns)
+        self.assertIsNone(ns.myGearScores["INVTYPE_RANGED"])
+
+        lua.execute("item_cache_ready = true")
+        lua.execute(f"fire_event('GET_ITEM_INFO_RECEIVED', {CROSSBOW_ID})")
+        lua.execute("flush_timers()")
+
+        ranged = ns.myGearScores["INVTYPE_RANGED"]
+        self.assertIsNotNone(ranged)
+        self.assertAlmostEqual(float(ranged.score), 153.5, places=1)
+        self.assertAlmostEqual(float(ranged.dps), 21.3, places=1)
+        self.assertGreaterEqual(int(lua.globals().gear_sync_calls), 1)
+
+        hover_link = lua.eval(f"make_link({CROSSBOW_ID})")
+        verdict = ns.ComputeLootVerdict(ns, hover_link, None)
+        self.assertIn("已装备同款", verdict.myText)
+        self.assertNotIn("优先拿", verdict.myText)
+
+        live = ns.EvaluateMyEquippedCategory(ns, "INVTYPE_RANGED")
+        self.assertFalse(bool(live.incomplete))
+        self.assertAlmostEqual(float(live.score), 153.5, places=1)
+
+    def test_canonical_weapon_always_evaluates_main_and_off_hand(self):
+        lua, ns = _load_loot_compare()
+        _setup_dual_wield_world(lua)
+
+        weakest_scores = []
+        for _ in range(12):
+            ns.ScanMyEquippedGear(ns)
+            weapon = ns.myGearScores["INVTYPE_WEAPON"]
+            self.assertIsNotNone(weapon)
+            weakest_scores.append(float(weapon.score))
+
+        # 主手 10*2.2=22.0，副手 4*2.2=8.8；规范化武器分类必须取双槽较弱者
+        self.assertTrue(all(abs(score - 8.8) < 0.05 for score in weakest_scores), weakest_scores)
+
+        live = ns.EvaluateMyEquippedCategory(ns, "INVTYPE_WEAPON")
+        self.assertFalse(bool(live.incomplete))
+        self.assertAlmostEqual(float(live.score), 8.8, places=1)
+        item_ids = [int(live.itemIDs[i]) for i in range(1, len(live.itemIDs) + 1)]
+        self.assertEqual(item_ids, [MH_SWORD_ID, OH_SWORD_ID])
+
+        two_hand = ns.EvaluateMyEquippedCategory(ns, "INVTYPE_2HWEAPON")
+        self.assertAlmostEqual(float(two_hand.score), 30.8, places=1)
+
+    def test_entering_world_rescans_after_cache_fills(self):
+        lua, ns = _load_loot_compare()
+        _setup_crossbow_world(lua, cached=False, equipped=True)
+        ns.InitLootCompare(ns)
+        lua.execute("item_cache_ready = true")
+        lua.execute("fire_event('PLAYER_ENTERING_WORLD')")
+        lua.execute("flush_timers()")
+        ranged = ns.myGearScores["INVTYPE_RANGED"]
+        self.assertIsNotNone(ranged)
+        self.assertAlmostEqual(float(ranged.dps), 21.3, places=1)
+
+
+if __name__ == "__main__":
+    unittest.main()
