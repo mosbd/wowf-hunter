@@ -1253,37 +1253,65 @@ class GoblinFlipWatchlistTests(unittest.TestCase):
     def test_builtin_ids_match_verified_160_names(self):
         lua, ns = _load_goblin()
         expected = {
-            2770: "铜矿石",
-            2840: "铜锭",
-            2771: "锡矿石",
-            2841: "青铜锭",
-            2772: "铁矿石",
-            3575: "铁锭",
-            2776: "金矿石",
-            3577: "金锭",
+            249409: "天蓝染料",
+            249429: "无瑕鳞片",
+            273125: "巫妖的食指",
+            273128: "造物者火花",
+            249424: "玫瑰盖菇",
+            250072: "迅击肉排",
+            12363: "奥术水晶",
+            12809: "守护之石",
+            12431: "寒水魂精",
+            20404: "暮光密文信",
+            7077: "火焰之心",
+            7069: "元素空气",
+            14227: "铁网蛛丝",
+            11040: "晨光麦",
+            7969: "秘银马刺",
+            13467: "冰盖草",
+            16204: "幻影之尘",
+            16202: "次级不灭精华",
+            16203: "强效不灭精华",
+            11176: "梦境之尘",
+            11174: "次级虚空精华",
+            11175: "强效虚空精华",
+            11178: "大块强光碎片",
+            14343: "小块魔光碎片",
+            14344: "大块魔光碎片",
+            11137: "幻象之尘",
+            11135: "强效秘法精华",
+            11082: "强效星界精华",
+            10939: "强效魔法精华",
             3858: "秘银矿石",
             3860: "秘银锭",
+            7911: "真银矿石",
+            6037: "真银锭",
             10620: "瑟银矿石",
             12359: "瑟银锭",
-            2589: "亚麻布",
+            3859: "钢锭",
+            2841: "青铜锭",
+            3575: "铁锭",
+            4338: "魔纹布",
             14047: "符文布",
-            2318: "轻皮",
+            4305: "丝绸卷",
+            14048: "符文布卷",
+            4304: "厚皮",
             8170: "硬甲皮",
-            2447: "宁神花",
-            765: "银叶草",
-            785: "魔皇草",
-            2450: "石南草",
+            4234: "重皮",
+            13463: "梦叶草",
+            13465: "山鼠草",
+            8846: "格罗姆之血",
+            13466: "瘟疫花",
             13468: "黑莲花",
-            10940: "奇异之尘",
-            16203: "强效不灭精华",
-            1710: "强效治疗药水",
-            13452: "猫鼬药剂",
-            5634: "自由行动药剂",
-            2459: "迅捷药水",
+            13446: "特效治疗药水",
+            6149: "强效法力药水",
+            21546: "神圣能量药剂",
+            10562: "高爆炸弹",
         }
+        pruned = {2447, 765, 785, 2589, 2318, 2770, 2840}
         builtin = ns.WATCHLIST_BUILTIN
-        self.assertGreaterEqual(len(builtin), 45)
-        self.assertLessEqual(len(builtin), 55)
+        self.assertGreaterEqual(len(builtin), 50)
+        self.assertLessEqual(len(builtin), 70)
         found = {}
         seen_ids = set()
         for i in range(1, len(builtin) + 1):
@@ -1294,31 +1322,32 @@ class GoblinFlipWatchlistTests(unittest.TestCase):
             found[item_id] = name
         for item_id, name in expected.items():
             self.assertEqual(found.get(item_id), name, f"{item_id} should be {name}")
-        self.assertEqual(found[2447], "宁神花")
-        self.assertNotEqual(found.get(765), "宁神花")
-        self.assertNotEqual(found.get(785), "宁神花")
+        for item_id in pruned:
+            self.assertNotIn(item_id, found)
+        self.assertEqual(found[249409], "天蓝染料")
+        self.assertNotEqual(found.get(249429), "天蓝染料")
         self.assertEqual(int(ns.GetWatchlistCount(ns.db)), len(builtin))
 
     def test_slash_add_del_and_list_persist_overrides(self):
         lua, ns = _load_goblin()
         handler = lua.globals().SlashCmdList["GOBLINFLIP"]
         builtin_count = int(ns.GetWatchlistCount(ns.db))
-        handler("add 2589")
-        self.assertTrue(ns.IsWatchlistItem(2589, ns.db))
+        handler("add 4338")
+        self.assertTrue(ns.IsWatchlistItem(4338, ns.db))
         handler("add |cffffffff|Hitem:6948:0:0:0:0:0:0:0|h[炉石]|h|r")
         self.assertTrue(ns.db.watchlistExtra[6948])
         self.assertEqual(int(ns.GetWatchlistCount(ns.db)), builtin_count + 1)
-        handler("del 2589")
-        self.assertFalse(ns.IsWatchlistItem(2589, ns.db))
-        self.assertTrue(ns.db.watchlistHidden[2589])
+        handler("del 4338")
+        self.assertFalse(ns.IsWatchlistItem(4338, ns.db))
+        self.assertTrue(ns.db.watchlistHidden[4338])
         handler("del 6948")
         self.assertFalse(ns.IsWatchlistItem(6948, ns.db))
         handler("list")
         printed = [str(msg) for msg in lua.globals().printed.values()]
         self.assertTrue(any("硬通货观察名单" in msg for msg in printed), printed)
-        handler("add 2589")
-        self.assertTrue(ns.IsWatchlistItem(2589, ns.db))
-        self.assertFalse(bool(ns.db.watchlistHidden[2589]))
+        handler("add 4338")
+        self.assertTrue(ns.IsWatchlistItem(4338, ns.db))
+        self.assertFalse(bool(ns.db.watchlistHidden[4338]))
 
 
 class GoblinFlipWatchlistScanTests(unittest.TestCase):
@@ -1374,21 +1403,21 @@ class GoblinFlipWatchlistScanTests(unittest.TestCase):
         lua.execute(
             """
             register_item(2776, "金矿石", 1, 50, 7, 7)
-            register_item(2589, "亚麻布", 1, 25, 7, 5)
+            register_item(4338, "魔纹布", 1, 25, 7, 5)
             commodity_results[2776] = {
                 { unitPrice = 1000, quantity = 8 },
                 { unitPrice = 1800, quantity = 4 },
             }
             """
         )
-        _hide_builtin_watchlist(lua, keep=(2776, 2589))
+        _hide_builtin_watchlist(lua, keep=(2776, 4338))
         ns.StartWatchlistScan()
         queries = [int(x) for x in lua.globals().search_queries.values()]
-        self.assertEqual(queries, [2589])
+        self.assertEqual(queries, [2776])
+        ns.OnWatchlistSearchResult(2776, None)
         lua.execute("flush_timers(5)")
         queries = [int(x) for x in lua.globals().search_queries.values()]
-        self.assertEqual(queries, [2589, 2776])
-        ns.OnWatchlistSearchResult(2776, None)
+        self.assertEqual(queries, [2776, 4338])
         lua.execute("flush_timers(5)")
         self.assertFalse(bool(ns.IsWatchlistScanRunning()))
         self.assertEqual(int(ns.lastAggregates[2776].minUnit), 1000)
@@ -1420,7 +1449,7 @@ class GoblinFlipWatchlistScanTests(unittest.TestCase):
 
     def test_throttle_retry_polls_without_ready_event(self):
         lua, ns = _load_goblin()
-        _hide_builtin_watchlist(lua, keep=(2770, 2771, 2772, 2840, 2841))
+        _hide_builtin_watchlist(lua, keep=(2841, 3575, 3858, 3860, 4338))
         lua.execute(
             """
             scan_status = ""
@@ -1434,7 +1463,7 @@ class GoblinFlipWatchlistScanTests(unittest.TestCase):
         )
         self.assertTrue(ns.StartWatchlistScan())
         queries = [int(x) for x in lua.globals().search_queries.values()]
-        self.assertEqual(queries, [2770])
+        self.assertEqual(queries, [2841])
 
         def fire_pending_once():
             lua.execute(
@@ -1448,9 +1477,9 @@ class GoblinFlipWatchlistScanTests(unittest.TestCase):
             )
 
         for item_id, expected in (
-            (2770, [2770, 2771]),
-            (2771, [2770, 2771, 2772]),
-            (2772, [2770, 2771, 2772, 2840]),
+            (2841, [2841, 3575]),
+            (3575, [2841, 3575, 3858]),
+            (3858, [2841, 3575, 3858, 3860]),
         ):
             ns.OnWatchlistSearchResult(item_id, None)
             fire_pending_once()
@@ -1458,10 +1487,10 @@ class GoblinFlipWatchlistScanTests(unittest.TestCase):
             self.assertEqual(queries, expected)
 
         lua.execute("throttle_ready = false")
-        ns.OnWatchlistSearchResult(2840, None)
+        ns.OnWatchlistSearchResult(3860, None)
         fire_pending_once()
         queries = [int(x) for x in lua.globals().search_queries.values()]
-        self.assertEqual(queries, [2770, 2771, 2772, 2840])
+        self.assertEqual(queries, [2841, 3575, 3858, 3860])
         self.assertTrue(bool(ns.IsWatchlistScanRunning()))
         self.assertTrue(bool(ns.watchState.waitingThrottle))
         self.assertEqual(lua.globals().scan_status, "硬通货 5/5 等待限流")
@@ -1473,17 +1502,17 @@ class GoblinFlipWatchlistScanTests(unittest.TestCase):
         # AUCTION_HOUSE_THROTTLED_SYSTEM_READY never fires; retry must keep polling.
         lua.execute("flush_timers(3)")
         queries = [int(x) for x in lua.globals().search_queries.values()]
-        self.assertEqual(queries, [2770, 2771, 2772, 2840])
+        self.assertEqual(queries, [2841, 3575, 3858, 3860])
         self.assertTrue(bool(ns.IsWatchlistScanRunning()))
         self.assertTrue(bool(ns.watchState.waitingThrottle))
 
         lua.execute("throttle_ready = true")
         fire_pending_once()
         queries = [int(x) for x in lua.globals().search_queries.values()]
-        self.assertEqual(queries, [2770, 2771, 2772, 2840, 2841])
+        self.assertEqual(queries, [2841, 3575, 3858, 3860, 4338])
         self.assertFalse(bool(ns.watchState.waitingThrottle))
 
-        ns.OnWatchlistSearchResult(2841, None)
+        ns.OnWatchlistSearchResult(4338, None)
         lua.execute("flush_timers(10)")
         self.assertFalse(bool(ns.IsWatchlistScanRunning()))
         printed = [str(msg) for msg in lua.globals().printed.values()]
@@ -1671,12 +1700,12 @@ class GoblinFlipPanelContractTests(unittest.TestCase):
         self.assertNotIn("AuctionHouseFrame,", panel)
         self.assertNotIn('SetScript("OnShow"', panel)
         toc = (REPO_ROOT / "GoblinFlip" / "GoblinFlip.toc").read_text(encoding="utf-8")
-        self.assertIn("## Version: 0.3.1", toc)
+        self.assertIn("## Version: 0.3.2", toc)
         self.assertIn("Watchlist.lua", toc)
         self.assertIn("Disenchant.lua", toc)
         self.assertIn("WatchlistScanner.lua", toc)
         core = (REPO_ROOT / "GoblinFlip" / "Core.lua").read_text(encoding="utf-8")
-        self.assertIn('ADDON_VER = "0.3.1"', core)
+        self.assertIn('ADDON_VER = "0.3.2"', core)
 
 
 def _use_v031_defaults(lua):
