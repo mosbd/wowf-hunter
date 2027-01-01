@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Static validation & knowledge-hygiene gate for wowf-hunter (RareHunter + HunterCoop).
+Static validation & knowledge-hygiene gate for wowf-hunter (RareHunter + HunterCoop + GoblinFlip).
 
 Usage:
   python scripts/validate.py
@@ -20,6 +20,7 @@ Checks:
   8. Knowledge governance: AGENTS.md budget, docs routing, manifest metadata and links
   9. Privacy hygiene: private LAN IPv4, user-home paths, SSH key paths, private keys and WTF IDs
  10. WorldMapFrame taint guards: no AddDataProvider/SetScript/ShowUIPanel map opens or writes onto Blizzard map frames
+ 11. GoblinFlip contracts and AuctionHouseFrame taint guards
 """
 
 import argparse
@@ -49,6 +50,7 @@ else:
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ADDON_DIRS = ["RareHunter", "HunterCoop"]
+SCAN_ADDON_DIRS = ["RareHunter", "HunterCoop", "GoblinFlip"]
 AGENTS_MAX_LINES = 95
 KNOWLEDGE_MANIFEST = "docs/knowledge-manifest.json"
 KNOWLEDGE_MAX_AGE_DAYS = 180
@@ -56,6 +58,7 @@ KNOWLEDGE_TIMEZONE = timezone(timedelta(hours=8))
 ADDON_VERSION_SOURCES = [
     ("HunterCoop", "HunterCoop/HunterCoop.toc", "HunterCoop/CoopSync.lua"),
     ("RareHunter", "RareHunter/RareHunter.toc", "RareHunter/PartySync.lua"),
+    ("GoblinFlip", "GoblinFlip/GoblinFlip.toc", "GoblinFlip/Core.lua"),
 ]
 ACTION_FIELD_LIMITS = {"tank": 15, "sniper": 15}
 ENUM_FIELD_VALUES = {
@@ -378,7 +381,7 @@ def check_worldmap_taint(errors: list[str], root: str | None = None) -> None:
     if lua_ast is None or lua_nodes is None:
         return
     repo_root = REPO_ROOT if root is None else root
-    for addon in ADDON_DIRS:
+    for addon in SCAN_ADDON_DIRS:
         addon_dir = os.path.join(repo_root, addon)
         if not os.path.isdir(addon_dir):
             continue
@@ -473,6 +476,130 @@ def check_worldmap_taint(errors: list[str], root: str | None = None) -> None:
                             errors.append(
                                 f"[WORLDMAP-TAINT] {rel}:{line} must not write fields onto WorldMapFrame:GetCanvas()"
                             )
+
+
+AUCTIONHOUSE_FRAME_NAMES = {"AuctionHouseFrame"}
+
+
+def check_auctionhouse_taint(errors: list[str], root: str | None = None) -> None:
+    """Reject Lua patterns that parent GoblinFlip UI to AuctionHouseFrame or replace its scripts."""
+    if lua_ast is None or lua_nodes is None:
+        return
+    repo_root = REPO_ROOT if root is None else root
+    addon_dir = os.path.join(repo_root, "GoblinFlip")
+    if not os.path.isdir(addon_dir):
+        errors.append("[AH-TAINT] missing GoblinFlip/")
+        return
+    for fn in sorted(os.listdir(addon_dir)):
+        if not fn.endswith(".lua"):
+            continue
+        rel = f"GoblinFlip/{fn}"
+        path = os.path.join(addon_dir, fn)
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                text = handle.read()
+            tree = lua_ast.parse(text)
+        except OSError as exc:
+            errors.append(f"[AH-TAINT] cannot read {rel}: {exc}")
+            continue
+        except Exception:
+            continue
+        for node in lua_ast.walk(tree):
+            line = getattr(node, "line", "?")
+            if isinstance(node, lua_nodes.Call):
+                call_name, call_args = _unwrap_protected_call(node)
+                if call_name == "CreateFrame":
+                    parent = call_args[2] if len(call_args) >= 3 else None
+                    parent_name = _lua_node_name(parent)
+                    parent_base, _parent_key = _lua_index_parts(parent) if parent is not None else (None, None)
+                    if parent_name in AUCTIONHOUSE_FRAME_NAMES or parent_base == "AuctionHouseFrame":
+                        errors.append(
+                            f"[AH-TAINT] {rel}:{line} CreateFrame must not parent to AuctionHouseFrame"
+                        )
+            elif isinstance(node, lua_nodes.Invoke):
+                method = _lua_node_name(node.func)
+                source_name = _lua_node_name(node.source)
+                source_base, _source_key = _lua_index_parts(node.source)
+                on_ah = source_name in AUCTIONHOUSE_FRAME_NAMES or source_base == "AuctionHouseFrame"
+                if on_ah and method == "SetScript":
+                    errors.append(
+                        f"[AH-TAINT] {rel}:{line} AuctionHouseFrame:SetScript taints the auction house"
+                    )
+            elif isinstance(node, lua_nodes.Assign):
+                for target in node.targets or []:
+                    base, key = _lua_index_parts(target)
+                    if base == "AuctionHouseFrame":
+                        errors.append(
+                            f"[AH-TAINT] {rel}:{line} must not write field {key or '?'} onto AuctionHouseFrame"
+                        )
+
+
+def check_goblin_flip_contract(errors: list[str], root: str | None = None) -> None:
+    """Keep the standalone GoblinFlip scanner, arbitrage engine, and side panel from regressing."""
+    repo_root = REPO_ROOT if root is None else root
+    required_files = (
+        "GoblinFlip/GoblinFlip.toc",
+        "GoblinFlip/Core.lua",
+        "GoblinFlip/Scanner.lua",
+        "GoblinFlip/Arbitrage.lua",
+        "GoblinFlip/FlipPanel.lua",
+    )
+    texts: dict[str, str] = {}
+    for rel in required_files:
+        path = os.path.join(repo_root, *rel.split("/"))
+        if not os.path.isfile(path):
+            errors.append(f"[GOBLIN-FLIP] missing {rel}")
+            continue
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                texts[rel] = handle.read()
+        except OSError as exc:
+            errors.append(f"[GOBLIN-FLIP] cannot read {rel}: {exc}")
+    toc = texts.get("GoblinFlip/GoblinFlip.toc", "")
+    for needle in ("## Interface: 16001", "## Version: 0.1.0", "## SavedVariables: GoblinFlipDB"):
+        if needle not in toc:
+            errors.append(f"[GOBLIN-FLIP] GoblinFlip.toc missing {needle}")
+    toc_files = [line.strip() for line in toc.splitlines() if line.strip() and not line.strip().startswith("#")]
+    for lua_name in ("Core.lua", "Arbitrage.lua", "Scanner.lua", "FlipPanel.lua"):
+        if lua_name not in toc_files:
+            errors.append(f"[GOBLIN-FLIP] GoblinFlip.toc must list {lua_name}")
+    core = texts.get("GoblinFlip/Core.lua", "")
+    for needle in ("function ns.IsSecret", "function ns.FormatMoney", 'SLASH_GOBLINFLIP1 = "/gf"', 'SLASH_GOBLINFLIP2 = "/goblinflip"'):
+        if needle not in core:
+            errors.append(f"[GOBLIN-FLIP] Core.lua missing required guard: {needle}")
+    scanner = texts.get("GoblinFlip/Scanner.lua", "")
+    for needle in (
+        "C_AuctionHouse.ReplicateItems",
+        "GetNumReplicateItems",
+        "GetReplicateItemInfo",
+        "REPLICATE_ITEM_LIST_UPDATE",
+        "secondUnitBuyout",
+        "priceHistory",
+        "ns.IsSecret",
+        "CHUNK_SIZE",
+    ):
+        if needle not in scanner:
+            errors.append(f"[GOBLIN-FLIP] Scanner.lua missing required guard: {needle}")
+    if re.search(r"\bQueryAuctionItems\s*\(", scanner):
+        errors.append("[GOBLIN-FLIP] Scanner.lua must not call QueryAuctionItems on 16001")
+    arbitrage = texts.get("GoblinFlip/Arbitrage.lua", "")
+    for needle in ("VENDOR", "SNIPE", "maxSingleRatio", "ahCutRate", "PassesLiquidityGuard", "ResolveRefUnit"):
+        if needle not in arbitrage:
+            errors.append(f"[GOBLIN-FLIP] Arbitrage.lua missing required guard: {needle}")
+    panel = texts.get("GoblinFlip/FlipPanel.lua", "")
+    for needle in (
+        'CreateFrame("Frame", "GoblinFlipFrame", _G.UIParent)',
+        'HookScript("OnShow"',
+        'HookScript("OnHide"',
+        "全服扫漏",
+        "卖店必赚",
+        "低价抄底",
+        "SendSearchQuery",
+    ):
+        if needle not in panel:
+            errors.append(f"[GOBLIN-FLIP] FlipPanel.lua missing required guard: {needle}")
+    if "COMBAT_LOG_EVENT_UNFILTERED" in panel or "COMBAT_LOG_EVENT_UNFILTERED" in scanner:
+        errors.append("[GOBLIN-FLIP] GoblinFlip must not use COMBAT_LOG_EVENT_UNFILTERED")
 
 
 def check_quest_align_contract(errors: list[str], root: str | None = None) -> None:
@@ -1266,8 +1393,11 @@ def main(argv: list[str] | None = None) -> int:
             "--sync-from RareHunter` or `--sync-from HunterCoop`."
         )
 
-    for addon in ADDON_DIRS:
+    for addon in SCAN_ADDON_DIRS:
         addon_dir = os.path.join(REPO_ROOT, addon)
+        if not os.path.isdir(addon_dir):
+            errors.append(f"[ADDON] missing {addon}/")
+            continue
         for fn in sorted(os.listdir(addon_dir)):
             if not fn.endswith((".lua", ".toc", ".xml")):
                 continue
@@ -1313,6 +1443,8 @@ def main(argv: list[str] | None = None) -> int:
     check_loot_compare_contract(errors)
     check_quest_align_contract(errors)
     check_worldmap_taint(errors)
+    check_auctionhouse_taint(errors)
+    check_goblin_flip_contract(errors)
     check_coop_data_contract(errors)
     check_dungeon_guide_coverage(errors)
     check_knowledge_governance(errors)
@@ -1327,7 +1459,7 @@ def main(argv: list[str] | None = None) -> int:
     print(
         f"OK: Validated {checked} addon files + knowledge governance & privacy gates "
         "(SuiteShell mirror, UTF-8 no-BOM, 100% GBK, no-CLEU, XML/TOC, real Lua syntax, "
-        "TOC/Lua version parity, CoopData contracts, WorldMap taint guards, AGENTS<=95L, "
+        "TOC/Lua version parity, CoopData contracts, WorldMap/AH taint guards, GoblinFlip contracts, AGENTS<=95L, "
         "recursive docs routing, manifest freshness/ownership, local Markdown links)."
     )
     return 0

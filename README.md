@@ -1,8 +1,9 @@
-# wowf-hunter (RareHunter + HunterCoop)
+# wowf-hunter (RareHunter + HunterCoop + GoblinFlip)
 
-专为 **《魔兽世界：无限》(World of Warcraft: Forever · 1.60.1 / Interface `16001`)** 双猎人组队打造的零依赖双子插件套件：
+专为 **《魔兽世界：无限》(World of Warcraft: Forever · 1.60.1 / Interface `16001`)** 双猎人组队打造的零依赖插件仓库：
 - **`RareHunter`**：野外 100 码追踪红点雷达、稀有图鉴 3D 导航、宠物体检与双机同屏报警
 - **`HunterCoop`**：副本闭环跑图路牌、双人任务缺口对齐、指哪讲哪白话小抄与双猎合体接力
+- **`GoblinFlip`**：独立拍卖行捡漏，全服快照扫描、卖店必赚与 30 金本金低价抄底
 
 > 本文件是面向使用者的功能说明，不是 agent 规范；强制规范与按需知识路由以 [AGENTS.md](AGENTS.md) 为唯一入口。
 
@@ -23,13 +24,19 @@
 - **全任务对齐 & 防漏接提醒**：【任务对齐】默认只看当前区域，另有 `全局对齐` / `可交任务` / `副本任务` / `全部任务`；标题旁显示 `我 n/40 · 队友 n/40`。可共享任务左键推送，自己缺任务时左键请队友共享；不可共享标 `[不可共享]`，卡前置标 `[卡前置]` 并提示疑似前置。副本/团队任务标 `[副本]`，精英/组队任务标 `[精英]`。当前区域或指定区域可一键 `仅追踪本区/此区`，让双方原生追踪栏按同一顺序排列。同名多阶段任务会标出 `#任务编号` 与目标短词，已交阶段显示 `已交`。组队或 `/reload` 后首份快照到达前，右上角按钮显示 `同步中`。队友刚接且你确实能跟上的任务才顶部轻提示。右键菜单可打开详情、追踪、忽略提醒，放弃任务仍走暴雪确认框。
 - **双猎装备比对 & Roll 点快速分装**：物品提示与副本掉落 Roll 点框直接给出 `推荐谁需求` 或 `双人无提升·贪婪卖店` 结论；三大协同浮窗全部记忆拖拽位置。
 
+### 4. 拍卖行捡漏 (`GoblinFlip`)
+- **全服快照扫漏**：打开拍卖行后点 `全服扫漏`，走 `C_AuctionHouse.ReplicateItems` 拉取全服一口价，分帧处理避免卡顿；该接口约 15 分钟冷却，按钮会显示剩余时间。
+- **30 金本金风控**：默认本金 30 金、单笔上限 9 金，可用 `15g / 30g / 50g / 100g` 快速加仓。`[卖店]` 为零风险卖店差价，`[快销]` / `[抄底]` 按第二低价与历史中位价取更保守参考，并扣除 5% 拍卖抽成。
+- **无污染侧栏**：面板挂在 `UIParent`，跟随拍卖行开关；左键在原生拍卖行定位该物品，右键暂时隐藏本条。`/gf` 或 `/goblinflip` 可开关面板。
+
 ## 安装方法
 
-将仓库内的 **`RareHunter`** 与 **`HunterCoop`** 两个文件夹复制到《魔兽世界：无限》客户端插件目录：
+将仓库内的 **`RareHunter`**、**`HunterCoop`** 与 **`GoblinFlip`** 文件夹复制到《魔兽世界：无限》客户端插件目录：
 
 ```text
 World of Warcraft\_forever_\Interface\AddOns\RareHunter\
 World of Warcraft\_forever_\Interface\AddOns\HunterCoop\
+World of Warcraft\_forever_\Interface\AddOns\GoblinFlip\
 ```
 
 进入游戏或输入 `/reload` 即可生效。
@@ -43,6 +50,7 @@ World of Warcraft\_forever_\Interface\AddOns\HunterCoop\
 - `/wh go`：一键 3D 导航前往身旁队友刚接取的任务位置
 - `/wh reset`：一键重置主窗口与全部协同浮窗位置
 - `/wh debug`：开启/关闭隔离的开发者调试模式
+- `/gf` 或 `/goblinflip`：打开/关闭 GoblinFlip 捡漏侧栏；`/gf scan` 在拍卖行打开时请求全服扫漏
 
 ## 开发与校验
 

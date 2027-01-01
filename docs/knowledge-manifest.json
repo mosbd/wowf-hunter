@@ -16,11 +16,12 @@
       "path": "docs/engine-16001.md",
       "owner": "engine",
       "last_verified": "2027-01-01",
-      "content_sha256": "c8be7e4f89b13ca80b94ac0558e924dee8bef4f64c111aa89bced3a8bc5b7801",
+      "content_sha256": "4a64d0c11c139167d651ecc97a42b060878c8b5504fe90b59e9a2855858b0fbe",
       "source_build": "1.60.1.71346",
       "applies_to": [
         "HunterCoop",
-        "RareHunter"
+        "RareHunter",
+        "GoblinFlip"
       ]
     },
     {
@@ -46,7 +47,7 @@
       "path": "docs/roadmap.md",
       "owner": "planning",
       "last_verified": "2027-01-01",
-      "content_sha256": "fe110584b4945468b80bd09bce4c4aef0ccae0a411e1b35d28ccfa9dc7688990",
+      "content_sha256": "1838d3846d2a5e834bdeaba302c6bf1d54ea21f6b3acff670c27948f513c9b20",
       "source_build": "1.60.1.71346",
       "sources": [
         "https://wago.tools/db2/Map/csv?build=1.60.1.71346",
@@ -57,6 +58,7 @@
       "applies_to": [
         "HunterCoop/CoopData.lua",
         "RareHunter/HunterData.lua",
+        "GoblinFlip",
         "README.md"
       ]
     }

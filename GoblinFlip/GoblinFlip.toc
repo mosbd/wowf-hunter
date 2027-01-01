@@ -1,0 +1,11 @@
+## Interface: 16001
+## Title: GoblinFlip |cffffd10030金捡漏|r
+## Notes: 独立拍卖行捡漏：全服快照扫描、卖店必赚与低价抄底，默认30金本金风控
+## Author: 郝漂亮 & 郝无聊 & Copilot
+## Version: 0.1.0
+## SavedVariables: GoblinFlipDB
+
+Core.lua
+Arbitrage.lua
+Scanner.lua
+FlipPanel.lua
