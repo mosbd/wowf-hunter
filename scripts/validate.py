@@ -589,6 +589,7 @@ def check_goblin_flip_contract(errors: list[str], root: str | None = None) -> No
         "GoblinFlip/GoblinFlip.toc",
         "GoblinFlip/Core.lua",
         "GoblinFlip/Watchlist.lua",
+        "GoblinFlip/Disenchant.lua",
         "GoblinFlip/Scanner.lua",
         "GoblinFlip/WatchlistScanner.lua",
         "GoblinFlip/Arbitrage.lua",
@@ -606,13 +607,16 @@ def check_goblin_flip_contract(errors: list[str], root: str | None = None) -> No
         except OSError as exc:
             errors.append(f"[GOBLIN-FLIP] cannot read {rel}: {exc}")
     toc = texts.get("GoblinFlip/GoblinFlip.toc", "")
-    for needle in ("## Interface: 16001", "## Version: 0.2.0", "## SavedVariables: GoblinFlipDB"):
+    for needle in ("## Interface: 16001", "## Version: 0.3.0", "## SavedVariables: GoblinFlipDB"):
         if needle not in toc:
             errors.append(f"[GOBLIN-FLIP] GoblinFlip.toc missing {needle}")
     toc_files = [line.strip() for line in toc.splitlines() if line.strip() and not line.strip().startswith("#")]
-    for lua_name in ("Core.lua", "Watchlist.lua", "Arbitrage.lua", "Scanner.lua", "WatchlistScanner.lua", "FlipPanel.lua"):
+    for lua_name in ("Core.lua", "Watchlist.lua", "Disenchant.lua", "Arbitrage.lua", "Scanner.lua", "WatchlistScanner.lua", "FlipPanel.lua"):
         if lua_name not in toc_files:
             errors.append(f"[GOBLIN-FLIP] GoblinFlip.toc must list {lua_name}")
+    if "Disenchant.lua" in toc_files and "Arbitrage.lua" in toc_files:
+        if toc_files.index("Disenchant.lua") > toc_files.index("Arbitrage.lua"):
+            errors.append("[GOBLIN-FLIP] GoblinFlip.toc must load Disenchant.lua before Arbitrage.lua")
     core = texts.get("GoblinFlip/Core.lua", "")
     for needle in (
         "function ns.IsSecret",
@@ -650,9 +654,29 @@ def check_goblin_flip_contract(errors: list[str], root: str | None = None) -> No
         "等待限流",
         "unitPrice",
         "buyoutAmount",
+        "math.floor(buyoutAmount)",
+        "14512",
     ):
         if needle not in watch_scanner:
             errors.append(f"[GOBLIN-FLIP] WatchlistScanner.lua missing required guard: {needle}")
+    if "buyoutAmount / quantity" in watch_scanner:
+        errors.append("[GOBLIN-FLIP] WatchlistScanner.lua must not divide GetItemSearchResultInfo buyoutAmount by quantity")
+    disenchant = texts.get("GoblinFlip/Disenchant.lua", "")
+    for needle in (
+        "DISENCHANT",
+        "EvaluateDisenchantDeal",
+        "10940",
+        "10938",
+        "16204",
+        "14344",
+        "expectedNet",
+        "itemLevel",
+        "ahCutRate",
+        "lastSnapshot",
+        "priceHistory",
+    ):
+        if needle not in disenchant:
+            errors.append(f"[GOBLIN-FLIP] Disenchant.lua missing required guard: {needle}")
     scanner = texts.get("GoblinFlip/Scanner.lua", "")
     for needle in (
         "C_AuctionHouse.ReplicateItems",
@@ -666,6 +690,7 @@ def check_goblin_flip_contract(errors: list[str], root: str | None = None) -> No
         "ns.IsSecret",
         "CHUNK_SIZE",
         "math.floor(buyoutPrice / count)",
+        "itemLevel",
         "tiers",
         "minUnit",
         "medianUnit",
@@ -690,7 +715,19 @@ def check_goblin_flip_contract(errors: list[str], root: str | None = None) -> No
     if "table.sort(bucket.listings" in scanner or "table.sort(bucket.unitPrices" in scanner:
         errors.append("[GOBLIN-FLIP] Scanner.lua must not sort every replicate listing at scan finish")
     arbitrage = texts.get("GoblinFlip/Arbitrage.lua", "")
-    for needle in ("VENDOR", "GAP", "SNIPE", "maxSingleRatio", "ahCutRate", "EvaluateGapDeal", "EvaluateVendorSweep"):
+    for needle in (
+        "VENDOR",
+        "DISENCHANT",
+        "GAP",
+        "SNIPE",
+        "maxSingleRatio",
+        "ahCutRate",
+        "EvaluateGapDeal",
+        "EvaluateVendorSweep",
+        "EvaluateDisenchantDeal",
+        "t1Price * 6",
+        "listingCount < 4",
+    ):
         if needle not in arbitrage:
             errors.append(f"[GOBLIN-FLIP] Arbitrage.lua missing required guard: {needle}")
     panel = texts.get("GoblinFlip/FlipPanel.lua", "")
@@ -702,8 +739,10 @@ def check_goblin_flip_contract(errors: list[str], root: str | None = None) -> No
         "全服快照",
         "停止扫描",
         "卖店",
+        "拆魔",
         "断层",
         "抄底",
+        "DISENCHANT",
         "SendSearchQuery",
     ):
         if needle not in panel:

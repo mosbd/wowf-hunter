@@ -49,13 +49,14 @@ function flush_timers(limit)
 end
 
 item_db = {}
-function register_item(id, name, quality, sell, classID, subClassID)
+function register_item(id, name, quality, sell, classID, subClassID, itemLevel)
     item_db[id] = {
         name = name,
         quality = quality,
         sell = sell,
         classID = classID,
         subClassID = subClassID,
+        itemLevel = itemLevel or 1,
     }
 end
 GetItemInfo = function(id)
@@ -63,7 +64,7 @@ GetItemInfo = function(id)
     if not it then
         return nil
     end
-    return it.name, "item:" .. id, it.quality, 1, 1, "x", "y", 20, "", 1, it.sell, it.classID, it.subClassID
+    return it.name, "item:" .. id, it.quality, it.itemLevel or 1, 1, "x", "y", 20, "", 1, it.sell, it.classID, it.subClassID
 end
 C_Item = {
     GetItemInfo = GetItemInfo,
@@ -224,7 +225,7 @@ def _load_goblin():
     lua.execute(GOBLIN_STUBS)
     lua.execute("ns = {}")
     loader = lua.eval("function(path, ns) assert(loadfile(path))(nil, ns) end")
-    for name in ("Core.lua", "Watchlist.lua", "Arbitrage.lua", "Scanner.lua", "WatchlistScanner.lua"):
+    for name in ("Core.lua", "Watchlist.lua", "Disenchant.lua", "Arbitrage.lua", "Scanner.lua", "WatchlistScanner.lua"):
         loader(str(REPO_ROOT / "GoblinFlip" / name), lua.globals().ns)
     lua.execute(
         """
@@ -274,6 +275,8 @@ def _agg(lua, **kwargs):
         "listingCount": kwargs.get("listingCount", len(tiers)),
         "totalQty": kwargs.get("totalQty", sum(qty for _, qty in tiers)),
         "classID": kwargs.get("classID", 7),
+        "itemLevel": kwargs.get("itemLevel", 1),
+        "hasRandomSuffix": kwargs.get("hasRandomSuffix", False),
         "minUnit": tiers[0][0],
         "minUnitBuyout": tiers[0][0],
         "secondUnitBuyout": tiers[1][0] if len(tiers) > 1 else None,
@@ -299,6 +302,37 @@ class GoblinFlipScannerPricingTests(unittest.TestCase):
         self.assertEqual(int(listing.buyoutPrice), 2697)
         self.assertEqual(int(listing.count), 3)
         self.assertEqual(int(listing.unitBuyout), 899)
+
+    def test_lookup_item_meta_captures_item_level(self):
+        lua, ns = _load_goblin()
+        lua.execute('register_item(7935, "精制秘银胸甲", 2, 800, 4, 1, 48)')
+        meta, pending = ns.LookupItemMeta(7935)
+        self.assertFalse(bool(pending))
+        self.assertIsNotNone(meta)
+        self.assertEqual(int(meta.itemLevel), 48)
+        self.assertEqual(int(meta.classID), 4)
+        self.assertEqual(int(meta.itemQuality), 2)
+
+    def test_pattern_vestments_item_search_keeps_single_buyout(self):
+        lua, ns = _load_goblin()
+        lua.execute(
+            """
+            register_item(14512, "图样：信念外衣", 4, 15000, 9, 2, 62)
+            commodity_results[14512] = {}
+            item_results[14512] = {
+                { buyoutAmount = 30016, quantity = 8, itemKey = { itemID = 14512, itemSuffix = 0 } },
+            }
+            """
+        )
+        bucket = ns.ReadItemSearchAggregate(14512)
+        self.assertIsNotNone(bucket)
+        self.assertEqual(int(bucket.minUnit), 30016)
+        self.assertNotEqual(int(bucket.minUnit), 3752)
+        self.assertEqual(int(bucket.tiers[1].price), 30016)
+        self.assertEqual(int(bucket.tiers[1].qty), 8)
+        self.assertEqual(int(bucket.totalQty), 8)
+        settings = _settings(lua)
+        self.assertIsNone(ns.EvaluateVendorSweep(bucket, settings))
 
     def test_bid_only_entries_are_skipped(self):
         lua, ns = _load_goblin()
@@ -437,20 +471,23 @@ class GoblinFlipGapTests(unittest.TestCase):
             listingCount=3,
             totalQty=11,
             medianUnit=1000,
-            tiers=[(1000, 10), (50000, 1)],
+            tiers=[(1000, 10), (5000, 1)],
         )
         deal = ns.EvaluateGapDeal(item_agg, None, settings)
-        capped_raw = min(50000, int(1000 * 1.35))
+        capped_raw = min(5000, int(1000 * 1.35))
         self.assertEqual(capped_raw, 1350)
-        if deal is not None:
-            self.assertLessEqual(int(deal.rawSell), 1350)
-            self.assertLess(int(deal.sellPrice), 50000)
-            self.assertEqual(int(deal.nextWallPrice), 50000)
-        else:
-            # Cap pulls the target sell back toward median; 25% margin may fail.
-            sell_price = max(1, capped_raw - 1)
-            net_per = int(sell_price * 0.95) - 1000
-            self.assertLess(net_per / 1000, 0.25)
+        self.assertIsNotNone(deal)
+        self.assertLessEqual(int(deal.rawSell), 1350)
+        self.assertLess(int(deal.sellPrice), 5000)
+        self.assertEqual(int(deal.nextWallPrice), 5000)
+        bait = _agg(
+            lua,
+            listingCount=3,
+            totalQty=11,
+            medianUnit=1000,
+            tiers=[(1000, 10), (50000, 1)],
+        )
+        self.assertIsNone(ns.EvaluateGapDeal(bait, None, settings))
 
     def test_one_off_dead_junk_is_excluded(self):
         lua, ns = _load_goblin()
@@ -582,6 +619,336 @@ class GoblinFlipSortTests(unittest.TestCase):
         self.assertIn("SNIPE", kinds)
         self.assertLess(kinds.index("VENDOR"), kinds.index("GAP"))
         self.assertLess(kinds.index("GAP"), kinds.index("SNIPE"))
+
+    def test_vendor_then_disenchant_then_gap_then_snipe(self):
+        lua, ns = _load_goblin()
+        settings = _settings(lua)
+        aggregates = lua.table_from(
+            {
+                101: _agg(
+                    lua,
+                    itemID=101,
+                    name="破布",
+                    quality=0,
+                    vendorSellPrice=80,
+                    listingCount=1,
+                    totalQty=10,
+                    tiers=[(20, 10)],
+                ),
+                7935: _agg(
+                    lua,
+                    itemID=7935,
+                    name="精制秘银胸甲",
+                    quality=2,
+                    classID=4,
+                    itemLevel=48,
+                    listingCount=1,
+                    totalQty=1,
+                    vendorSellPrice=800,
+                    medianUnit=20000,
+                    tiers=[(2000, 1)],
+                ),
+                11176: _agg(lua, itemID=11176, name="梦境之尘", listingCount=4, totalQty=20, tiers=[(1000, 20)]),
+                11175: _agg(lua, itemID=11175, name="强效虚空精华", listingCount=4, totalQty=12, tiers=[(5000, 12)]),
+                11178: _agg(lua, itemID=11178, name="大块强光碎片", listingCount=4, totalQty=8, tiers=[(20000, 8)]),
+                102: _agg(
+                    lua,
+                    itemID=102,
+                    name="金矿石",
+                    listingCount=3,
+                    totalQty=12,
+                    medianUnit=1800,
+                    tiers=[(1000, 8), (1800, 4)],
+                ),
+                103: _agg(
+                    lua,
+                    itemID=103,
+                    name="设计图",
+                    quality=3,
+                    listingCount=1,
+                    totalQty=1,
+                    medianUnit=10000,
+                    classID=9,
+                    tiers=[(3000, 1)],
+                ),
+            }
+        )
+        history = lua.table_from({103: lua.table_from({"seenScans": 3, "medianUnit": 10000})})
+        deals = ns.EvaluateScan(aggregates, history, settings)
+        kinds = [deals[i].kind for i in range(1, len(deals) + 1)]
+        self.assertIn("VENDOR", kinds)
+        self.assertIn("DISENCHANT", kinds)
+        self.assertIn("GAP", kinds)
+        self.assertIn("SNIPE", kinds)
+        self.assertLess(kinds.index("VENDOR"), kinds.index("DISENCHANT"))
+        self.assertLess(kinds.index("DISENCHANT"), kinds.index("GAP"))
+        self.assertLess(kinds.index("GAP"), kinds.index("SNIPE"))
+
+
+class GoblinFlipGapBaitTests(unittest.TestCase):
+    def test_white_armor_and_tools_are_rejected(self):
+        lua, ns = _load_goblin()
+        settings = _settings(lua)
+        rag_vest = _agg(
+            lua,
+            itemID=193,
+            name="破布外衣",
+            quality=1,
+            classID=4,
+            listingCount=5,
+            totalQty=12,
+            medianUnit=70000,
+            tiers=[(100, 10), (70000, 2)],
+        )
+        skinning_knife = _agg(
+            lua,
+            itemID=7005,
+            name="剥皮小刀",
+            quality=1,
+            classID=2,
+            listingCount=5,
+            totalQty=12,
+            medianUnit=70000,
+            tiers=[(100, 10), (70000, 2)],
+        )
+        self.assertIsNone(ns.EvaluateGapDeal(rag_vest, None, settings))
+        self.assertIsNone(ns.EvaluateGapDeal(skinning_knife, None, settings))
+
+    def test_extreme_bait_jump_is_rejected_real_gaps_pass(self):
+        lua, ns = _load_goblin()
+        settings = _settings(lua)
+        bait = _agg(
+            lua,
+            itemID=8364,
+            name="秘银冠鳟",
+            quality=1,
+            classID=0,
+            listingCount=5,
+            totalQty=15,
+            medianUnit=70000,
+            tiers=[(100, 12), (70000, 3)],
+        )
+        self.assertGreater(70000, 100 * 6)
+        self.assertIsNone(ns.EvaluateGapDeal(bait, None, settings))
+
+        essence = _agg(
+            lua,
+            itemID=10939,
+            name="强效魔法精华",
+            quality=2,
+            classID=7,
+            listingCount=6,
+            totalQty=20,
+            medianUnit=1178,
+            tiers=[(573, 10), (1178, 10)],
+        )
+        essence_deal = ns.EvaluateGapDeal(essence, None, settings)
+        self.assertIsNotNone(essence_deal)
+        self.assertEqual(essence_deal.kind, "GAP")
+        self.assertLess(1178 / 573, 6)
+
+        bomb = _agg(
+            lua,
+            itemID=10562,
+            name="高爆炸弹",
+            quality=1,
+            classID=0,
+            listingCount=6,
+            totalQty=20,
+            medianUnit=6000,
+            tiers=[(1700, 10), (6000, 10)],
+        )
+        bomb_deal = ns.EvaluateGapDeal(bomb, None, settings)
+        self.assertIsNotNone(bomb_deal)
+        self.assertEqual(bomb_deal.kind, "GAP")
+        self.assertLess(6000 / 1700, 6)
+
+    def test_gap_requires_market_depth(self):
+        lua, ns = _load_goblin()
+        settings = _settings(lua)
+        shallow = _agg(
+            lua,
+            itemID=2776,
+            name="金矿石",
+            quality=1,
+            classID=7,
+            listingCount=3,
+            totalQty=9,
+            medianUnit=1800,
+            tiers=[(1000, 6), (1800, 3)],
+        )
+        self.assertIsNone(ns.EvaluateGapDeal(shallow, None, settings))
+        deep_listings = _agg(
+            lua,
+            itemID=2776,
+            name="金矿石",
+            quality=1,
+            classID=7,
+            listingCount=4,
+            totalQty=8,
+            medianUnit=1800,
+            tiers=[(1000, 4), (1800, 4)],
+        )
+        self.assertIsNotNone(ns.EvaluateGapDeal(deep_listings, None, settings))
+
+
+class GoblinFlipDisenchantTests(unittest.TestCase):
+    def _mat_aggregates(self, lua, dust=1000, essence=5000, shard=20000):
+        return lua.table_from(
+            {
+                11176: _agg(lua, itemID=11176, name="梦境之尘", listingCount=4, totalQty=20, tiers=[(dust, 20)]),
+                11175: _agg(lua, itemID=11175, name="强效虚空精华", listingCount=4, totalQty=12, tiers=[(essence, 12)]),
+                11178: _agg(lua, itemID=11178, name="大块强光碎片", listingCount=4, totalQty=8, tiers=[(shard, 8)]),
+            }
+        )
+
+    def test_green_armor_and_weapon_expected_value_math(self):
+        lua, ns = _load_goblin()
+        settings = _settings(lua)
+        mats = self._mat_aggregates(lua)
+        armor = _agg(
+            lua,
+            itemID=7935,
+            name="精制秘银胸甲",
+            quality=2,
+            classID=4,
+            itemLevel=48,
+            listingCount=1,
+            totalQty=1,
+            vendorSellPrice=800,
+            tiers=[(2000, 1)],
+        )
+        weapon = _agg(
+            lua,
+            itemID=7944,
+            name="秘银细剑",
+            quality=2,
+            classID=2,
+            itemLevel=48,
+            listingCount=1,
+            totalQty=1,
+            vendorSellPrice=800,
+            tiers=[(2000, 1)],
+        )
+        armor_ev = 0.75 * 1.5 * 1000 + 0.20 * 1.5 * 5000 + 0.05 * 1.0 * 20000
+        weapon_ev = 0.20 * 1.5 * 1000 + 0.75 * 1.5 * 5000 + 0.05 * 1.0 * 20000
+        self.assertEqual(armor_ev, 3625)
+        self.assertEqual(weapon_ev, 6925)
+        armor_deal = ns.EvaluateDisenchantDeal(armor, settings, mats)
+        weapon_deal = ns.EvaluateDisenchantDeal(weapon, settings, mats)
+        self.assertIsNotNone(armor_deal)
+        self.assertIsNotNone(weapon_deal)
+        self.assertEqual(armor_deal.kind, "DISENCHANT")
+        self.assertEqual(weapon_deal.kind, "DISENCHANT")
+        self.assertEqual(str(armor_deal.gearLabel), "绿甲")
+        self.assertEqual(str(weapon_deal.gearLabel), "绿武")
+        self.assertEqual(int(armor_deal.expectedNet), int(armor_ev * 0.95))
+        self.assertEqual(int(weapon_deal.expectedNet), int(weapon_ev * 0.95))
+        self.assertEqual(int(armor_deal.netProfit), int(armor_ev * 0.95) - 2000)
+        self.assertEqual(int(weapon_deal.netProfit), int(weapon_ev * 0.95) - 2000)
+        self.assertGreater(int(weapon_deal.netProfit), int(armor_deal.netProfit))
+
+    def test_random_suffix_green_is_allowed_for_disenchant(self):
+        lua, ns = _load_goblin()
+        settings = _settings(lua)
+        mats = self._mat_aggregates(lua)
+        armor = _agg(
+            lua,
+            itemID=7935,
+            name="精制秘银胸甲",
+            quality=2,
+            classID=4,
+            itemLevel=48,
+            hasRandomSuffix=True,
+            listingCount=2,
+            totalQty=2,
+            medianUnit=20000,
+            tiers=[(2000, 1), (8000, 1)],
+        )
+        self.assertIsNone(ns.EvaluateGapDeal(armor, None, settings))
+        self.assertIsNone(ns.EvaluateSnipeDeal(armor, lua.table_from({"seenScans": 3, "medianUnit": 20000}), settings))
+        deal = ns.EvaluateDisenchantDeal(armor, settings, mats)
+        self.assertIsNotNone(deal)
+        self.assertEqual(deal.kind, "DISENCHANT")
+        self.assertTrue(bool(deal.hasRandomSuffix))
+        scan_aggs = lua.table_from({7935: armor})
+        for mat_id in (11176, 11175, 11178):
+            scan_aggs[mat_id] = mats[mat_id]
+        deals = ns.EvaluateScan(scan_aggs, lua.table_from({}), settings)
+        kinds = [deals[i].kind for i in range(1, len(deals) + 1)]
+        self.assertIn("DISENCHANT", kinds)
+
+    def test_missing_mat_price_is_skipped(self):
+        lua, ns = _load_goblin()
+        settings = _settings(lua)
+        armor = _agg(
+            lua,
+            itemID=7935,
+            name="精制秘银胸甲",
+            quality=2,
+            classID=4,
+            itemLevel=48,
+            listingCount=1,
+            totalQty=1,
+            tiers=[(2000, 1)],
+        )
+        missing_dust = lua.table_from(
+            {
+                11175: _agg(lua, itemID=11175, name="强效虚空精华", listingCount=4, totalQty=12, tiers=[(5000, 12)]),
+                11178: _agg(lua, itemID=11178, name="大块强光碎片", listingCount=4, totalQty=8, tiers=[(20000, 8)]),
+            }
+        )
+        self.assertIsNone(ns.EvaluateDisenchantDeal(armor, settings, missing_dust))
+        lua.execute("ns.db.lastSnapshot = {}; ns.db.priceHistory = {}")
+        self.assertIsNone(ns.LookupMatMinUnit(11176, missing_dust))
+
+    def test_mat_price_falls_back_to_snapshot_then_history(self):
+        lua, ns = _load_goblin()
+        lua.execute(
+            """
+            ns.db.lastSnapshot = { [11176] = { minUnit = 1000 } }
+            ns.db.priceHistory = { [11175] = { medianUnit = 5000 }, [11178] = { medianUnit = 20000 } }
+            """
+        )
+        self.assertEqual(int(ns.LookupMatMinUnit(11176, {})), 1000)
+        self.assertEqual(int(ns.LookupMatMinUnit(11175, {})), 5000)
+        settings = _settings(lua)
+        armor = _agg(
+            lua,
+            itemID=7935,
+            name="精制秘银胸甲",
+            quality=2,
+            classID=4,
+            itemLevel=48,
+            listingCount=1,
+            totalQty=1,
+            tiers=[(2000, 1)],
+        )
+        deal = ns.EvaluateDisenchantDeal(armor, settings, {})
+        self.assertIsNotNone(deal)
+        self.assertEqual(int(deal.expectedNet), int(3625 * 0.95))
+
+    def test_five_percent_cut_is_applied(self):
+        lua, ns = _load_goblin()
+        settings = _settings(lua)
+        mats = self._mat_aggregates(lua)
+        armor = _agg(
+            lua,
+            itemID=7935,
+            name="精制秘银胸甲",
+            quality=2,
+            classID=4,
+            itemLevel=48,
+            listingCount=1,
+            totalQty=1,
+            tiers=[(2000, 1)],
+        )
+        deal = ns.EvaluateDisenchantDeal(armor, settings, mats)
+        self.assertIsNotNone(deal)
+        self.assertEqual(float(deal.ahCutRate), 0.05)
+        self.assertEqual(int(deal.expectedNet), int(3625 * 0.95))
+        self.assertNotEqual(int(deal.expectedNet), 3625)
+        self.assertEqual(int(deal.netProfit), int(deal.expectedNet) - 2000)
 
 
 class GoblinFlipHistoryTests(unittest.TestCase):
@@ -975,9 +1342,9 @@ class GoblinFlipWatchlistScanTests(unittest.TestCase):
         )
         bucket = ns.ReadSearchAggregate(13452)
         self.assertIsNotNone(bucket)
-        self.assertEqual(int(bucket.minUnit), 899)
+        self.assertEqual(int(bucket.minUnit), 2697)
         self.assertEqual(int(bucket.tiers[1].qty), 3)
-        self.assertEqual(int(bucket.secondUnitBuyout), 2000)
+        self.assertEqual(int(bucket.secondUnitBuyout), 4000)
 
     def test_watchlist_queue_paces_and_skips_timeouts(self):
         lua, ns = _load_goblin()
@@ -1196,6 +1563,12 @@ class GoblinFlipPanelRuntimeTests(unittest.TestCase):
                     unitBuyout = 40, vendorSellPrice = 50, netProfit = 100, refUnit = 50,
                 },
                 {
+                    kind = "DISENCHANT", tag = "[拆魔]", itemID = 7935, name = "精制秘银胸甲",
+                    buyQty = 1, count = 1, totalCost = 5500, buyoutPrice = 5500,
+                    unitBuyout = 5500, itemLevel = 48, gearLabel = "绿甲",
+                    expectedNet = 9700, netProfit = 4200, roiPct = 76, refUnit = 9700,
+                },
+                {
                     kind = "GAP", tag = "[断层]", itemID = 2776, name = "金矿石",
                     buyQty = 8, count = 8, totalCost = 8000, buyoutPrice = 8000,
                     unitBuyout = 1000, nextWallPrice = 1800, sellPrice = 1799, netProfit = 2000,
@@ -1222,22 +1595,39 @@ class GoblinFlipPanelRuntimeTests(unittest.TestCase):
             return rows
 
         rows = visible_rows()
-        self.assertEqual(len(rows), 3)
+        self.assertEqual(len(rows), 4)
         line1 = [str(row.line1.text) for row in rows]
         line2 = [str(row.line2.text) for row in rows]
         self.assertTrue(any("[卖店]" in text and "亚麻布" in text for text in line1), line1)
+        self.assertTrue(any("[拆魔]" in text and "精制秘银胸甲" in text for text in line1), line1)
         self.assertTrue(any("[断层]" in text and "金矿石" in text for text in line1), line1)
         self.assertTrue(any("[抄底]" in text and "图样" in text for text in line1), line1)
         self.assertTrue(any("卖店净赚" in text for text in line2), line2)
+        self.assertTrue(any("拆装等48绿甲" in text and "期望净赚" in text for text in line2), line2)
         self.assertTrue(any("净赚" in text for text in line2), line2)
         self.assertFalse(bool(ns.flipPanel.emptyText.shown))
 
-        vendor_row = next(row for row in rows if row.deal.kind == "VENDOR")
+        tabs = ns.flipPanel.filterTabs
+        self.assertEqual(len(tabs), 5)
+        tab_kinds = [str(tabs[i].kind) for i in range(1, 6)]
+        self.assertEqual(tab_kinds, ["ALL", "VENDOR", "DISENCHANT", "GAP", "SNIPE"])
+        for i, kind in enumerate(tab_kinds, start=1):
+            tabs[i].scripts["OnClick"]()
+            shown = visible_rows()
+            if kind == "ALL":
+                self.assertEqual(len(shown), 4)
+            else:
+                self.assertEqual([str(row.deal.kind) for row in shown], [kind])
+        tabs[1].scripts["OnClick"]()
+        self.assertEqual(len(visible_rows()), 4)
+
+        vendor_row = next(row for row in visible_rows() if row.deal.kind == "VENDOR")
         vendor_row.scripts["OnClick"](vendor_row, "RightButton")
         remaining = visible_rows()
         remaining_kinds = [str(row.deal.kind) for row in remaining]
-        self.assertEqual(len(remaining), 2)
+        self.assertEqual(len(remaining), 3)
         self.assertNotIn("VENDOR", remaining_kinds)
+        self.assertIn("DISENCHANT", remaining_kinds)
         self.assertIn("GAP", remaining_kinds)
         self.assertIn("SNIPE", remaining_kinds)
 
@@ -1254,14 +1644,16 @@ class GoblinFlipPanelContractTests(unittest.TestCase):
         self.assertIn("全服快照", panel)
         self.assertIn("停止扫描", panel)
         self.assertIn("硬通货", panel)
+        self.assertIn("拆魔", panel)
         self.assertNotIn("AuctionHouseFrame,", panel)
         self.assertNotIn('SetScript("OnShow"', panel)
         toc = (REPO_ROOT / "GoblinFlip" / "GoblinFlip.toc").read_text(encoding="utf-8")
-        self.assertIn("## Version: 0.2.0", toc)
+        self.assertIn("## Version: 0.3.0", toc)
         self.assertIn("Watchlist.lua", toc)
+        self.assertIn("Disenchant.lua", toc)
         self.assertIn("WatchlistScanner.lua", toc)
         core = (REPO_ROOT / "GoblinFlip" / "Core.lua").read_text(encoding="utf-8")
-        self.assertIn('ADDON_VER = "0.2.0"', core)
+        self.assertIn('ADDON_VER = "0.3.0"', core)
 
 
 if __name__ == "__main__":

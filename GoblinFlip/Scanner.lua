@@ -13,6 +13,8 @@ local _, ns = ...
 -- 绝不回退到 minBid。
 -- 实机 1.60.1 已核对：GetReplicateItemInfo 的 buyoutPrice 是该条挂单总价。
 -- 例如 金矿石 count=3、buyoutPrice=2697，unitBuyout = math.floor(2697 / 3) = 899。
+-- LookupItemMeta 读取 GetItemInfo 第 4 返回值 itemLevel，写入 bucket 与 lastSnapshot，
+-- 供 [拆魔] 按装等选择附魔材料区间。
 -- 聚合键为 itemID：按整数 unitBuyout 合并为升序价格层
 -- tiers = { { price = p1, qty = q1 }, { price = p2, qty = q2 }, ... }，
 -- 并给出 totalQty、listingCount、minUnit、medianUnit。
@@ -169,11 +171,11 @@ function ns.LookupItemMeta(itemID)
     if not getter then
         return nil, false
     end
-    local ok, itemName, _, itemQuality, _, _, _, _, _, _, _, sellPrice, classID, subClassID = pcall(getter, itemID)
+    local ok, itemName, _, itemQuality, itemLevel, _, _, _, _, _, _, sellPrice, classID, subClassID = pcall(getter, itemID)
     if not ok then
         return nil, false
     end
-    if ns.IsSecret(itemName) or ns.IsSecret(itemQuality) or ns.IsSecret(sellPrice) or ns.IsSecret(classID) then
+    if ns.IsSecret(itemName) or ns.IsSecret(itemQuality) or ns.IsSecret(itemLevel) or ns.IsSecret(sellPrice) or ns.IsSecret(classID) then
         return nil, false
     end
     if not itemName then
@@ -185,6 +187,7 @@ function ns.LookupItemMeta(itemID)
     return {
         itemName = itemName,
         itemQuality = SafeNumber(itemQuality) or 0,
+        itemLevel = SafeNumber(itemLevel) or 0,
         vendorSellPrice = SafeNumber(sellPrice) or 0,
         classID = SafeNumber(classID),
         subClassID = SafeNumber(subClassID),
@@ -255,6 +258,7 @@ function ns.ReadReplicateItem(index)
         vendorSellPrice = meta and meta.vendorSellPrice or 0,
         classID = meta and meta.classID or nil,
         subClassID = meta and meta.subClassID or nil,
+        itemLevel = meta and meta.itemLevel or nil,
         texture = SafeNumber(texture),
         pendingItem = pending and true or false,
         hasAllInfo = hasAllInfo,
@@ -329,6 +333,7 @@ function ns.IngestListing(listing, aggregates)
             subClassID = listing.subClassID,
             vendorSellPrice = listing.vendorSellPrice or 0,
             quality = listing.quality or 0,
+            itemLevel = listing.itemLevel or 0,
             hasRandomSuffix = false,
         }
         aggregates[itemID] = bucket
@@ -351,6 +356,9 @@ function ns.IngestListing(listing, aggregates)
     end
     if listing.quality and listing.quality > (bucket.quality or 0) then
         bucket.quality = listing.quality
+    end
+    if listing.itemLevel and listing.itemLevel > (bucket.itemLevel or 0) then
+        bucket.itemLevel = listing.itemLevel
     end
     if listing.pendingItem then
         scanState.pendingItems[itemID] = true
@@ -441,6 +449,8 @@ function ns.MergeLastSnapshot(db, aggregates, scanAt, source)
                 totalQty = bucket.totalQty,
                 vendorSellPrice = bucket.vendorSellPrice,
                 quality = bucket.quality,
+                classID = bucket.classID,
+                itemLevel = bucket.itemLevel,
                 tiers = CopyTiers(bucket.tiers, MAX_SAVED_TIERS),
                 scannedAt = scanAt,
                 source = source or "scan",
@@ -511,6 +521,7 @@ function ns.ReevaluatePendingItems()
             bucket.subClassID = meta.subClassID or bucket.subClassID
             bucket.vendorSellPrice = meta.vendorSellPrice or bucket.vendorSellPrice
             bucket.quality = meta.itemQuality or bucket.quality
+            bucket.itemLevel = meta.itemLevel or bucket.itemLevel
             local listings = bucket.listings or {}
             for i = 1, #listings do
                 local listing = listings[i]
@@ -519,6 +530,7 @@ function ns.ReevaluatePendingItems()
                 listing.subClassID = meta.subClassID or listing.subClassID
                 listing.vendorSellPrice = meta.vendorSellPrice or listing.vendorSellPrice
                 listing.quality = meta.itemQuality or listing.quality
+                listing.itemLevel = meta.itemLevel or listing.itemLevel
                 listing.pendingItem = false
             end
             if type(bucket.cheapestListing) == "table" then
@@ -528,6 +540,7 @@ function ns.ReevaluatePendingItems()
                 listing.subClassID = meta.subClassID or listing.subClassID
                 listing.vendorSellPrice = meta.vendorSellPrice or listing.vendorSellPrice
                 listing.quality = meta.itemQuality or listing.quality
+                listing.itemLevel = meta.itemLevel or listing.itemLevel
                 listing.pendingItem = false
             end
             scanState.pendingItems[itemID] = nil
