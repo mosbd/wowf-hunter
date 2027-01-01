@@ -26,13 +26,15 @@
     {
       "path": "docs/datamining-and-maps.md",
       "owner": "data",
-      "last_verified": "2026-12-15",
-      "content_sha256": "6ba9881c8f305a9c04b3a5a64f20af310b4ef5f0c32e21b5a50ce7ecea655953",
+      "last_verified": "2027-01-01",
+      "content_sha256": "4f37683b245919ee6b21c912ce6858979781abff002be1600c586381a1f6aa1c",
       "source_build": "1.60.1.71346",
       "sources": [
         "https://wago.tools/db2/Map/csv?build=1.60.1.71346",
         "https://wago.tools/db2/LFGDungeons/csv?build=1.60.1.71346&locale=zhCN",
-        "https://wago.tools/db2/DungeonEncounter/csv?build=1.60.1.71346&locale=zhCN"
+        "https://wago.tools/db2/DungeonEncounter/csv?build=1.60.1.71346&locale=zhCN",
+        "https://wago.tools/db2/UiMap/csv?build=1.60.1.71346&locale=zhCN",
+        "https://wago.tools/db2/AreaPOI/csv?build=1.60.1.71346&locale=zhCN"
       ],
       "applies_to": [
         "HunterCoop/CoopData.lua",
@@ -43,8 +45,8 @@
     {
       "path": "docs/roadmap.md",
       "owner": "planning",
-      "last_verified": "2026-12-28",
-      "content_sha256": "41287539c2a840d28844556ac2ef1a3f90fe9c23f41af945b3445f30cdc43b6e",
+      "last_verified": "2027-01-01",
+      "content_sha256": "fe110584b4945468b80bd09bce4c4aef0ccae0a411e1b35d28ccfa9dc7688990",
       "source_build": "1.60.1.71346",
       "sources": [
         "https://wago.tools/db2/Map/csv?build=1.60.1.71346",

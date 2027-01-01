@@ -9,7 +9,7 @@
 ```text
 RareHunter/          野外稀有侦测、100码追踪软光标雷达、宠物体检、大地图标点与3D导航
   SuiteShell.lua     唯一宿主窗体 WowfHunterFrame（四页签顶栏、池化折叠树、共享设置、隔离调试台）
-HunterCoop/          双人任务对齐、14大副本多层平面图与闭环路牌、双宠/假死战术坞、姓名板微标与分装比对
+HunterCoop/          双人任务对齐、30大副本多层平面图与闭环路牌、双宠/假死战术坞、姓名板微标与分装比对
   SuiteShell.lua     与 RareHunter/SuiteShell.lua 字节级完全一致的幂等镜像（兼容字母序加载与独立运行）
   CoopData.lua       副本章节、地图切片ID、任务链、路牌步骤、寻宝点与“指哪讲哪”词库（顶部含 Schema 契约）
   CoopSync.lua       双机实时握手、任务/装备/宠血/假死/地图打点同步协议（顶部含分片与报文契约）
@@ -36,7 +36,7 @@ docs/                按需加载的专题知识库（见第 3 节路由表）
 * **策划功能 / 调整双人交互 / 编写提示文案** -> 阅读 `docs/product-vision.md`（同屋双猎分工画像、趣味优先准则、明确否决的反模式）
 * **调用暴雪 API / 处理事件通信 / 修改 UI 框体** -> 阅读 `docs/engine-16001.md`（`16001` 混合引擎陷阱、`issecretvalue`、`NineSlice` 层级、安全按钮与 255 字节分片）
 * **新增副本地图 / 校准标点 / 挖掘 `1.60.1` 数据** -> 阅读 `docs/datamining-and-maps.md`（无 `UiMap` 副本的 4x3 / 3x2 CASC 切片拼接与 `wago.tools` 查询接口）
-* **规划下一阶段 / 扩充 35-60 级经典与《无限》新本** -> 阅读 `docs/roadmap.md`（已完成矩阵与已整理的 16 个中高阶副本 ID；原创本另附官方首领表，`uiMapID` 须现场查询）
+* **规划下一阶段 / 扩充野外区域与猎人工具** -> 阅读 `docs/roadmap.md`（13–60 级 30 本已覆盖；后续看新野外图与宠物技能速查）
 * **修改副本数据包或同步协议** -> 直接阅读 `HunterCoop/CoopData.lua` 与 `HunterCoop/CoopSync.lua` 文件顶部的内联契约注释。
 
 知识文档的 owner、适用范围、核对日期、内容哈希、数据来源与复查期限登记在 `docs/knowledge-manifest.json`；校验脚本会拒绝缺失元数据、正文漂移、失效范围和超过 180 天未复核的文档。
