@@ -3,31 +3,28 @@ local _, ns = ...
 -- ============================================================================
 -- GoblinFlip 套利引擎契约（纯函数，可供 Lua 5.1 单测直接调用）
 --
--- 输入 listing:
---   itemID, name, count, quality, buyoutPrice, unitBuyout,
---   vendorSellPrice, classID, subClassID
+-- 市场前提（WoW: Forever 1.60.1）：
+--   现代商品拍卖行不锁堆叠，买家可以从最低价层起买任意数量；
+--   纯一口价，无人使用竞标；低价层经常被压价，适合扫断层。
+--
 -- 输入 itemAgg:
---   minUnitBuyout, secondUnitBuyout, listingCount, totalQty, listings
+--   tiers[] = { price, qty } 升序整数单价层
+--   minUnit, medianUnit, listingCount, totalQty, vendorSellPrice, quality, name
 -- 输入 history:
 --   samples[], medianUnit, seenScans, lastScanAt
 -- 输入 settings:
---   capitalCopper, maxSingleRatio, minProfitCopper, minRoiPct,
---   minListings, ahCutRate
+--   capitalCopper, maxSingleRatio, maxSingleCopper/maxSingleBuy,
+--   minProfitCopper, ahCutRate
 --
 -- 成交分类:
---   VENDOR  卖店必赚：unitBuyout < vendorSellPrice，0% 抽成，整单净利 >= 100
---   SNIPE   低价抄底：保守参考价扣 5% 抽成后净利与 ROI 达标
+--   VENDOR [卖店]  低于卖店价的数量扫货，0% 抽成，受单笔上限截断
+--   GAP    [断层]  扫掉可负担的薄 tier1，按保守价重挂，扣 5% 抽成
+--   SNIPE  [抄底]  相对历史/中位参考价严重低估，扣 5% 抽成，净 ROI >= 30%
 -- 排序:
 --   1) VENDOR 按 netProfit 降序
---   2) SNIPE 且 fastMoving 按 netProfit 降序
---   3) 其余 SNIPE 按 netProfit 降序
+--   2) GAP 按 netProfit 降序
+--   3) SNIPE 按 netProfit 降序
 -- ============================================================================
-
-local FAST_CLASS = {
-    [0] = true, -- Consumable
-    [6] = true, -- Projectile
-    [7] = true, -- Trade Goods
-}
 
 local function Num(value, fallback)
     local n = tonumber(value)
@@ -41,27 +38,28 @@ function ns.BuildArbitrageSettings(db)
     db = db or ns.db or ns.DEFAULTS or {}
     local capital = math.max(1, math.floor(Num(db.capitalCopper, 300000)))
     local ratio = Num(db.maxSingleRatio, 0.30)
+    local maxSingle = math.floor(capital * ratio)
     return {
         capitalCopper = capital,
         maxSingleRatio = ratio,
-        maxSingleCopper = math.floor(capital * ratio),
+        maxSingleCopper = maxSingle,
+        maxSingleBuy = maxSingle,
         minProfitCopper = math.max(1, math.floor(Num(db.minProfitCopper, 1000))),
         minRoiPct = Num(db.minRoiPct, 20),
+        snipeMinRoiPct = 30,
+        gapMinMargin = 0.25,
         minListings = math.max(1, math.floor(Num(db.minListings, 3))),
         ahCutRate = Num(db.ahCutRate, 0.05),
         vendorMinProfit = 100,
+        snipeRefRatio = 0.65,
     }
-end
-
-function ns.IsFastMoving(classID)
-    local id = tonumber(classID)
-    return id ~= nil and FAST_CLASS[id] == true
 end
 
 function ns.PassesLiquidityGuard(itemAgg, history, settings)
     settings = settings or ns.BuildArbitrageSettings()
     local listingCount = Num(itemAgg and itemAgg.listingCount, 0)
-    if listingCount >= settings.minListings then
+    local totalQty = Num(itemAgg and itemAgg.totalQty, 0)
+    if listingCount >= settings.minListings or totalQty >= 3 or listingCount >= 2 then
         return true
     end
     local seen = Num(history and history.seenScans, 0)
@@ -71,132 +69,243 @@ end
 
 function ns.ResolveRefUnit(itemAgg, history, settings)
     settings = settings or ns.BuildArbitrageSettings()
-    local second = Num(itemAgg and itemAgg.secondUnitBuyout, 0)
-    local median = Num(history and history.medianUnit, 0)
-    local listingCount = Num(itemAgg and itemAgg.listingCount, 0)
+    local histMedian = Num(history and history.medianUnit, 0)
     local seen = Num(history and history.seenScans, 0)
-    local hasSecond = second > 0
-    local hasMedian = median > 0
-    if hasSecond and hasMedian then
-        return math.min(second, median)
+    if seen >= 2 and histMedian > 0 then
+        return histMedian
     end
-    if hasSecond and listingCount >= settings.minListings then
+    local scanMedian = Num(itemAgg and itemAgg.medianUnit, 0)
+    if scanMedian > 0 and ns.PassesLiquidityGuard(itemAgg, history, settings) then
+        return scanMedian
+    end
+    local second = Num(itemAgg and itemAgg.secondUnitBuyout, 0)
+    if second <= 0 and itemAgg and itemAgg.tiers and itemAgg.tiers[2] then
+        second = Num(itemAgg.tiers[2].price, 0)
+    end
+    if second > 0 then
         return second
-    end
-    if hasMedian and seen >= 2 then
-        return median
     end
     return nil
 end
 
-function ns.EvaluateVendorDeal(listing, settings)
+local function ItemName(itemAgg)
+    return (itemAgg and (itemAgg.name or itemAgg.itemName)) or ("物品" .. tostring(itemAgg and itemAgg.itemID or 0))
+end
+
+function ns.EvaluateVendorSweep(itemAgg, settings)
     settings = settings or ns.BuildArbitrageSettings()
-    if type(listing) ~= "table" then
+    if type(itemAgg) ~= "table" or type(itemAgg.tiers) ~= "table" then
         return nil
     end
-    local count = math.floor(Num(listing.count, 0))
-    local buyout = math.floor(Num(listing.buyoutPrice, 0))
-    local vendor = math.floor(Num(listing.vendorSellPrice, 0))
-    local unit = Num(listing.unitBuyout, 0)
-    if unit <= 0 and count > 0 then
-        unit = buyout / count
-    end
-    if vendor <= 0 or unit <= 0 or count <= 0 or buyout <= 0 then
+    local vendor = math.floor(Num(itemAgg.vendorSellPrice, 0))
+    if vendor <= 0 then
         return nil
     end
-    if unit >= vendor then
+    local maxBuy = settings.maxSingleBuy or settings.maxSingleCopper
+    local qty, cost = 0, 0
+    for i = 1, #itemAgg.tiers do
+        local tier = itemAgg.tiers[i]
+        local price = math.floor(Num(tier.price, 0))
+        local tierQty = math.floor(Num(tier.qty, 0))
+        if price <= 0 or tierQty <= 0 then
+            -- skip malformed tier
+        elseif price >= vendor then
+            break
+        else
+            local remain = maxBuy - cost
+            local affordable = math.floor(remain / price)
+            if affordable <= 0 then
+                break
+            end
+            local take = math.min(tierQty, affordable)
+            qty = qty + take
+            cost = cost + take * price
+        end
+    end
+    if qty <= 0 or cost <= 0 then
         return nil
     end
-    if buyout > settings.maxSingleCopper then
-        return nil
-    end
-    local netProfit = math.floor((vendor - unit) * count)
+    local netProfit = vendor * qty - cost
     if netProfit < (settings.vendorMinProfit or 100) then
         return nil
     end
+    local unit = math.floor(cost / qty)
     local roiPct = 0
-    if unit > 0 then
-        roiPct = ((vendor - unit) / unit) * 100
+    if cost > 0 then
+        roiPct = (netProfit / cost) * 100
     end
     return {
         kind = "VENDOR",
         tag = "[卖店]",
-        fastMoving = false,
-        itemID = listing.itemID,
-        name = listing.name or listing.itemName or ("物品" .. tostring(listing.itemID or 0)),
-        count = count,
-        quality = listing.quality or listing.itemQuality or 1,
-        buyoutPrice = buyout,
+        itemID = itemAgg.itemID,
+        name = ItemName(itemAgg),
+        count = qty,
+        buyQty = qty,
+        quality = itemAgg.quality or 1,
+        buyoutPrice = cost,
+        totalCost = cost,
         unitBuyout = unit,
         vendorSellPrice = vendor,
         refUnit = vendor,
+        sellPrice = vendor,
         netUnitProfit = vendor - unit,
         netProfit = netProfit,
         roiPct = roiPct,
-        listingCount = listing.listingCount,
-        classID = listing.classID,
+        listingCount = itemAgg.listingCount,
+        totalQty = itemAgg.totalQty,
+        classID = itemAgg.classID,
         ahCutRate = 0,
     }
 end
 
-function ns.EvaluateSnipeDeal(listing, itemAgg, history, settings)
+function ns.EvaluateGapDeal(itemAgg, history, settings)
     settings = settings or ns.BuildArbitrageSettings()
-    if type(listing) ~= "table" then
+    if type(itemAgg) ~= "table" or type(itemAgg.tiers) ~= "table" or #itemAgg.tiers < 2 then
         return nil
     end
-    local quality = Num(listing.quality, Num(listing.itemQuality, 0))
+    local quality = Num(itemAgg.quality, 1)
     if quality < 1 then
         return nil
     end
-    local count = math.floor(Num(listing.count, 0))
-    local buyout = math.floor(Num(listing.buyoutPrice, 0))
-    local unit = Num(listing.unitBuyout, 0)
-    if unit <= 0 and count > 0 then
-        unit = buyout / count
-    end
-    if count <= 0 or buyout <= 0 or unit <= 0 then
+    local totalQty = Num(itemAgg.totalQty, 0)
+    local listingCount = Num(itemAgg.listingCount, 0)
+    if totalQty < 3 and listingCount < 2 then
         return nil
     end
-    if buyout > settings.maxSingleCopper then
+    local tier1 = itemAgg.tiers[1]
+    local tier2 = itemAgg.tiers[2]
+    local t1Price = math.floor(Num(tier1.price, 0))
+    local t1Qty = math.floor(Num(tier1.qty, 0))
+    local t2Price = math.floor(Num(tier2.price, 0))
+    if t1Price <= 0 or t1Qty <= 0 or t2Price <= 0 then
         return nil
     end
-    if not ns.PassesLiquidityGuard(itemAgg, history, settings) then
+    local maxBuy = settings.maxSingleBuy or settings.maxSingleCopper
+    local tier1Cost = t1Price * t1Qty
+    if tier1Cost > maxBuy then
+        return nil
+    end
+    local rawSell = t2Price
+    local median = Num(itemAgg.medianUnit, 0)
+    if median <= 0 then
+        median = Num(history and history.medianUnit, 0)
+    end
+    if median > 0 then
+        rawSell = math.min(rawSell, math.floor(median * 1.35))
+    end
+    local sellPrice = math.max(1, rawSell - 1)
+    local cut = settings.ahCutRate or 0.05
+    local netPerUnit = math.floor(sellPrice * (1 - cut)) - t1Price
+    local netProfit = netPerUnit * t1Qty
+    local margin = 0
+    if t1Price > 0 then
+        margin = netPerUnit / t1Price
+    end
+    if margin < (settings.gapMinMargin or 0.25) or netProfit < settings.minProfitCopper then
+        return nil
+    end
+    return {
+        kind = "GAP",
+        tag = "[断层]",
+        itemID = itemAgg.itemID,
+        name = ItemName(itemAgg),
+        count = t1Qty,
+        buyQty = t1Qty,
+        quality = quality,
+        buyoutPrice = tier1Cost,
+        totalCost = tier1Cost,
+        unitBuyout = t1Price,
+        nextWallPrice = t2Price,
+        rawSell = rawSell,
+        sellPrice = sellPrice,
+        refUnit = sellPrice,
+        medianUnit = median,
+        netUnitProfit = netPerUnit,
+        netProfit = netProfit,
+        margin = margin,
+        roiPct = margin * 100,
+        listingCount = listingCount,
+        totalQty = totalQty,
+        classID = itemAgg.classID,
+        ahCutRate = cut,
+    }
+end
+
+function ns.EvaluateSnipeDeal(itemAgg, history, settings)
+    settings = settings or ns.BuildArbitrageSettings()
+    if type(itemAgg) ~= "table" then
+        return nil
+    end
+    local quality = Num(itemAgg.quality, 0)
+    if quality < 1 then
+        return nil
+    end
+    local unit = math.floor(Num(itemAgg.minUnit, Num(itemAgg.minUnitBuyout, 0)))
+    if unit <= 0 and itemAgg.tiers and itemAgg.tiers[1] then
+        unit = math.floor(Num(itemAgg.tiers[1].price, 0))
+    end
+    if unit <= 0 then
+        return nil
+    end
+    local maxBuy = settings.maxSingleBuy or settings.maxSingleCopper
+    if unit > maxBuy then
         return nil
     end
     local refUnit = ns.ResolveRefUnit(itemAgg, history, settings)
     if not refUnit or refUnit <= 0 then
         return nil
     end
-    local taxed = math.floor(refUnit * (1 - settings.ahCutRate))
-    local netUnitProfit = taxed - unit
-    local netProfit = math.floor(netUnitProfit * count)
-    local roiPct = (netUnitProfit / unit) * 100
-    if netProfit < settings.minProfitCopper or roiPct < settings.minRoiPct then
+    if unit > math.floor(refUnit * (settings.snipeRefRatio or 0.65)) then
         return nil
     end
-    local classID = listing.classID or (itemAgg and itemAgg.classID)
-    local fast = ns.IsFastMoving(classID)
+    local cut = settings.ahCutRate or 0.05
+    local taxed = math.floor(refUnit * (1 - cut))
+    local netUnitProfit = taxed - unit
+    local roiPct = (netUnitProfit / unit) * 100
+    if roiPct < (settings.snipeMinRoiPct or 30) then
+        return nil
+    end
+    local avail = 1
+    if itemAgg.tiers and itemAgg.tiers[1] then
+        avail = math.max(1, math.floor(Num(itemAgg.tiers[1].qty, 1)))
+    end
+    local buyQty = math.min(avail, math.floor(maxBuy / unit))
+    if buyQty <= 0 then
+        return nil
+    end
+    -- 单件装备/配方/背包优先按 1 件展示；严重低估的商品可买到单笔上限。
+    if avail <= 1 then
+        buyQty = 1
+    end
+    local totalCost = buyQty * unit
+    local netProfit = netUnitProfit * buyQty
+    if netProfit < settings.minProfitCopper or totalCost > maxBuy then
+        return nil
+    end
     return {
         kind = "SNIPE",
-        tag = fast and "[快销]" or "[抄底]",
-        fastMoving = fast,
-        itemID = listing.itemID,
-        name = listing.name or listing.itemName or ("物品" .. tostring(listing.itemID or 0)),
-        count = count,
+        tag = "[抄底]",
+        itemID = itemAgg.itemID,
+        name = ItemName(itemAgg),
+        count = buyQty,
+        buyQty = buyQty,
         quality = quality,
-        buyoutPrice = buyout,
+        buyoutPrice = totalCost,
+        totalCost = totalCost,
         unitBuyout = unit,
-        vendorSellPrice = listing.vendorSellPrice,
+        vendorSellPrice = itemAgg.vendorSellPrice,
         refUnit = refUnit,
+        sellPrice = refUnit,
         taxedUnit = taxed,
         netUnitProfit = netUnitProfit,
         netProfit = netProfit,
         roiPct = roiPct,
-        listingCount = itemAgg and itemAgg.listingCount or listing.listingCount,
-        classID = classID,
-        ahCutRate = settings.ahCutRate,
-        secondUnitBuyout = itemAgg and itemAgg.secondUnitBuyout,
-        medianUnit = history and history.medianUnit,
+        margin = netUnitProfit / unit,
+        listingCount = itemAgg.listingCount,
+        totalQty = itemAgg.totalQty,
+        classID = itemAgg.classID,
+        ahCutRate = cut,
+        medianUnit = history and history.medianUnit or itemAgg.medianUnit,
     }
 end
 
@@ -204,7 +313,7 @@ local function DealSortKey(deal)
     if deal.kind == "VENDOR" then
         return 1
     end
-    if deal.fastMoving then
+    if deal.kind == "GAP" then
         return 2
     end
     return 3
@@ -228,24 +337,22 @@ end
 function ns.EvaluateItemDeals(itemAgg, history, settings)
     settings = settings or ns.BuildArbitrageSettings()
     local deals = {}
-    if type(itemAgg) ~= "table" or type(itemAgg.listings) ~= "table" then
+    if type(itemAgg) ~= "table" then
         return deals
     end
-    for i = 1, #itemAgg.listings do
-        local listing = itemAgg.listings[i]
-        listing.listingCount = itemAgg.listingCount
-        listing.classID = listing.classID or itemAgg.classID
-        listing.name = listing.name or itemAgg.name
-        local vendorDeal = ns.EvaluateVendorDeal(listing, settings)
-        if vendorDeal then
-            vendorDeal.listingCount = itemAgg.listingCount
-            deals[#deals + 1] = vendorDeal
-        else
-            local snipeDeal = ns.EvaluateSnipeDeal(listing, itemAgg, history, settings)
-            if snipeDeal then
-                deals[#deals + 1] = snipeDeal
-            end
-        end
+    local vendorDeal = ns.EvaluateVendorSweep(itemAgg, settings)
+    if vendorDeal then
+        deals[#deals + 1] = vendorDeal
+        return deals
+    end
+    local gapDeal = ns.EvaluateGapDeal(itemAgg, history, settings)
+    if gapDeal then
+        deals[#deals + 1] = gapDeal
+        return deals
+    end
+    local snipeDeal = ns.EvaluateSnipeDeal(itemAgg, history, settings)
+    if snipeDeal then
+        deals[#deals + 1] = snipeDeal
     end
     return deals
 end
@@ -258,6 +365,7 @@ function ns.EvaluateScan(aggregates, priceHistory, settings)
         return deals
     end
     for itemID, itemAgg in pairs(aggregates) do
+        itemAgg.itemID = itemAgg.itemID or itemID
         local history = priceHistory[itemID] or priceHistory[tostring(itemID)]
         local itemDeals = ns.EvaluateItemDeals(itemAgg, history, settings)
         for i = 1, #itemDeals do

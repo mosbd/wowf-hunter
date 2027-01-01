@@ -82,7 +82,7 @@ C_AuctionHouse = {
             return nil
         end
         return row.name, row.texture, row.count, row.quality, true, 1, nil,
-            0, 0, row.buyout, 0, nil, nil, nil, nil, row.saleStatus or 0, row.itemID, true
+            row.minBid or 0, 0, row.buyout, 0, nil, nil, nil, nil, row.saleStatus or 0, row.itemID, true
     end,
 }
 
@@ -122,296 +122,314 @@ def _settings(lua):
     return lua.globals().ns.BuildArbitrageSettings(lua.globals().ns.db)
 
 
+def _tiers(lua, pairs):
+    return lua.table_from([lua.table_from({"price": price, "qty": qty}) for price, qty in pairs])
+
+
+def _agg(lua, **kwargs):
+    tiers = kwargs.pop("tiers")
+    payload = {
+        "itemID": kwargs.get("itemID", 1),
+        "name": kwargs.get("name", "测试物品"),
+        "quality": kwargs.get("quality", 1),
+        "vendorSellPrice": kwargs.get("vendorSellPrice", 0),
+        "listingCount": kwargs.get("listingCount", len(tiers)),
+        "totalQty": kwargs.get("totalQty", sum(qty for _, qty in tiers)),
+        "classID": kwargs.get("classID", 7),
+        "minUnit": tiers[0][0],
+        "minUnitBuyout": tiers[0][0],
+        "secondUnitBuyout": tiers[1][0] if len(tiers) > 1 else None,
+        "medianUnit": kwargs.get("medianUnit", tiers[0][0]),
+        "tiers": _tiers(lua, tiers),
+    }
+    return lua.table_from(payload)
+
+
+class GoblinFlipScannerPricingTests(unittest.TestCase):
+    def test_gold_ore_total_buyout_divides_to_unit_price(self):
+        lua, ns = _load_goblin()
+        lua.execute(
+            """
+            register_item(2772, "金矿石", 1, 250, 7, 7)
+            replicate_items = {
+                { name = "金矿石", count = 3, quality = 1, buyout = 2697, itemID = 2772 },
+            }
+            """
+        )
+        listing = ns.ReadReplicateItem(0)
+        self.assertIsNotNone(listing)
+        self.assertEqual(int(listing.buyoutPrice), 2697)
+        self.assertEqual(int(listing.count), 3)
+        self.assertEqual(int(listing.unitBuyout), 899)
+
+    def test_bid_only_entries_are_skipped(self):
+        lua, ns = _load_goblin()
+        lua.execute(
+            """
+            register_item(2772, "金矿石", 1, 250, 7, 7)
+            replicate_items = {
+                { name = "金矿石", count = 3, quality = 1, buyout = 0, minBid = 1800, itemID = 2772 },
+                { name = "金矿石", count = 3, quality = 1, buyout = 2697, minBid = 1800, itemID = 2772 },
+            }
+            """
+        )
+        self.assertIsNone(ns.ReadReplicateItem(0))
+        listing = ns.ReadReplicateItem(1)
+        self.assertIsNotNone(listing)
+        self.assertEqual(int(listing.unitBuyout), 899)
+
+    def test_price_tiers_are_aggregated_by_integer_unit(self):
+        lua, ns = _load_goblin()
+        lua.execute(
+            """
+            register_item(2772, "金矿石", 1, 50, 7, 7)
+            replicate_items = {
+                { name = "金矿石", count = 3, quality = 1, buyout = 2697, itemID = 2772 },
+                { name = "金矿石", count = 2, quality = 1, buyout = 1798, itemID = 2772 },
+                { name = "金矿石", count = 5, quality = 1, buyout = 6000, itemID = 2772 },
+            }
+            """
+        )
+        ns.BeginAggregation()
+        for i in range(3):
+            listing = ns.ReadReplicateItem(i)
+            self.assertIsNotNone(listing)
+            ns.IngestListing(listing)
+        bucket = ns.FinalizeAggregates()[2772]
+        self.assertEqual(int(bucket.listingCount), 3)
+        self.assertEqual(int(bucket.totalQty), 10)
+        self.assertEqual(int(bucket.minUnit), 899)
+        self.assertEqual(int(bucket.tiers[1].price), 899)
+        self.assertEqual(int(bucket.tiers[1].qty), 5)
+        self.assertEqual(int(bucket.tiers[2].price), 1200)
+        self.assertEqual(int(bucket.tiers[2].qty), 5)
+        self.assertGreater(int(bucket.medianUnit), 0)
+
+
 class GoblinFlipVendorTests(unittest.TestCase):
-    def test_vendor_flip_ignores_ah_cut_and_requires_one_silver_profit(self):
+    def test_vendor_sweep_caps_unstacked_qty_to_max_single_buy(self):
         lua, ns = _load_goblin()
         settings = _settings(lua)
-        listing = lua.table_from(
-            {
-                "itemID": 2589,
-                "name": "亚麻布",
-                "count": 10,
-                "quality": 1,
-                "buyoutPrice": 400,
-                "unitBuyout": 40,
-                "vendorSellPrice": 50,
-            }
+        self.assertEqual(int(settings.maxSingleBuy), 90000)
+        item_agg = _agg(
+            lua,
+            itemID=2589,
+            name="亚麻布",
+            vendorSellPrice=50,
+            listingCount=1,
+            totalQty=10000,
+            quality=1,
+            tiers=[(40, 10000)],
         )
-        deal = ns.EvaluateVendorDeal(listing, settings)
+        deal = ns.EvaluateVendorSweep(item_agg, settings)
         self.assertIsNotNone(deal)
         self.assertEqual(deal.kind, "VENDOR")
-        self.assertEqual(int(deal.netProfit), 100)
+        self.assertEqual(int(deal.buyQty), 2250)
+        self.assertEqual(int(deal.totalCost), 90000)
+        self.assertEqual(int(deal.netProfit), 50 * 2250 - 90000)
         self.assertEqual(int(deal.ahCutRate), 0)
 
-        noise = lua.table_from(
-            {
-                "itemID": 2589,
-                "name": "亚麻布",
-                "count": 1,
-                "quality": 1,
-                "buyoutPrice": 49,
-                "unitBuyout": 49,
-                "vendorSellPrice": 50,
-            }
+    def test_vendor_sweep_walks_below_vendor_tiers(self):
+        lua, ns = _load_goblin()
+        settings = _settings(lua)
+        item_agg = _agg(
+            lua,
+            vendorSellPrice=100,
+            listingCount=3,
+            totalQty=18,
+            tiers=[(40, 10), (80, 5), (120, 3)],
         )
-        self.assertIsNone(ns.EvaluateVendorDeal(noise, settings))
+        deal = ns.EvaluateVendorSweep(item_agg, settings)
+        self.assertIsNotNone(deal)
+        self.assertEqual(int(deal.buyQty), 15)
+        self.assertEqual(int(deal.totalCost), 10 * 40 + 5 * 80)
+        self.assertEqual(int(deal.netProfit), 100 * 15 - 800)
 
-        equal = lua.table_from(
-            {
-                "itemID": 2589,
-                "count": 10,
-                "buyoutPrice": 500,
-                "unitBuyout": 50,
-                "vendorSellPrice": 50,
-            }
+    def test_vendor_requires_one_silver_profit(self):
+        lua, ns = _load_goblin()
+        settings = _settings(lua)
+        item_agg = _agg(lua, vendorSellPrice=50, listingCount=1, totalQty=1, tiers=[(49, 1)])
+        self.assertIsNone(ns.EvaluateVendorSweep(item_agg, settings))
+
+
+class GoblinFlipGapTests(unittest.TestCase):
+    def test_thin_wall_triggers_on_affordable_tier1_and_25pct_jump(self):
+        lua, ns = _load_goblin()
+        settings = _settings(lua)
+        item_agg = _agg(
+            lua,
+            itemID=2772,
+            name="金矿石",
+            listingCount=3,
+            totalQty=12,
+            medianUnit=1800,
+            tiers=[(1000, 8), (1800, 4)],
         )
-        self.assertIsNone(ns.EvaluateVendorDeal(equal, settings))
+        deal = ns.EvaluateGapDeal(item_agg, None, settings)
+        self.assertIsNotNone(deal)
+        self.assertEqual(deal.kind, "GAP")
+        self.assertEqual(int(deal.buyQty), 8)
+        self.assertEqual(int(deal.totalCost), 8000)
+        self.assertEqual(int(deal.nextWallPrice), 1800)
+        raw_sell = min(1800, int(1800 * 1.35))
+        sell_price = max(1, raw_sell - 1)
+        net_per = int(sell_price * 0.95) - 1000
+        self.assertEqual(int(deal.sellPrice), sell_price)
+        self.assertEqual(int(deal.netProfit), net_per * 8)
+        self.assertGreaterEqual(float(deal.margin), 0.25)
+
+    def test_thick_tier1_over_max_single_buy_is_rejected(self):
+        lua, ns = _load_goblin()
+        settings = _settings(lua)
+        item_agg = _agg(
+            lua,
+            listingCount=4,
+            totalQty=200,
+            medianUnit=2000,
+            tiers=[(1000, 100), (2000, 100)],
+        )
+        self.assertGreater(1000 * 100, 90000)
+        self.assertIsNone(ns.EvaluateGapDeal(item_agg, None, settings))
+
+    def test_absurd_tier2_outlier_is_capped_by_median(self):
+        lua, ns = _load_goblin()
+        settings = _settings(lua)
+        item_agg = _agg(
+            lua,
+            listingCount=3,
+            totalQty=11,
+            medianUnit=1000,
+            tiers=[(1000, 10), (50000, 1)],
+        )
+        deal = ns.EvaluateGapDeal(item_agg, None, settings)
+        capped_raw = min(50000, int(1000 * 1.35))
+        self.assertEqual(capped_raw, 1350)
+        if deal is not None:
+            self.assertLessEqual(int(deal.rawSell), 1350)
+            self.assertLess(int(deal.sellPrice), 50000)
+            self.assertEqual(int(deal.nextWallPrice), 50000)
+        else:
+            # Cap pulls the target sell back toward median; 25% margin may fail.
+            sell_price = max(1, capped_raw - 1)
+            net_per = int(sell_price * 0.95) - 1000
+            self.assertLess(net_per / 1000, 0.25)
+
+    def test_one_off_dead_junk_is_excluded(self):
+        lua, ns = _load_goblin()
+        settings = _settings(lua)
+        item_agg = _agg(
+            lua,
+            listingCount=1,
+            totalQty=1,
+            medianUnit=5000,
+            tiers=[(1000, 1), (5000, 1)],
+        )
+        # listingCount 1 and totalQty 2 after two tiers? keep totalQty 2 / listingCount 1
+        item_agg.totalQty = 2
+        item_agg.listingCount = 1
+        self.assertIsNone(ns.EvaluateGapDeal(item_agg, None, settings))
 
 
 class GoblinFlipSnipeTests(unittest.TestCase):
-    def test_snipe_uses_min_of_second_and_median_and_nine_gold_cap(self):
+    def test_deep_mispricing_requires_65pct_ref_and_30pct_roi(self):
         lua, ns = _load_goblin()
         settings = _settings(lua)
-        self.assertEqual(int(settings.maxSingleCopper), 90000)
-
-        listing = lua.table_from(
-            {
-                "itemID": 4306,
-                "name": "丝绸",
-                "count": 1,
-                "quality": 1,
-                "buyoutPrice": 2000,
-                "unitBuyout": 2000,
-                "classID": 7,
-            }
+        item_agg = _agg(
+            lua,
+            itemID=4306,
+            name="图样",
+            quality=2,
+            listingCount=1,
+            totalQty=1,
+            medianUnit=10000,
+            classID=9,
+            tiers=[(4000, 1)],
         )
-        item_agg = lua.table_from(
-            {
-                "listingCount": 4,
-                "secondUnitBuyout": 4000,
-                "minUnitBuyout": 2000,
-                "classID": 7,
-            }
-        )
-        history = lua.table_from({"seenScans": 3, "medianUnit": 5000})
-        deal = ns.EvaluateSnipeDeal(listing, item_agg, history, settings)
+        history = lua.table_from({"seenScans": 3, "medianUnit": 10000})
+        deal = ns.EvaluateSnipeDeal(item_agg, history, settings)
         self.assertIsNotNone(deal)
         self.assertEqual(deal.kind, "SNIPE")
-        self.assertEqual(int(deal.refUnit), 4000)
-        self.assertEqual(int(deal.netUnitProfit), 1800)
-        self.assertEqual(int(deal.netProfit), 1800)
-        self.assertGreaterEqual(float(deal.roiPct), 20)
-        self.assertTrue(deal.fastMoving)
+        self.assertEqual(int(deal.refUnit), 10000)
+        self.assertLessEqual(int(deal.unitBuyout), int(10000 * 0.65))
+        self.assertGreaterEqual(float(deal.roiPct), 30)
+        self.assertEqual(int(deal.buyQty), 1)
 
-        over_cap = lua.table_from(
-            {
-                "itemID": 4306,
-                "count": 1,
-                "quality": 1,
-                "buyoutPrice": 90001,
-                "unitBuyout": 90001,
-                "classID": 7,
-            }
+        expensive = _agg(
+            lua,
+            quality=2,
+            listingCount=1,
+            totalQty=1,
+            medianUnit=10000,
+            tiers=[(90001, 1)],
         )
-        self.assertIsNone(ns.EvaluateSnipeDeal(over_cap, item_agg, history, settings))
-
-        at_cap = lua.table_from(
-            {
-                "itemID": 4306,
-                "count": 1,
-                "quality": 1,
-                "buyoutPrice": 90000,
-                "unitBuyout": 2000,
-                "classID": 7,
-            }
-        )
-        # buyout equals the 9g cap, unit price still cheap enough versus ref 4000
-        capped = ns.EvaluateSnipeDeal(at_cap, item_agg, history, settings)
-        self.assertIsNotNone(capped)
+        self.assertIsNone(ns.EvaluateSnipeDeal(expensive, history, settings))
 
     def test_gray_junk_is_skipped_unless_vendor_flip(self):
         lua, ns = _load_goblin()
         settings = _settings(lua)
-        listing = lua.table_from(
-            {
-                "itemID": 1,
-                "count": 1,
-                "quality": 0,
-                "buyoutPrice": 100,
-                "unitBuyout": 100,
-                "classID": 7,
-            }
+        item_agg = _agg(
+            lua,
+            quality=0,
+            listingCount=5,
+            totalQty=5,
+            medianUnit=400,
+            tiers=[(100, 5)],
         )
-        item_agg = lua.table_from({"listingCount": 5, "secondUnitBuyout": 400, "classID": 7})
-        self.assertIsNone(ns.EvaluateSnipeDeal(listing, item_agg, None, settings))
-
-
-class GoblinFlipAntiBaitTests(unittest.TestCase):
-    def test_rejects_thin_market_without_history(self):
-        lua, ns = _load_goblin()
-        settings = _settings(lua)
-        listing = lua.table_from(
-            {
-                "itemID": 929,
-                "count": 1,
-                "quality": 1,
-                "buyoutPrice": 1000,
-                "unitBuyout": 1000,
-                "classID": 0,
-            }
-        )
-        thin = lua.table_from({"listingCount": 1, "secondUnitBuyout": 0, "classID": 0})
-        self.assertFalse(ns.PassesLiquidityGuard(thin, None, settings))
-        self.assertIsNone(ns.EvaluateSnipeDeal(listing, thin, None, settings))
-
-        two = lua.table_from({"listingCount": 2, "secondUnitBuyout": 5000, "classID": 0})
-        self.assertFalse(ns.PassesLiquidityGuard(two, None, settings))
-        self.assertIsNone(ns.EvaluateSnipeDeal(listing, two, None, settings))
-
-    def test_history_can_unlock_thin_market(self):
-        lua, ns = _load_goblin()
-        settings = _settings(lua)
-        listing = lua.table_from(
-            {
-                "itemID": 929,
-                "count": 1,
-                "quality": 2,
-                "buyoutPrice": 1000,
-                "unitBuyout": 1000,
-                "classID": 0,
-            }
-        )
-        thin = lua.table_from({"listingCount": 1, "classID": 0})
-        history = lua.table_from({"seenScans": 2, "medianUnit": 4000})
-        self.assertTrue(ns.PassesLiquidityGuard(thin, history, settings))
-        deal = ns.EvaluateSnipeDeal(listing, thin, history, settings)
-        self.assertIsNotNone(deal)
-        self.assertEqual(int(deal.refUnit), 4000)
+        history = lua.table_from({"seenScans": 3, "medianUnit": 400})
+        self.assertIsNone(ns.EvaluateSnipeDeal(item_agg, history, settings))
+        self.assertIsNone(ns.EvaluateGapDeal(item_agg, history, settings))
 
 
 class GoblinFlipSortTests(unittest.TestCase):
-    def test_vendor_then_fast_snipe_then_regular_snipe(self):
+    def test_vendor_then_gap_then_snipe(self):
         lua, ns = _load_goblin()
         settings = _settings(lua)
         aggregates = lua.table_from(
             {
-                101: lua.table_from(
-                    {
-                        "itemID": 101,
-                        "name": "治疗药水",
-                        "listingCount": 4,
-                        "secondUnitBuyout": 5000,
-                        "classID": 0,
-                        "listings": lua.table_from(
-                            [
-                                lua.table_from(
-                                    {
-                                        "itemID": 101,
-                                        "name": "治疗药水",
-                                        "count": 1,
-                                        "quality": 1,
-                                        "buyoutPrice": 2000,
-                                        "unitBuyout": 2000,
-                                        "vendorSellPrice": 10,
-                                        "classID": 0,
-                                    }
-                                )
-                            ]
-                        ),
-                    }
+                101: _agg(
+                    lua,
+                    itemID=101,
+                    name="破布",
+                    quality=0,
+                    vendorSellPrice=80,
+                    listingCount=1,
+                    totalQty=10,
+                    tiers=[(20, 10)],
                 ),
-                102: lua.table_from(
-                    {
-                        "itemID": 102,
-                        "name": "铜矿石",
-                        "listingCount": 4,
-                        "secondUnitBuyout": 8000,
-                        "classID": 7,
-                        "listings": lua.table_from(
-                            [
-                                lua.table_from(
-                                    {
-                                        "itemID": 102,
-                                        "name": "铜矿石",
-                                        "count": 1,
-                                        "quality": 1,
-                                        "buyoutPrice": 1000,
-                                        "unitBuyout": 1000,
-                                        "vendorSellPrice": 10,
-                                        "classID": 7,
-                                    }
-                                )
-                            ]
-                        ),
-                    }
+                102: _agg(
+                    lua,
+                    itemID=102,
+                    name="金矿石",
+                    listingCount=3,
+                    totalQty=12,
+                    medianUnit=1800,
+                    tiers=[(1000, 8), (1800, 4)],
                 ),
-                103: lua.table_from(
-                    {
-                        "itemID": 103,
-                        "name": "破布",
-                        "listingCount": 3,
-                        "vendorSellPrice": 80,
-                        "listings": lua.table_from(
-                            [
-                                lua.table_from(
-                                    {
-                                        "itemID": 103,
-                                        "name": "破布",
-                                        "count": 10,
-                                        "quality": 0,
-                                        "buyoutPrice": 200,
-                                        "unitBuyout": 20,
-                                        "vendorSellPrice": 80,
-                                        "classID": 15,
-                                    }
-                                )
-                            ]
-                        ),
-                    }
-                ),
-                104: lua.table_from(
-                    {
-                        "itemID": 104,
-                        "name": "优质治疗药水",
-                        "listingCount": 5,
-                        "secondUnitBuyout": 9000,
-                        "classID": 0,
-                        "listings": lua.table_from(
-                            [
-                                lua.table_from(
-                                    {
-                                        "itemID": 104,
-                                        "name": "优质治疗药水",
-                                        "count": 1,
-                                        "quality": 1,
-                                        "buyoutPrice": 1500,
-                                        "unitBuyout": 1500,
-                                        "vendorSellPrice": 10,
-                                        "classID": 0,
-                                    }
-                                )
-                            ]
-                        ),
-                    }
+                103: _agg(
+                    lua,
+                    itemID=103,
+                    name="设计图",
+                    quality=3,
+                    listingCount=1,
+                    totalQty=1,
+                    medianUnit=10000,
+                    classID=9,
+                    tiers=[(3000, 1)],
                 ),
             }
         )
-        deals = ns.EvaluateScan(aggregates, lua.table_from({}), settings)
-        kinds = [(deals[i].kind, bool(deals[i].fastMoving), int(deals[i].itemID), int(deals[i].netProfit)) for i in range(1, len(deals) + 1)]
+        history = lua.table_from({103: lua.table_from({"seenScans": 3, "medianUnit": 10000})})
+        deals = ns.EvaluateScan(aggregates, history, settings)
+        kinds = [deals[i].kind for i in range(1, len(deals) + 1)]
         self.assertGreaterEqual(len(kinds), 3)
-        self.assertEqual(kinds[0][0], "VENDOR")
-        fast_idx = next(i for i, row in enumerate(kinds) if row[0] == "SNIPE" and row[1])
-        slow_idx = next((i for i, row in enumerate(kinds) if row[0] == "SNIPE" and not row[1]), None)
-        self.assertTrue(all(row[0] == "VENDOR" for row in kinds[:fast_idx]))
-        if slow_idx is not None:
-            self.assertLess(fast_idx, slow_idx)
-        vendor_profits = [row[3] for row in kinds if row[0] == "VENDOR"]
-        self.assertEqual(vendor_profits, sorted(vendor_profits, reverse=True))
-        fast_profits = [row[3] for row in kinds if row[0] == "SNIPE" and row[1]]
-        self.assertEqual(fast_profits, sorted(fast_profits, reverse=True))
+        self.assertEqual(kinds[0], "VENDOR")
+        self.assertIn("GAP", kinds)
+        self.assertIn("SNIPE", kinds)
+        self.assertLess(kinds.index("VENDOR"), kinds.index("GAP"))
+        self.assertLess(kinds.index("GAP"), kinds.index("SNIPE"))
 
 
-class GoblinFlipScannerTests(unittest.TestCase):
+class GoblinFlipHistoryTests(unittest.TestCase):
     def test_chunked_replicate_aggregation_and_rolling_median(self):
         lua, ns = _load_goblin()
         lua.execute(
@@ -423,7 +441,7 @@ class GoblinFlipScannerTests(unittest.TestCase):
                 { name = "亚麻布", count = 10, quality = 1, buyout = 800, itemID = 2589 },
                 { name = "亚麻布", count = 20, quality = 1, buyout = 2000, itemID = 2589 },
                 { name = "丝绸", count = 1, quality = 1, buyout = 900, itemID = 4306 },
-                { name = "丝绸", count = 1, quality = 1, buyout = 0, itemID = 4306 },
+                { name = "丝绸", count = 1, quality = 1, buyout = 0, minBid = 100, itemID = 4306 },
                 { name = "已售", count = 1, quality = 1, buyout = 100, itemID = 4306, saleStatus = 1 },
             }
             """
@@ -443,6 +461,7 @@ class GoblinFlipScannerTests(unittest.TestCase):
         linen = aggregates[2589]
         self.assertEqual(int(linen.listingCount), 3)
         self.assertEqual(int(linen.totalQty), 40)
+        self.assertEqual(int(linen.minUnit), 40)
         self.assertEqual(int(linen.minUnitBuyout), 40)
         self.assertEqual(int(linen.secondUnitBuyout), 80)
         silk = aggregates[4306]
@@ -461,7 +480,7 @@ class GoblinFlipScannerTests(unittest.TestCase):
             ns.db.priceHistory[2589].seenScans = 3
             """
         )
-        # next scan min unit 60 -> samples 40,50,70,60 median floor((50+60)/2)=55
+        linen.minUnit = 60
         linen.minUnitBuyout = 60
         ns.UpdatePriceHistory(db, aggregates, 2000)
         hist = db.priceHistory[2589]
@@ -477,6 +496,7 @@ class GoblinFlipScannerTests(unittest.TestCase):
             ns.db.priceHistory[2589].seenScans = 14
             """
         )
+        linen.minUnit = 999
         linen.minUnitBuyout = 999
         ns.UpdatePriceHistory(db, aggregates, 3000)
         hist = db.priceHistory[2589]
@@ -500,7 +520,7 @@ class GoblinFlipScannerTests(unittest.TestCase):
         lua.execute("flush_timers(20)")
         aggregates = ns.lastAggregates
         self.assertEqual(int(aggregates[2589].listingCount), 5)
-        self.assertEqual(int(aggregates[2589].minUnitBuyout), 10)
+        self.assertEqual(int(aggregates[2589].minUnit), 10)
         self.assertEqual(int(aggregates[2589].secondUnitBuyout), 20)
         self.assertGreaterEqual(int(ns.db.priceHistory[2589].seenScans), 1)
 

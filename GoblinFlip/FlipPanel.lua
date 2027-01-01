@@ -53,7 +53,7 @@ local function VisibleDeals()
     local out = {}
     for i = 1, #src do
         local deal = src[i]
-        local key = tostring(deal.itemID) .. ":" .. tostring(deal.buyoutPrice) .. ":" .. tostring(deal.count)
+        local key = DealKey(deal)
         if not dismissed[key] then
             if filterKind == "ALL" or deal.kind == filterKind then
                 out[#out + 1] = deal
@@ -64,7 +64,39 @@ local function VisibleDeals()
 end
 
 local function DealKey(deal)
-    return tostring(deal.itemID) .. ":" .. tostring(deal.buyoutPrice) .. ":" .. tostring(deal.count)
+    return tostring(deal.kind or "")
+        .. ":"
+        .. tostring(deal.itemID)
+        .. ":"
+        .. tostring(deal.totalCost or deal.buyoutPrice)
+        .. ":"
+        .. tostring(deal.buyQty or deal.count)
+end
+
+local function FormatDealAction(deal)
+    local qty = deal.buyQty or deal.count or 1
+    local cost = deal.totalCost or deal.buyoutPrice or 0
+    if deal.kind == "VENDOR" then
+        return "买" .. tostring(qty) .. "个(共" .. ns.FormatMoney(cost) .. ") -> 卖店净赚" .. ns.FormatMoney(deal.netProfit)
+    end
+    if deal.kind == "GAP" then
+        return "扫"
+            .. tostring(qty)
+            .. "个(共"
+            .. ns.FormatMoney(cost)
+            .. ") -> 墙"
+            .. ns.FormatMoney(deal.nextWallPrice or 0)
+            .. " 净赚"
+            .. ns.FormatMoney(deal.netProfit)
+    end
+    return "买"
+        .. tostring(qty)
+        .. "个(共"
+        .. ns.FormatMoney(cost)
+        .. ") -> 估"
+        .. ns.FormatMoney(deal.refUnit or deal.sellPrice or 0)
+        .. " 净赚"
+        .. ns.FormatMoney(deal.netProfit)
 end
 
 local function SearchAuctionItem(itemID, itemName)
@@ -113,10 +145,16 @@ local function ShowDealTooltip(row, deal)
         tip:SetText(deal.name)
     end
     tip:AddLine(" ")
+    tip:AddLine("买入数量  " .. tostring(deal.buyQty or deal.count or 1), 1, 0.92, 0.7)
     tip:AddLine("买入单价  " .. ns.FormatMoney(deal.unitBuyout), 1, 0.92, 0.7)
+    tip:AddLine("总成本  " .. ns.FormatMoney(deal.totalCost or deal.buyoutPrice), 1, 0.92, 0.7)
     if deal.kind == "VENDOR" then
         tip:AddLine("卖店价  " .. ns.FormatMoney(deal.vendorSellPrice or deal.refUnit), 0.4, 1, 0.5)
         tip:AddLine("扣0%抽成后净利  " .. ns.FormatMoney(deal.netProfit), 0.4, 1, 0.5)
+    elseif deal.kind == "GAP" then
+        tip:AddLine("下一堵价格墙  " .. ns.FormatMoney(deal.nextWallPrice or 0), 1, 0.82, 0.25)
+        tip:AddLine("保守卖价  " .. ns.FormatMoney(deal.sellPrice or deal.refUnit), 0.55, 0.8, 1)
+        tip:AddLine("扣5%抽成后净利  " .. ns.FormatMoney(deal.netProfit), 0.55, 0.8, 1)
     else
         tip:AddLine("保守参考价  " .. ns.FormatMoney(deal.refUnit), 0.55, 0.8, 1)
         tip:AddLine("扣5%抽成后净利  " .. ns.FormatMoney(deal.netProfit), 0.55, 0.8, 1)
@@ -191,24 +229,13 @@ local function RefreshRows()
             row:Show()
             row.deal = deal
             local tagColor = "|cff55dd77"
-            if deal.kind == "SNIPE" and deal.fastMoving then
+            if deal.kind == "GAP" then
                 tagColor = "|cffffd100"
             elseif deal.kind == "SNIPE" then
                 tagColor = "|cff66b3ff"
             end
-            row.line1:SetText(tagColor .. (deal.tag or "") .. "|r " .. tostring(deal.name) .. " x" .. tostring(deal.count))
-            local roiText = string.format("%.0f", deal.roiPct or 0)
-            row.line2:SetText(
-                "买 "
-                    .. ns.FormatMoney(deal.buyoutPrice)
-                    .. " -> 估 "
-                    .. ns.FormatMoney(deal.refUnit)
-                    .. " · 净赚 +"
-                    .. ns.FormatMoney(deal.netProfit)
-                    .. " ("
-                    .. roiText
-                    .. "%)"
-            )
+            row.line1:SetText(tagColor .. (deal.tag or "") .. "|r " .. tostring(deal.name) .. " x" .. tostring(deal.buyQty or deal.count))
+            row.line2:SetText(FormatDealAction(deal))
         end
     end
     panel.statusLine:SetText(scanStatusText)
@@ -462,13 +489,14 @@ function ns:InitFlipPanel()
     local filterTabs = {}
     local filterDefs = {
         { kind = "ALL", label = "全部" },
-        { kind = "VENDOR", label = "卖店必赚" },
-        { kind = "SNIPE", label = "低价抄底" },
+        { kind = "VENDOR", label = "卖店" },
+        { kind = "GAP", label = "断层" },
+        { kind = "SNIPE", label = "抄底" },
     }
     local filterPrev
     for i = 1, #filterDefs do
         local def = filterDefs[i]
-        local tab = MakeButton(panel, 96, 20, def.label)
+        local tab = MakeButton(panel, 72, 20, def.label)
         tab.kind = def.kind
         if i == 1 then
             tab:SetPoint("TOPLEFT", statusLine, "BOTTOMLEFT", 0, -8)

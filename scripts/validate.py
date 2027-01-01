@@ -577,13 +577,19 @@ def check_goblin_flip_contract(errors: list[str], root: str | None = None) -> No
         "priceHistory",
         "ns.IsSecret",
         "CHUNK_SIZE",
+        "math.floor(buyoutPrice / count)",
+        "tiers",
+        "minUnit",
+        "medianUnit",
     ):
         if needle not in scanner:
             errors.append(f"[GOBLIN-FLIP] Scanner.lua missing required guard: {needle}")
     if re.search(r"\bQueryAuctionItems\s*\(", scanner):
         errors.append("[GOBLIN-FLIP] Scanner.lua must not call QueryAuctionItems on 16001")
+    if re.search(r"\bminBid\b", scanner) and "不使用 minBid" not in scanner and "绝不回退到 minBid" not in scanner:
+        errors.append("[GOBLIN-FLIP] Scanner.lua must ignore bid-only listings and not fall back to minBid")
     arbitrage = texts.get("GoblinFlip/Arbitrage.lua", "")
-    for needle in ("VENDOR", "SNIPE", "maxSingleRatio", "ahCutRate", "PassesLiquidityGuard", "ResolveRefUnit"):
+    for needle in ("VENDOR", "GAP", "SNIPE", "maxSingleRatio", "ahCutRate", "EvaluateGapDeal", "EvaluateVendorSweep"):
         if needle not in arbitrage:
             errors.append(f"[GOBLIN-FLIP] Arbitrage.lua missing required guard: {needle}")
     panel = texts.get("GoblinFlip/FlipPanel.lua", "")
@@ -592,8 +598,9 @@ def check_goblin_flip_contract(errors: list[str], root: str | None = None) -> No
         'HookScript("OnShow"',
         'HookScript("OnHide"',
         "全服扫漏",
-        "卖店必赚",
-        "低价抄底",
+        "卖店",
+        "断层",
+        "抄底",
         "SendSearchQuery",
     ):
         if needle not in panel:

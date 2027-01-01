@@ -9,9 +9,14 @@ local _, ns = ...
 --   buyoutPrice, bidAmount, highBidder, bidderFullName, owner, ownerFullName,
 --   saleStatus, itemID, hasAllInfo
 -- 索引从 0 到 GetNumReplicateItems()-1。仅收录 buyoutPrice>0、count>0、itemID>0
--- 且 saleStatus 为 0 或 nil 的一口价挂单。
--- 聚合键为 itemID：minUnitBuyout、secondUnitBuyout（第二低单价，防诱饵锚点）、
--- listingCount、totalQty、listings（按单价升序）。
+-- 且 saleStatus 为 0 或 nil 的一口价挂单。无人使用竞标，buyoutPrice 无效时直接丢弃，
+-- 绝不回退到 minBid。
+-- 实机 1.60.1 已核对：GetReplicateItemInfo 的 buyoutPrice 是该条挂单总价。
+-- 例如 金矿石 count=3、buyoutPrice=2697，unitBuyout = math.floor(2697 / 3) = 899。
+-- 聚合键为 itemID：按整数 unitBuyout 合并为升序价格层
+-- tiers = { { price = p1, qty = q1 }, { price = p2, qty = q2 }, ... }，
+-- 并给出 totalQty、listingCount、minUnit、medianUnit。
+-- 同时保留 minUnitBuyout / secondUnitBuyout 作为最低层与第二层单价。
 -- priceHistory[itemID]：最近 14 次扫描的最低单价样本、medianUnit、seenScans、lastScanAt。
 -- 每帧最多处理 CHUNK_SIZE 条，避免 15000+ 挂单卡死客户端。
 -- ============================================================================
@@ -55,6 +60,33 @@ local function SafeString(value)
         return nil
     end
     return value
+end
+
+function ns.QuantityMedian(tiers, totalQty)
+    totalQty = tonumber(totalQty) or 0
+    if type(tiers) ~= "table" or #tiers == 0 or totalQty <= 0 then
+        return 0
+    end
+    local midA = math.floor((totalQty + 1) / 2)
+    local midB = math.floor((totalQty + 2) / 2)
+    local seen = 0
+    local priceA, priceB = nil, nil
+    for i = 1, #tiers do
+        seen = seen + (tonumber(tiers[i].qty) or 0)
+        if not priceA and seen >= midA then
+            priceA = tiers[i].price
+        end
+        if not priceB and seen >= midB then
+            priceB = tiers[i].price
+            break
+        end
+    end
+    priceA = priceA or tiers[#tiers].price
+    priceB = priceB or priceA
+    if totalQty % 2 == 1 then
+        return priceA
+    end
+    return math.floor((priceA + priceB) / 2)
 end
 
 function ns.Median(samples)
@@ -153,13 +185,18 @@ function ns.ReadReplicateItem(index)
     quality = SafeNumber(quality)
     saleStatus = SafeNumber(saleStatus)
     name = SafeString(name)
+    -- 纯一口价市场：没有有效 buyoutPrice 的挂单直接忽略，不使用 minBid。
     if not count or count <= 0 or not buyoutPrice or buyoutPrice <= 0 or not itemID or itemID <= 0 then
         return nil
     end
     if saleStatus ~= nil and saleStatus ~= 0 then
         return nil
     end
-    local unitBuyout = buyoutPrice / count
+    -- 实机 1.60.1 核对：buyoutPrice 是该条总价，单价向下取整。金矿石 3 个 2697 -> 899。
+    local unitBuyout = math.floor(buyoutPrice / count)
+    if unitBuyout <= 0 then
+        return nil
+    end
     local meta, pending = ns.LookupItemMeta(itemID)
     local listing = {
         index = index,
@@ -196,7 +233,11 @@ function ns.IngestListing(listing, aggregates)
     if not itemID or itemID <= 0 or not count or count <= 0 or not buyout or buyout <= 0 then
         return
     end
-    local unit = listing.unitBuyout or (buyout / count)
+    local unit = math.floor(listing.unitBuyout or (buyout / count))
+    if unit <= 0 then
+        return
+    end
+    listing.unitBuyout = unit
     local bucket = aggregates[itemID]
     if not bucket then
         bucket = {
@@ -204,10 +245,14 @@ function ns.IngestListing(listing, aggregates)
             name = listing.name,
             listingCount = 0,
             totalQty = 0,
+            minUnit = nil,
+            medianUnit = nil,
             minUnitBuyout = nil,
             secondUnitBuyout = nil,
             listings = {},
             unitPrices = {},
+            tierQty = {},
+            tiers = {},
             classID = listing.classID,
             subClassID = listing.subClassID,
             vendorSellPrice = listing.vendorSellPrice or 0,
@@ -218,6 +263,7 @@ function ns.IngestListing(listing, aggregates)
     bucket.listingCount = bucket.listingCount + 1
     bucket.totalQty = bucket.totalQty + count
     bucket.unitPrices[#bucket.unitPrices + 1] = unit
+    bucket.tierQty[unit] = (bucket.tierQty[unit] or 0) + count
     bucket.listings[#bucket.listings + 1] = listing
     if listing.name and listing.name ~= "" then
         bucket.name = listing.name
@@ -246,8 +292,21 @@ function ns.FinalizeAggregates(aggregates)
             end
             return a.buyoutPrice < b.buyoutPrice
         end)
-        bucket.minUnitBuyout = bucket.unitPrices[1]
-        bucket.secondUnitBuyout = bucket.unitPrices[2]
+        local prices = {}
+        for price in pairs(bucket.tierQty or {}) do
+            prices[#prices + 1] = price
+        end
+        table.sort(prices)
+        local tiers = {}
+        for i = 1, #prices do
+            local price = prices[i]
+            tiers[i] = { price = price, qty = bucket.tierQty[price] }
+        end
+        bucket.tiers = tiers
+        bucket.minUnit = prices[1]
+        bucket.minUnitBuyout = prices[1]
+        bucket.secondUnitBuyout = prices[2]
+        bucket.medianUnit = ns.QuantityMedian(tiers, bucket.totalQty)
         for i = 1, #bucket.listings do
             bucket.listings[i].listingCount = bucket.listingCount
             bucket.listings[i].name = bucket.listings[i].name or bucket.name
@@ -266,7 +325,7 @@ function ns.UpdatePriceHistory(db, aggregates, scanAt)
     db.priceHistory = db.priceHistory or {}
     scanAt = scanAt or ((time and time()) or 0)
     for itemID, bucket in pairs(aggregates or {}) do
-        local unit = bucket.minUnitBuyout
+        local unit = bucket.minUnit or bucket.minUnitBuyout
         if unit and unit > 0 then
             local hist = db.priceHistory[itemID]
             if type(hist) ~= "table" then
