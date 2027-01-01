@@ -591,6 +591,59 @@ def check_coop_data_contract(errors: list[str], root: str | None = None) -> None
             )
 
 
+def check_dungeon_guide_coverage(errors: list[str], root: str | None = None) -> None:
+    """Keep the 30-dungeon guide schema, unique keys, and MainPanel tiers aligned."""
+    repo_root = REPO_ROOT if root is None else root
+    data_path = os.path.join(repo_root, "HunterCoop", "CoopData.lua")
+    panel_path = os.path.join(repo_root, "HunterCoop", "MainPanel.lua")
+    try:
+        data_text = Path(data_path).read_text(encoding="utf-8")
+        panel_text = Path(panel_path).read_text(encoding="utf-8")
+    except OSError as exc:
+        errors.append(f"[DUNGEON-GUIDE] cannot read dungeon guide sources: {exc}")
+        return
+
+    dungeon_block = re.search(r"ns\.DUNGEONS\s*=\s*\{(.*?)\n\}\n", data_text, re.S)
+    if not dungeon_block:
+        errors.append("[DUNGEON-GUIDE] ns.DUNGEONS table not found")
+        return
+    keys = re.findall(r'^\s*key\s*=\s*"([^"]+)"', dungeon_block.group(1), re.M)
+    instance_ids = [int(x) for x in re.findall(r"^\s*instanceID\s*=\s*(\d+)", dungeon_block.group(1), re.M)]
+    if len(keys) != 30:
+        errors.append(f"[DUNGEON-GUIDE] expected 30 dungeons, found {len(keys)}")
+    if len(keys) != len(set(keys)):
+        errors.append("[DUNGEON-GUIDE] dungeon keys must be unique")
+    if len(instance_ids) != len(set(instance_ids)):
+        errors.append("[DUNGEON-GUIDE] instanceID values must be unique")
+    if len(instance_ids) != len(keys):
+        errors.append("[DUNGEON-GUIDE] every dungeon needs an instanceID")
+
+    floors = re.findall(
+        r'grid\s*=\s*"(4x3|3x2)"\s*,\s*tiles\s*=\s*\{([^}]*)\}',
+        dungeon_block.group(1),
+    )
+    for grid, raw_tiles in floors:
+        tiles = [tok.strip() for tok in raw_tiles.split(",") if tok.strip()]
+        expect = 12 if grid == "4x3" else 6
+        if len(tiles) != expect or any(not tok.isdigit() for tok in tiles):
+            errors.append(
+                f"[DUNGEON-GUIDE] {grid} floor must list {expect} integer FileDataIDs, got {tiles}"
+            )
+
+    tier_keys = re.findall(r'keys\s*=\s*\{([^}]*)\}', panel_text)
+    listed: list[str] = []
+    for block in tier_keys:
+        listed.extend(re.findall(r'"([^"]+)"', block))
+    if sorted(listed) != sorted(keys):
+        missing = sorted(set(keys) - set(listed))
+        extra = sorted(set(listed) - set(keys))
+        errors.append(
+            f"[DUNGEON-GUIDE] DUNGEON_TIERS mismatch missing={missing} extra={extra}"
+        )
+    if len(listed) != len(set(listed)):
+        errors.append("[DUNGEON-GUIDE] DUNGEON_TIERS contains duplicate keys")
+
+
 def _discover_docs(repo_root: str) -> list[str]:
     docs_dir = os.path.join(repo_root, "docs")
     found: list[str] = []
@@ -1261,6 +1314,7 @@ def main(argv: list[str] | None = None) -> int:
     check_quest_align_contract(errors)
     check_worldmap_taint(errors)
     check_coop_data_contract(errors)
+    check_dungeon_guide_coverage(errors)
     check_knowledge_governance(errors)
     check_markdown_links(errors)
     check_privacy_hygiene(errors)

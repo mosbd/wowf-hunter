@@ -11,8 +11,10 @@ local tierCollapsed = {} -- [tierId] = bool
 
 local DUNGEON_TIERS = {
     { id = "tier1", title = "初阶副本 (13-24)", minLvl = 13, maxLvl = 24, keys = { "rfc", "hot", "rol", "dm", "wc" } },
-    { id = "tier2", title = "进阶副本 (18-33)", minLvl = 18, maxLvl = 33, keys = { "sfk", "bfd", "stk", "rfk", "gnom", "wet" } },
-    { id = "tier3", title = "中阶副本 (28-42)", minLvl = 28, maxLvl = 42, keys = { "dal", "sm", "rfd" } },
+    { id = "tier2", title = "进阶副本 (22-34)", minLvl = 22, maxLvl = 34, keys = { "sfk", "bfd", "stk", "rfk", "gnom", "wet" } },
+    { id = "tier3", title = "中阶副本 (30-43)", minLvl = 30, maxLvl = 43, keys = { "dal", "sm", "rfd", "uldaman", "sunkencity" } },
+    { id = "tier4", title = "高阶副本 (42-53)", minLvl = 42, maxLvl = 53, keys = { "zf", "maraudon", "krodok", "st", "alcaz", "brd", "demonsfall" } },
+    { id = "tier5", title = "满级副本 (53-60)", minLvl = 53, maxLvl = 60, keys = { "brs", "dire", "strat", "scholo", "blackmaw", "karacrypt", "shapers" } },
 }
 
 local function FormatQuestStatusPill(whoLabel, st)

@@ -15,10 +15,10 @@
 1. **`grid = "4x3"`（经典副本暴雪手绘羊皮卷）**
    * 对应 CASC 路径 `interface/worldmap/<dungeon>/<dungeon><floor>_1.blp` .. `_12.blp`（共 12 张 `256×256` 贴图，按行优先 `1..12` 排列；注意从文件名列表提取时区分字典序 `_1, _10, _11, _12, _2.._9` 与数值序 `1..12`）。
    * 有效画面像素为 **`1002 × 668`**：第 1~3 列各占 `256/1002` 宽，第 4 列占 `234/1002` 宽且 `SetTexCoord(0, 234/256, ...)`；第 1~2 行各占 `256/668` 高，第 3 行占 `156/668` 高且 `SetTexCoord(..., 0, 156/256)`。
-   * **特例提醒**：血色修道院必须选用经典四翼路径 `interface/worldmap/scarletmonasteryold/`（`5333983..5334053`），不可用合翼重制后的 `scarletmonastery/`。
+   * **特例提醒**：血色修道院必须选用经典四翼路径 `interface/worldmap/scarletmonasteryold/`（`5333983..5334053`），不可用合翼重制后的 `scarletmonastery/`。沉没的神庙经典路径是 `interface/worldmap/thetempleofatalhakkar/`。祖尔法拉克切片文件名无层号，形如 `zulfarrak1.blp` .. `zulfarrak12.blp`。
 
 2. **`grid = "3x2"`（《无限》原创副本俯视地形图）**
-   * 对应 CASC 路径 `world/minimaps/<instanceID>/map<X>_<Y>.blp`（6 张 `256×256` 贴图拼成 `768 × 512`，宽高比 `1.5:1`，与 `1002 × 668` 完全一致，零拉伸变形）。
+   * 对应 CASC 路径 `world/minimaps/<instanceID>/map<X>_<Y>.blp`（6 张贴图拼成 3×2；`1.60.1.71346` 实测为 `512×512`，宽高比仍是 `1.5:1`，与 `1002 × 668` 一致，由画布拉伸铺满）。
    * **选片校验**：`world/minimaps/<id>/` 外围常有一圈纯灰/纯黑填充空瓦片；选定 `3×2` 坐标前，务必抽样检查瓦片像素极差（如 Python Pillow `im.getextrema()`），确保选中的是非纯色真实地形区。
 
 ## 3. `1.60.1.71346` 权威数据查询接口 (`wago.tools`)
