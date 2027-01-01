@@ -11,10 +11,15 @@ local _, ns = ...
 -- 索引从 0 到 GetNumReplicateItems()-1。仅收录 buyoutPrice>0、count>0、itemID>0
 -- 且 saleStatus 为 0 或 nil 的一口价挂单。无人使用竞标，buyoutPrice 无效时直接丢弃，
 -- 绝不回退到 minBid。
--- 实机 1.60.1 已核对：GetReplicateItemInfo 的 buyoutPrice 是该条挂单总价。
--- 例如 金矿石 count=3、buyoutPrice=2697，unitBuyout = math.floor(2697 / 3) = 899。
--- LookupItemMeta 读取 GetItemInfo 第 4 返回值 itemLevel，写入 bucket 与 lastSnapshot，
--- 供 [拆魔] 按装等选择附魔材料区间。
+-- 实机 1.60.1 已核对：可堆叠商品的 buyoutPrice 是该条挂单总价。
+-- 例如 金矿石 maxStack=20、count=3、buyoutPrice=2697，unitBuyout = math.floor(2697 / 3) = 899。
+-- 不可堆叠物品（maxStack==1）不能按多件堆叠出售。合服快照会把同价配方/装备
+-- 合成一条，count 是同价挂单条数，buyoutPrice 已是单件一口价。
+-- 例如 图样：信念外衣 14512、maxStack==1、count=8、buyoutPrice=30016，
+-- 单价必须保持 30016，禁止再除以 count 得到假的 3752。
+-- LookupItemMeta 读取 GetItemInfo 第 4 返回值 itemLevel 与第 8 返回值 itemStackCount
+-- （写入 meta.maxStack），并随 classID 写入 bucket 与 lastSnapshot。
+-- 全服扫描按 itemID 缓存 LookupItemMeta，同一物品最多查询一次 GetItemInfo。
 -- 聚合键为 itemID：按整数 unitBuyout 合并为升序价格层
 -- tiers = { { price = p1, qty = q1 }, { price = p2, qty = q2 }, ... }，
 -- 并给出 totalQty、listingCount、minUnit、medianUnit。
@@ -59,6 +64,7 @@ local scanState = {
     startedAt = 0,
     aggregates = {},
     pendingItems = {},
+    itemMetaCache = {},
     finalizeIDs = {},
     finalizeIndex = 1,
     finalizePhase = nil,
@@ -171,11 +177,11 @@ function ns.LookupItemMeta(itemID)
     if not getter then
         return nil, false
     end
-    local ok, itemName, _, itemQuality, itemLevel, _, _, _, _, _, _, sellPrice, classID, subClassID = pcall(getter, itemID)
+    local ok, itemName, _, itemQuality, itemLevel, _, _, _, itemStackCount, _, _, sellPrice, classID, subClassID = pcall(getter, itemID)
     if not ok then
         return nil, false
     end
-    if ns.IsSecret(itemName) or ns.IsSecret(itemQuality) or ns.IsSecret(itemLevel) or ns.IsSecret(sellPrice) or ns.IsSecret(classID) then
+    if ns.IsSecret(itemName) or ns.IsSecret(itemQuality) or ns.IsSecret(itemLevel) or ns.IsSecret(itemStackCount) or ns.IsSecret(sellPrice) or ns.IsSecret(classID) or ns.IsSecret(subClassID) then
         return nil, false
     end
     if not itemName then
@@ -188,10 +194,50 @@ function ns.LookupItemMeta(itemID)
         itemName = itemName,
         itemQuality = SafeNumber(itemQuality) or 0,
         itemLevel = SafeNumber(itemLevel) or 0,
+        maxStack = SafeNumber(itemStackCount),
         vendorSellPrice = SafeNumber(sellPrice) or 0,
         classID = SafeNumber(classID),
         subClassID = SafeNumber(subClassID),
     }, false
+end
+
+function ns.ResetItemMetaCache()
+    scanState.itemMetaCache = {}
+end
+
+function ns.LookupItemMetaCached(itemID)
+    itemID = SafeNumber(itemID)
+    if not itemID or itemID <= 0 then
+        return nil, false
+    end
+    local cache = scanState.itemMetaCache
+    if type(cache) ~= "table" then
+        cache = {}
+        scanState.itemMetaCache = cache
+    end
+    local cached = cache[itemID]
+    if cached then
+        return cached.meta, cached.pending
+    end
+    local meta, pending = ns.LookupItemMeta(itemID)
+    cache[itemID] = {
+        meta = meta,
+        pending = pending and true or false,
+    }
+    return meta, pending
+end
+
+function ns.ComputeReplicateUnitBuyout(buyoutPrice, count, record)
+    buyoutPrice = math.floor(tonumber(buyoutPrice) or 0)
+    count = math.floor(tonumber(count) or 0)
+    if buyoutPrice <= 0 or count <= 0 then
+        return 0
+    end
+    -- 不可堆叠分组挂单：buyoutPrice 已是单件一口价，count 是同价条数。
+    if count > 1 and ns.IsNonStackable and ns.IsNonStackable(record) then
+        return buyoutPrice
+    end
+    return math.floor(buyoutPrice / count)
 end
 
 function ns.ParseItemSuffix(link)
@@ -237,12 +283,15 @@ function ns.ReadReplicateItem(index)
     if saleStatus ~= nil and saleStatus ~= 0 then
         return nil
     end
-    -- 实机 1.60.1 核对：buyoutPrice 是该条总价，单价向下取整。金矿石 3 个 2697 -> 899。
-    local unitBuyout = math.floor(buyoutPrice / count)
+    -- 先取物品缓存，再按 maxStack 决定是否除以 count。金矿石 3 个 2697 -> 899。
+    local meta, pending = ns.LookupItemMetaCached(itemID)
+    local unitBuyout = ns.ComputeReplicateUnitBuyout(buyoutPrice, count, {
+        maxStack = meta and meta.maxStack,
+        classID = meta and meta.classID,
+    })
     if unitBuyout <= 0 then
         return nil
     end
-    local meta, pending = ns.LookupItemMeta(itemID)
     local link = ns.ReadReplicateItemLink(index)
     local suffixID = ns.ParseItemSuffix(link)
     local listing = {
@@ -259,6 +308,7 @@ function ns.ReadReplicateItem(index)
         classID = meta and meta.classID or nil,
         subClassID = meta and meta.subClassID or nil,
         itemLevel = meta and meta.itemLevel or nil,
+        maxStack = meta and meta.maxStack or nil,
         texture = SafeNumber(texture),
         pendingItem = pending and true or false,
         hasAllInfo = hasAllInfo,
@@ -269,6 +319,7 @@ end
 function ns.BeginAggregation()
     scanState.aggregates = {}
     scanState.pendingItems = {}
+    ns.ResetItemMetaCache()
     scanState.finalizing = false
     scanState.finalizeIDs = {}
     scanState.finalizeIndex = 1
@@ -309,7 +360,12 @@ function ns.IngestListing(listing, aggregates)
     if not itemID or itemID <= 0 or not count or count <= 0 or not buyout or buyout <= 0 then
         return
     end
-    local unit = math.floor(listing.unitBuyout or (buyout / count))
+    local unit = listing.unitBuyout
+    if unit == nil then
+        unit = ns.ComputeReplicateUnitBuyout(buyout, count, listing)
+    else
+        unit = math.floor(unit)
+    end
     if unit <= 0 then
         return
     end
@@ -334,6 +390,7 @@ function ns.IngestListing(listing, aggregates)
             vendorSellPrice = listing.vendorSellPrice or 0,
             quality = listing.quality or 0,
             itemLevel = listing.itemLevel or 0,
+            maxStack = listing.maxStack,
             hasRandomSuffix = false,
         }
         aggregates[itemID] = bucket
@@ -359,6 +416,9 @@ function ns.IngestListing(listing, aggregates)
     end
     if listing.itemLevel and listing.itemLevel > (bucket.itemLevel or 0) then
         bucket.itemLevel = listing.itemLevel
+    end
+    if listing.maxStack then
+        bucket.maxStack = listing.maxStack
     end
     if listing.pendingItem then
         scanState.pendingItems[itemID] = true
@@ -451,6 +511,7 @@ function ns.MergeLastSnapshot(db, aggregates, scanAt, source)
                 quality = bucket.quality,
                 classID = bucket.classID,
                 itemLevel = bucket.itemLevel,
+                maxStack = bucket.maxStack,
                 tiers = CopyTiers(bucket.tiers, MAX_SAVED_TIERS),
                 scannedAt = scanAt,
                 source = source or "scan",
@@ -511,6 +572,9 @@ function ns.ReevaluatePendingItems()
     local aggregates = scanState.aggregates
     local stillPending = false
     for itemID in pairs(scanState.pendingItems) do
+        if type(scanState.itemMetaCache) == "table" then
+            scanState.itemMetaCache[itemID] = nil
+        end
         local meta, pending = ns.LookupItemMeta(itemID)
         local bucket = aggregates[itemID]
         if pending or not meta then
@@ -522,6 +586,7 @@ function ns.ReevaluatePendingItems()
             bucket.vendorSellPrice = meta.vendorSellPrice or bucket.vendorSellPrice
             bucket.quality = meta.itemQuality or bucket.quality
             bucket.itemLevel = meta.itemLevel or bucket.itemLevel
+            bucket.maxStack = meta.maxStack or bucket.maxStack
             local listings = bucket.listings or {}
             for i = 1, #listings do
                 local listing = listings[i]
@@ -531,6 +596,7 @@ function ns.ReevaluatePendingItems()
                 listing.vendorSellPrice = meta.vendorSellPrice or listing.vendorSellPrice
                 listing.quality = meta.itemQuality or listing.quality
                 listing.itemLevel = meta.itemLevel or listing.itemLevel
+                listing.maxStack = meta.maxStack or listing.maxStack
                 listing.pendingItem = false
             end
             if type(bucket.cheapestListing) == "table" then
@@ -541,6 +607,7 @@ function ns.ReevaluatePendingItems()
                 listing.vendorSellPrice = meta.vendorSellPrice or listing.vendorSellPrice
                 listing.quality = meta.itemQuality or listing.quality
                 listing.itemLevel = meta.itemLevel or listing.itemLevel
+                listing.maxStack = meta.maxStack or listing.maxStack
                 listing.pendingItem = false
             end
             scanState.pendingItems[itemID] = nil

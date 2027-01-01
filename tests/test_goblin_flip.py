@@ -49,7 +49,15 @@ function flush_timers(limit)
 end
 
 item_db = {}
-function register_item(id, name, quality, sell, classID, subClassID, itemLevel)
+function register_item(id, name, quality, sell, classID, subClassID, itemLevel, maxStack)
+    local stack = maxStack
+    if stack == nil then
+        if classID == 2 or classID == 4 or classID == 9 then
+            stack = 1
+        else
+            stack = 20
+        end
+    end
     item_db[id] = {
         name = name,
         quality = quality,
@@ -57,14 +65,17 @@ function register_item(id, name, quality, sell, classID, subClassID, itemLevel)
         classID = classID,
         subClassID = subClassID,
         itemLevel = itemLevel or 1,
+        maxStack = stack,
     }
 end
+getiteminfo_calls = 0
 GetItemInfo = function(id)
+    getiteminfo_calls = (getiteminfo_calls or 0) + 1
     local it = item_db[id]
     if not it then
         return nil
     end
-    return it.name, "item:" .. id, it.quality, it.itemLevel or 1, 1, "x", "y", 20, "", 1, it.sell, it.classID, it.subClassID
+    return it.name, "item:" .. id, it.quality, it.itemLevel or 1, 1, "x", "y", it.maxStack or 20, "", 1, it.sell, it.classID, it.subClassID
 end
 C_Item = {
     GetItemInfo = GetItemInfo,
@@ -235,6 +246,8 @@ def _load_goblin():
         ns.db.capitalCopper = 300000
         ns.db.maxSingleRatio = 0.30
         ns.db.minProfitCopper = 1000
+        ns.db.minProfit = 100
+        ns.db.minUnitProfit = 0
         ns.db.minRoiPct = 20
         ns.db.minListings = 3
         ns.db.ahCutRate = 0.05
@@ -276,6 +289,7 @@ def _agg(lua, **kwargs):
         "totalQty": kwargs.get("totalQty", sum(qty for _, qty in tiers)),
         "classID": kwargs.get("classID", 7),
         "itemLevel": kwargs.get("itemLevel", 1),
+        "maxStack": kwargs.get("maxStack"),
         "hasRandomSuffix": kwargs.get("hasRandomSuffix", False),
         "minUnit": tiers[0][0],
         "minUnitBuyout": tiers[0][0],
@@ -312,6 +326,15 @@ class GoblinFlipScannerPricingTests(unittest.TestCase):
         self.assertEqual(int(meta.itemLevel), 48)
         self.assertEqual(int(meta.classID), 4)
         self.assertEqual(int(meta.itemQuality), 2)
+        self.assertEqual(int(meta.maxStack), 1)
+
+    def test_lookup_item_meta_captures_stackable_max_stack(self):
+        lua, ns = _load_goblin()
+        lua.execute('register_item(2772, "金矿石", 1, 250, 7, 7, 1, 20)')
+        meta, pending = ns.LookupItemMeta(2772)
+        self.assertFalse(bool(pending))
+        self.assertEqual(int(meta.maxStack), 20)
+        self.assertFalse(bool(ns.IsNonStackable(meta)))
 
     def test_pattern_vestments_item_search_keeps_single_buyout(self):
         lua, ns = _load_goblin()
@@ -1648,12 +1671,368 @@ class GoblinFlipPanelContractTests(unittest.TestCase):
         self.assertNotIn("AuctionHouseFrame,", panel)
         self.assertNotIn('SetScript("OnShow"', panel)
         toc = (REPO_ROOT / "GoblinFlip" / "GoblinFlip.toc").read_text(encoding="utf-8")
-        self.assertIn("## Version: 0.3.0", toc)
+        self.assertIn("## Version: 0.3.1", toc)
         self.assertIn("Watchlist.lua", toc)
         self.assertIn("Disenchant.lua", toc)
         self.assertIn("WatchlistScanner.lua", toc)
         core = (REPO_ROOT / "GoblinFlip" / "Core.lua").read_text(encoding="utf-8")
-        self.assertIn('ADDON_VER = "0.3.0"', core)
+        self.assertIn('ADDON_VER = "0.3.1"', core)
+
+
+def _use_v031_defaults(lua):
+    lua.execute(
+        """
+        ns.db.minProfit = 5000
+        ns.db.minUnitProfit = 2000
+        ns.db.minProfitCopper = 5000
+        """
+    )
+    return lua.globals().ns.BuildArbitrageSettings(lua.globals().ns.db)
+
+
+class GoblinFlipProfitGateTests(unittest.TestCase):
+    def test_non_stackable_low_click_profit_is_rejected(self):
+        lua, ns = _load_goblin()
+        settings = _use_v031_defaults(lua)
+        pants = _agg(
+            lua,
+            itemID=4316,
+            name="深红丝质马裤",
+            quality=2,
+            classID=4,
+            maxStack=1,
+            vendorSellPrice=2430,
+            listingCount=1,
+            totalQty=37,
+            tiers=[(2404, 37)],
+        )
+        self.assertTrue(bool(ns.IsNonStackable(pants)))
+        self.assertIsNone(ns.EvaluateItemDeals(pants, None, settings)[1])
+        cheap_clicks = _agg(
+            lua,
+            itemID=4317,
+            name="廉价护腕",
+            quality=1,
+            classID=4,
+            maxStack=1,
+            vendorSellPrice=200,
+            listingCount=1,
+            totalQty=60,
+            tiers=[(100, 60)],
+        )
+        vendor = ns.EvaluateVendorSweep(cheap_clicks, settings)
+        self.assertIsNotNone(vendor)
+        self.assertEqual(int(vendor.netUnitProfit), 100)
+        self.assertEqual(int(vendor.netProfit), 6000)
+        self.assertFalse(bool(ns.PassesDealProfitGates(vendor, cheap_clicks, settings)))
+        self.assertIsNone(ns.EvaluateItemDeals(cheap_clicks, None, settings)[1])
+
+    def test_non_stackable_unit_and_total_thresholds_can_pass(self):
+        lua, ns = _load_goblin()
+        settings = _use_v031_defaults(lua)
+        one_piece = _agg(
+            lua,
+            itemID=14001,
+            name="高利润配方",
+            quality=2,
+            classID=9,
+            maxStack=1,
+            vendorSellPrice=10000,
+            listingCount=1,
+            totalQty=1,
+            tiers=[(4000, 1)],
+        )
+        deals = ns.EvaluateItemDeals(one_piece, None, settings)
+        self.assertIsNotNone(deals[1])
+        self.assertEqual(deals[1].kind, "VENDOR")
+        self.assertGreaterEqual(int(deals[1].netProfit), 5000)
+        self.assertGreaterEqual(int(deals[1].netUnitProfit), 2000)
+
+        three_piece = _agg(
+            lua,
+            itemID=14002,
+            name="中利润配方",
+            quality=2,
+            classID=9,
+            maxStack=1,
+            vendorSellPrice=5000,
+            listingCount=1,
+            totalQty=3,
+            tiers=[(2500, 3)],
+        )
+        three_deals = ns.EvaluateItemDeals(three_piece, None, settings)
+        self.assertIsNotNone(three_deals[1])
+        self.assertEqual(int(three_deals[1].buyQty), 3)
+        self.assertEqual(int(three_deals[1].netUnitProfit), 2500)
+        self.assertEqual(int(three_deals[1].netProfit), 7500)
+
+    def test_stackable_commodity_ignores_min_unit_profit(self):
+        lua, ns = _load_goblin()
+        settings = _use_v031_defaults(lua)
+        linen = _agg(
+            lua,
+            itemID=2589,
+            name="亚麻布",
+            quality=1,
+            classID=7,
+            maxStack=20,
+            vendorSellPrice=1500,
+            listingCount=1,
+            totalQty=20,
+            tiers=[(1000, 20)],
+        )
+        self.assertFalse(bool(ns.IsNonStackable(linen)))
+        deals = ns.EvaluateItemDeals(linen, None, settings)
+        self.assertIsNotNone(deals[1])
+        self.assertEqual(deals[1].kind, "VENDOR")
+        self.assertEqual(int(deals[1].netUnitProfit), 500)
+        self.assertEqual(int(deals[1].netProfit), 10000)
+
+        essence = _agg(
+            lua,
+            itemID=10939,
+            name="强效魔法精华",
+            quality=2,
+            classID=7,
+            maxStack=20,
+            vendorSellPrice=0,
+            listingCount=6,
+            totalQty=83,
+            medianUnit=2000,
+            tiers=[(1000, 83), (2000, 10)],
+        )
+        gap = ns.EvaluateItemDeals(essence, None, settings)
+        self.assertIsNotNone(gap[1])
+        self.assertEqual(gap[1].kind, "GAP")
+        self.assertGreaterEqual(int(gap[1].netProfit), 5000)
+        self.assertLess(int(gap[1].netUnitProfit), 2000)
+
+    def test_stackable_below_min_profit_is_rejected(self):
+        lua, ns = _load_goblin()
+        settings = _use_v031_defaults(lua)
+        linen = _agg(
+            lua,
+            itemID=2589,
+            name="亚麻布",
+            quality=1,
+            classID=7,
+            maxStack=20,
+            vendorSellPrice=200,
+            listingCount=1,
+            totalQty=20,
+            tiers=[(50, 20)],
+        )
+        vendor = ns.EvaluateVendorSweep(linen, settings)
+        self.assertIsNotNone(vendor)
+        self.assertEqual(int(vendor.netProfit), 3000)
+        self.assertIsNone(ns.EvaluateItemDeals(linen, None, settings)[1])
+
+    def test_disenchant_profit_gates_and_high_ev_pass(self):
+        lua, ns = _load_goblin()
+        settings = _use_v031_defaults(lua)
+        mats = lua.table_from(
+            {
+                11176: _agg(lua, itemID=11176, name="梦境之尘", listingCount=4, totalQty=20, maxStack=20, tiers=[(10000, 20)]),
+                11175: _agg(lua, itemID=11175, name="强效虚空精华", listingCount=4, totalQty=12, maxStack=20, tiers=[(20000, 12)]),
+                11178: _agg(lua, itemID=11178, name="大块强光碎片", listingCount=4, totalQty=8, maxStack=20, tiers=[(40000, 8)]),
+            }
+        )
+        armor_ev = 0.75 * 1.5 * 10000 + 0.20 * 1.5 * 20000 + 0.05 * 1.0 * 40000
+        expected_net = int(armor_ev * 0.95)
+        low_total = _agg(
+            lua,
+            itemID=7935,
+            name="精制秘银胸甲",
+            quality=2,
+            classID=4,
+            maxStack=1,
+            itemLevel=48,
+            listingCount=1,
+            totalQty=1,
+            vendorSellPrice=800,
+            tiers=[(expected_net - 4000, 1)],
+        )
+        low_unit = _agg(
+            lua,
+            itemID=7936,
+            name="精制秘银护腿",
+            quality=2,
+            classID=4,
+            maxStack=1,
+            itemLevel=48,
+            listingCount=1,
+            totalQty=1,
+            vendorSellPrice=800,
+            tiers=[(expected_net - 1500, 1)],
+        )
+        high_ev = _agg(
+            lua,
+            itemID=7937,
+            name="精制秘银手套",
+            quality=2,
+            classID=4,
+            maxStack=1,
+            itemLevel=48,
+            listingCount=1,
+            totalQty=1,
+            vendorSellPrice=800,
+            tiers=[(expected_net - 6000, 1)],
+        )
+        self.assertIsNone(ns.EvaluateItemDeals(low_total, None, settings, mats)[1])
+        self.assertIsNone(ns.EvaluateItemDeals(low_unit, None, settings, mats)[1])
+        passed = ns.EvaluateItemDeals(high_ev, None, settings, mats)
+        self.assertIsNotNone(passed[1])
+        self.assertEqual(passed[1].kind, "DISENCHANT")
+        self.assertGreaterEqual(int(passed[1].netProfit), 6000)
+
+    def test_slash_minprofit_and_minunit_take_effect_immediately(self):
+        lua, ns = _load_goblin()
+        _use_v031_defaults(lua)
+        handler = lua.globals().SlashCmdList["GOBLINFLIP"]
+        handler("minprofit")
+        handler("minunit")
+        printed = [str(msg) for msg in lua.globals().printed.values()]
+        self.assertTrue(any("最低总利润" in msg for msg in printed), printed)
+        self.assertTrue(any("非堆叠单件利润" in msg for msg in printed), printed)
+        handler("minprofit 10")
+        handler("minunit 5")
+        self.assertEqual(int(ns.db.minProfit), 1000)
+        self.assertEqual(int(ns.db.minUnitProfit), 500)
+        settings = ns.BuildArbitrageSettings(ns.db)
+        pants = _agg(
+            lua,
+            itemID=4316,
+            name="深红丝质马裤",
+            quality=2,
+            classID=4,
+            maxStack=1,
+            vendorSellPrice=2430,
+            listingCount=1,
+            totalQty=37,
+            tiers=[(2404, 37)],
+        )
+        # 9银05铜 total still below 10银 after /gf minprofit 10
+        self.assertIsNone(ns.EvaluateItemDeals(pants, None, settings)[1])
+        handler("minprofit 9")
+        settings = ns.BuildArbitrageSettings(ns.db)
+        # total 905 >= 900, but 26铜/click still below minunit 5银
+        self.assertIsNone(ns.EvaluateItemDeals(pants, None, settings)[1])
+        handler("minunit 0")
+        settings = ns.BuildArbitrageSettings(ns.db)
+        deal = ns.EvaluateItemDeals(pants, None, settings)[1]
+        self.assertIsNotNone(deal)
+        self.assertEqual(deal.kind, "VENDOR")
+        ns.lastAggregates = lua.table_from({4316: pants})
+        ns.RecomputeDeals()
+        self.assertGreaterEqual(len(ns.lastDeals), 1)
+
+    def test_replicate_non_stackable_keeps_single_buyout(self):
+        lua, ns = _load_goblin()
+        lua.execute(
+            """
+            register_item(14512, "图样：信念外衣", 4, 15000, 9, 2, 62, 1)
+            register_item(2772, "金矿石", 1, 250, 7, 7, 1, 20)
+            replicate_items = {
+                { name = "图样：信念外衣", count = 8, quality = 4, buyout = 30016, itemID = 14512 },
+                { name = "金矿石", count = 3, quality = 1, buyout = 2697, itemID = 2772 },
+            }
+            getiteminfo_calls = 0
+            """
+        )
+        ns.BeginAggregation()
+        pattern = ns.ReadReplicateItem(0)
+        ore = ns.ReadReplicateItem(1)
+        self.assertIsNotNone(pattern)
+        self.assertEqual(int(pattern.unitBuyout), 30016)
+        self.assertNotEqual(int(pattern.unitBuyout), 3752)
+        self.assertEqual(int(pattern.maxStack), 1)
+        self.assertIsNotNone(ore)
+        self.assertEqual(int(ore.unitBuyout), 899)
+        self.assertEqual(int(ore.maxStack), 20)
+        pattern_again = ns.ReadReplicateItem(0)
+        self.assertEqual(int(pattern_again.unitBuyout), 30016)
+        self.assertEqual(int(lua.globals().getiteminfo_calls), 2)
+
+        ns.IngestListing(pattern)
+        ns.FinalizeAggregates()
+        ns.MergeLastSnapshot(ns.db, ns.scanState.aggregates, 1000, "replicate")
+        self.assertEqual(int(ns.db.lastSnapshot[14512].maxStack), 1)
+        self.assertEqual(int(ns.scanState.aggregates[14512].minUnit), 30016)
+
+    def test_classid_fallback_marks_recipe_non_stackable(self):
+        lua, ns = _load_goblin()
+        recipe = lua.table_from({"classID": 9})
+        cloth = lua.table_from({"classID": 7, "maxStack": 20})
+        self.assertTrue(bool(ns.IsNonStackable(recipe)))
+        self.assertFalse(bool(ns.IsNonStackable(cloth)))
+
+
+class GoblinFlipPanelV031RuntimeTests(unittest.TestCase):
+    def test_refresh_renders_four_deal_types_with_v031_defaults(self):
+        lua, ns = _load_goblin_with_panel()
+        settings = _use_v031_defaults(lua)
+        lua.execute(
+            """
+            ns.lastDeals = {
+                {
+                    kind = "VENDOR", tag = "[卖店]", itemID = 2589, name = "亚麻布",
+                    buyQty = 20, count = 20, totalCost = 20000, buyoutPrice = 20000,
+                    unitBuyout = 1000, vendorSellPrice = 1500, netProfit = 10000, netUnitProfit = 500,
+                    maxStack = 20, classID = 7, refUnit = 1500,
+                },
+                {
+                    kind = "DISENCHANT", tag = "[拆魔]", itemID = 7935, name = "精制秘银胸甲",
+                    buyQty = 1, count = 1, totalCost = 12287, buyoutPrice = 12287,
+                    unitBuyout = 12287, itemLevel = 48, gearLabel = "绿甲",
+                    expectedNet = 18287, netProfit = 6000, netUnitProfit = 6000, roiPct = 49,
+                    maxStack = 1, classID = 4, refUnit = 18287,
+                },
+                {
+                    kind = "GAP", tag = "[断层]", itemID = 2776, name = "金矿石",
+                    buyQty = 8, count = 8, totalCost = 8000, buyoutPrice = 8000,
+                    unitBuyout = 1000, nextWallPrice = 1800, sellPrice = 1799, netProfit = 5672,
+                    netUnitProfit = 709, maxStack = 20, classID = 7,
+                },
+                {
+                    kind = "SNIPE", tag = "[抄底]", itemID = 14512, name = "图样：信念外衣",
+                    buyQty = 1, count = 1, totalCost = 4000, buyoutPrice = 4000,
+                    unitBuyout = 4000, refUnit = 10000, sellPrice = 10000, netProfit = 5500,
+                    netUnitProfit = 5500, maxStack = 1, classID = 9,
+                },
+            }
+            """
+        )
+        lua.execute("ns:InitFlipPanel(); ns:ShowFlipPanel(); ns:RefreshFlipPanel()")
+        self.assertEqual(int(settings.minProfit), 5000)
+        self.assertEqual(int(settings.minUnitProfit), 2000)
+        self.assertIsNotNone(ns.flipPanel)
+        self.assertTrue(bool(ns.flipPanel.shown))
+
+        def visible_rows():
+            rows = []
+            frames = lua.globals().created_frames
+            for i in range(1, len(frames) + 1):
+                frame = frames[i]
+                if frame.deal is not None and bool(frame.shown):
+                    rows.append(frame)
+            return rows
+
+        rows = visible_rows()
+        self.assertEqual(len(rows), 4)
+        line1 = [str(row.line1.text) for row in rows]
+        self.assertTrue(any("[卖店]" in text and "亚麻布" in text for text in line1), line1)
+        self.assertTrue(any("[拆魔]" in text and "精制秘银胸甲" in text for text in line1), line1)
+        self.assertTrue(any("[断层]" in text and "金矿石" in text for text in line1), line1)
+        self.assertTrue(any("[抄底]" in text and "图样：信念外衣" in text for text in line1), line1)
+        self.assertFalse(bool(ns.flipPanel.emptyText.shown))
+        tabs = ns.flipPanel.filterTabs
+        self.assertEqual(len(tabs), 5)
+        self.assertEqual([str(tabs[i].kind) for i in range(1, 6)], ["ALL", "VENDOR", "DISENCHANT", "GAP", "SNIPE"])
+
+        lua.execute("ns.lastDeals = {}; ns:RefreshFlipPanel()")
+        self.assertTrue(bool(ns.flipPanel.emptyText.shown))
+        self.assertIn("/gf minprofit", str(ns.flipPanel.emptyText.text))
+        self.assertEqual(len(visible_rows()), 0)
 
 
 if __name__ == "__main__":

@@ -17,7 +17,8 @@ local _, ns = ...
 -- （unitPrice + quantity）。非商品回退 GetNumItemSearchResults /
 -- GetItemSearchResultInfo：1.60.1 实测分组非商品（如图样：信念外衣 14512）
 -- 的 buyoutAmount 已是单件一口价，quantity 是同价挂单条数，禁止再除 quantity。
--- 全服快照 GetReplicateItemInfo 仍按 buyoutPrice / count 取单价。
+-- 全服快照 GetReplicateItemInfo：可堆叠商品仍按 buyoutPrice / count 取单价；
+-- maxStack==1 的分组非商品把 buyoutPrice 直接当作单件一口价。
 -- 聚合结果写入与全服快照相同的 tiers = { { price, qty }, ... }，再交给 Arbitrage.lua。
 -- 玩家在原生拍卖行手动搜索时，同样监听上述结果事件，被动写入 history /
 -- lastSnapshot，不额外发查询。
@@ -148,6 +149,7 @@ function ns.ReadCommoditySearchAggregate(itemID)
                     classID = meta and meta.classID,
                     subClassID = meta and meta.subClassID,
                     itemLevel = meta and meta.itemLevel,
+                    maxStack = meta and meta.maxStack,
                 }, aggregates)
             end
         end
@@ -210,6 +212,7 @@ function ns.ReadItemSearchAggregate(itemID, itemKey)
                         classID = meta and meta.classID,
                         subClassID = meta and meta.subClassID,
                         itemLevel = meta and meta.itemLevel,
+                        maxStack = meta and meta.maxStack,
                     }, aggregates)
                 end
             end

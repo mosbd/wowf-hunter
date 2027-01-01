@@ -26,7 +26,8 @@ local _, ns = ...
 -- expectedNet = floor(expectedGross * (1 - ahCutRate))，默认 5% 抽成；
 -- netProfit = expectedNet - tier1.price；roi = netProfit / tier1.price。
 -- 触发 kind=DISENCHANT [拆魔]：tier1.price > 0、不超过单笔上限、
---   netProfit >= minProfitCopper 且 roi >= 0.25。
+--   netProfit >= minProfit（默认 50 银）且 roi >= 0.25。
+--   绿色护甲/武器 maxStack 为 1，EvaluateItemDeals 还会要求单件净利 >= minUnitProfit。
 -- ============================================================================
 
 local DISENCHANT_MIN_ROI = 0.25
@@ -196,7 +197,7 @@ function ns.EvaluateDisenchantDeal(itemAgg, settings, aggregates)
     local expectedNet = math.floor(expectedGross * (1 - cut))
     local netProfit = expectedNet - buyPrice
     local roi = netProfit / buyPrice
-    local minProfit = Num(settings.minProfitCopper, 1000)
+    local minProfit = Num(settings.minProfit, Num(settings.minProfitCopper, 5000))
     if netProfit < minProfit or roi < (settings.disenchantMinRoi or DISENCHANT_MIN_ROI) then
         return nil
     end
@@ -229,6 +230,7 @@ function ns.EvaluateDisenchantDeal(itemAgg, settings, aggregates)
         listingCount = itemAgg.listingCount,
         totalQty = itemAgg.totalQty,
         classID = classID,
+        maxStack = itemAgg.maxStack or 1,
         ahCutRate = cut,
         dustID = bracket and bracket.dustID,
         essenceID = bracket and bracket.essenceID,
