@@ -14,6 +14,7 @@ Checks:
   2. UTF-8 without BOM + 100% GBK character compatibility across .lua, .toc, .xml
   3. Engine & architecture invariants (no disabled COMBAT_LOG_EVENT_UNFILTERED)
   4. XML well-formedness, .toc manifest existence, Lua syntax via luaparser & lexical scope
+     (including Lua 5.1 local-function calls that would bind to a later declaration)
   5. Version parity between each .toc and its Lua ADDON_VER
   6. CoopData inline-contract constraints (action text length and enum values)
   7. CoopSync QLOG/QSYNC idle-timeout, QASK in-flight guard, and 215-byte chunk packing
@@ -1264,6 +1265,204 @@ def check_lua_scope(path: str, text: str, errors: list[str]) -> None:
     _ = awaiting_do
 
 
+def _lua_name_id(node: object) -> str | None:
+    if lua_nodes is not None and isinstance(node, lua_nodes.Name):
+        return node.id
+    return None
+
+
+def _lua_block_body(block: object) -> list:
+    if lua_nodes is not None and isinstance(block, lua_nodes.Block):
+        return list(block.body or [])
+    return []
+
+
+def _lua_direct_local_names(block: object) -> list[str]:
+    names: list[str] = []
+    for stmt in _lua_block_body(block):
+        if isinstance(stmt, lua_nodes.LocalFunction):
+            name = _lua_name_id(stmt.name)
+            if name:
+                names.append(name)
+        elif isinstance(stmt, lua_nodes.LocalAssign):
+            for target in stmt.targets or []:
+                name = _lua_name_id(target)
+                if name:
+                    names.append(name)
+    return names
+
+
+class _LuaLocalFrame:
+    def __init__(self, parent: "_LuaLocalFrame | None", locals_now: set[str], later: set[str]):
+        self.parent = parent
+        self.locals_now = set(locals_now)
+        self.later = set(later)
+
+    def resolve(self, name: str) -> str:
+        frame: _LuaLocalFrame | None = self
+        while frame is not None:
+            if name in frame.locals_now:
+                return "in-scope"
+            if name in frame.later:
+                return "later-local"
+            frame = frame.parent
+        return "global"
+
+
+def check_lua_local_order(path: str, text: str, errors: list[str]) -> None:
+    """Reject calls to a local declared later in an enclosing Lua 5.1 block.
+
+    `local function VisibleDeals()` that calls `DealKey()` before
+    `local function DealKey()` is compiled as a global lookup, so the live
+    client raises `attempt to call a nil value`. The older lowercase-only
+    scope scan misses CamelCase locals such as `DealKey`.
+    """
+    if lua_ast is None or lua_nodes is None:
+        return
+    try:
+        tree = lua_ast.parse(text)
+    except Exception:
+        return
+
+    def walk_function(fn: object, parent: _LuaLocalFrame, method: bool = False) -> None:
+        params: set[str] = {"self"} if method else set()
+        for arg in getattr(fn, "args", None) or []:
+            name = _lua_name_id(arg)
+            if name:
+                params.add(name)
+        if isinstance(fn, lua_nodes.LocalFunction):
+            name = _lua_name_id(fn.name)
+            if name:
+                params.add(name)
+        walk_block(fn.body, _LuaLocalFrame(parent, params, set(_lua_direct_local_names(fn.body))))
+
+    def walk_expr(node: object, frame: _LuaLocalFrame) -> None:
+        if node is None:
+            return
+        if isinstance(node, list):
+            for item in node:
+                walk_expr(item, frame)
+            return
+        if not isinstance(node, lua_nodes.Node):
+            return
+        if isinstance(node, lua_nodes.Call):
+            if isinstance(node.func, lua_nodes.Name) and frame.resolve(node.func.id) == "later-local":
+                errors.append(
+                    f"[LUA-LOCAL-ORDER] {path}:{getattr(node, 'line', '?')} calls local "
+                    f"'{node.func.id}' before it is declared"
+                )
+            elif not isinstance(node.func, lua_nodes.Name):
+                walk_expr(node.func, frame)
+            walk_expr(node.args, frame)
+            return
+        if isinstance(node, lua_nodes.Invoke):
+            walk_expr(node.source, frame)
+            walk_expr(node.args, frame)
+            return
+        if isinstance(node, lua_nodes.Index):
+            walk_expr(node.value, frame)
+            if node.notation == lua_nodes.IndexNotation.SQUARE:
+                walk_expr(node.idx, frame)
+            return
+        if isinstance(node, lua_nodes.AnonymousFunction):
+            walk_function(node, frame)
+            return
+        if isinstance(node, lua_nodes.Name):
+            return
+        if isinstance(node, lua_nodes.Table):
+            for field in node.fields or []:
+                if getattr(field, "between_brackets", False):
+                    walk_expr(getattr(field, "key", None), frame)
+                walk_expr(getattr(field, "value", None), frame)
+            return
+        for key, value in vars(node).items():
+            if key.startswith("_") or key in ("comments", "wrapped"):
+                continue
+            if isinstance(value, (lua_nodes.Node, list)):
+                walk_expr(value, frame)
+
+    def walk_else(orelse: object, frame: _LuaLocalFrame) -> None:
+        if orelse is None:
+            return
+        if isinstance(orelse, lua_nodes.ElseIf):
+            walk_expr(orelse.test, frame)
+            walk_block(orelse.body, _LuaLocalFrame(frame, set(), set(_lua_direct_local_names(orelse.body))))
+            walk_else(orelse.orelse, frame)
+            return
+        if isinstance(orelse, lua_nodes.Block):
+            walk_block(orelse, _LuaLocalFrame(frame, set(), set(_lua_direct_local_names(orelse))))
+            return
+        if isinstance(orelse, list):
+            for item in orelse:
+                walk_else(item, frame)
+
+    def walk_block(block: object, frame: _LuaLocalFrame) -> None:
+        for stmt in _lua_block_body(block):
+            if isinstance(stmt, lua_nodes.LocalFunction):
+                walk_function(stmt, frame)
+                name = _lua_name_id(stmt.name)
+                if name:
+                    frame.locals_now.add(name)
+                    frame.later.discard(name)
+                continue
+            if isinstance(stmt, lua_nodes.LocalAssign):
+                walk_expr(stmt.values, frame)
+                for target in stmt.targets or []:
+                    name = _lua_name_id(target)
+                    if name:
+                        frame.locals_now.add(name)
+                        frame.later.discard(name)
+                continue
+            if isinstance(stmt, lua_nodes.Function):
+                if isinstance(stmt.name, lua_nodes.Index):
+                    walk_expr(stmt.name.value, frame)
+                walk_function(stmt, frame)
+                continue
+            if isinstance(stmt, lua_nodes.Method):
+                walk_expr(stmt.source, frame)
+                walk_function(stmt, frame, method=True)
+                continue
+            if isinstance(stmt, lua_nodes.Assign):
+                walk_expr(stmt.values, frame)
+                for target in stmt.targets or []:
+                    if not isinstance(target, lua_nodes.Name):
+                        walk_expr(target, frame)
+                continue
+            if isinstance(stmt, lua_nodes.Fornum):
+                walk_expr([stmt.start, stmt.stop, getattr(stmt, "step", None)], frame)
+                locals_now = set()
+                name = _lua_name_id(stmt.target)
+                if name:
+                    locals_now.add(name)
+                walk_block(stmt.body, _LuaLocalFrame(frame, locals_now, set(_lua_direct_local_names(stmt.body))))
+                continue
+            if isinstance(stmt, lua_nodes.Forin):
+                walk_expr(stmt.iter, frame)
+                locals_now = {_lua_name_id(target) for target in (stmt.targets or []) if _lua_name_id(target)}
+                walk_block(stmt.body, _LuaLocalFrame(frame, locals_now, set(_lua_direct_local_names(stmt.body))))
+                continue
+            if isinstance(stmt, lua_nodes.While):
+                walk_expr(stmt.test, frame)
+                walk_block(stmt.body, _LuaLocalFrame(frame, set(), set(_lua_direct_local_names(stmt.body))))
+                continue
+            if hasattr(lua_nodes, "Do") and isinstance(stmt, lua_nodes.Do):
+                walk_block(stmt.body, _LuaLocalFrame(frame, set(), set(_lua_direct_local_names(stmt.body))))
+                continue
+            if lua_nodes is not None and hasattr(lua_nodes, "Repeat") and isinstance(stmt, lua_nodes.Repeat):
+                body_frame = _LuaLocalFrame(frame, set(), set(_lua_direct_local_names(stmt.body)))
+                walk_block(stmt.body, body_frame)
+                walk_expr(stmt.test, body_frame)
+                continue
+            if isinstance(stmt, lua_nodes.If):
+                walk_expr(stmt.test, frame)
+                walk_block(stmt.body, _LuaLocalFrame(frame, set(), set(_lua_direct_local_names(stmt.body))))
+                walk_else(stmt.orelse, frame)
+                continue
+            walk_expr(stmt, frame)
+
+    walk_block(tree.body, _LuaLocalFrame(None, set(), set(_lua_direct_local_names(tree.body))))
+
+
 def check_markdown_links(errors: list[str], root: str | None = None) -> None:
     repo_root = Path(REPO_ROOT if root is None else root).resolve()
     sources = [repo_root / "AGENTS.md", repo_root / "README.md"]
@@ -1546,6 +1745,7 @@ def main(argv: list[str] | None = None) -> int:
             elif fn.endswith(".lua"):
                 check_lua_syntax(rel, text, errors)
                 check_lua_scope(rel, text, errors)
+                check_lua_local_order(rel, text, errors)
 
     check_version_consistency(errors)
     check_coop_sync_protocol(errors)
@@ -1568,7 +1768,7 @@ def main(argv: list[str] | None = None) -> int:
     print(
         f"OK: Validated {checked} addon files + knowledge governance & privacy gates "
         "(SuiteShell mirror, UTF-8 no-BOM, 100% GBK, no-CLEU, XML/TOC, real Lua syntax, "
-        "TOC/Lua version parity, CoopData contracts, WorldMap/AH taint guards, GoblinFlip contracts, AGENTS<=95L, "
+        "TOC/Lua version parity, Lua local-order, CoopData contracts, WorldMap/AH taint guards, GoblinFlip contracts, AGENTS<=95L, "
         "recursive docs routing, manifest freshness/ownership, local Markdown links)."
     )
     return 0

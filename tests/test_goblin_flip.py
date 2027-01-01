@@ -142,6 +142,83 @@ AuctionHouseFrame = {
 """
 
 
+FLIP_PANEL_STUBS = r"""
+local function new_region()
+    local region = { shown = true, text = "" }
+    function region:SetAllPoints() end
+    function region:SetColorTexture() end
+    function region:SetPoint() end
+    function region:SetFont() end
+    function region:GetFont() return "Fonts\\FRIZQT__.TTF", 12, "" end
+    function region:SetShadowColor() end
+    function region:SetShadowOffset() end
+    function region:SetText(value) self.text = value or "" end
+    function region:GetText() return self.text end
+    function region:SetJustifyH() end
+    function region:SetWordWrap() end
+    function region:Show() self.shown = true end
+    function region:Hide() self.shown = false end
+    function region:IsShown() return self.shown end
+    return region
+end
+
+created_frames = created_frames or {}
+CreateFrame = function(kind, name, parent)
+    local frame = {
+        events = {},
+        scripts = {},
+        shown = true,
+        kind = kind,
+        name = name,
+        parent = parent,
+    }
+    function frame:RegisterEvent(event) self.events[event] = true end
+    function frame:SetScript(script_kind, fn) self.scripts[script_kind] = fn end
+    function frame:HookScript(script_kind, fn)
+        self.hooks = self.hooks or {}
+        self.hooks[script_kind] = fn
+    end
+    function frame:Hide() self.shown = false end
+    function frame:Show() self.shown = true end
+    function frame:IsShown() return self.shown end
+    function frame:SetSize() end
+    function frame:SetHeight() end
+    function frame:SetPoint() end
+    function frame:ClearAllPoints() end
+    function frame:SetFrameStrata() end
+    function frame:SetClampedToScreen() end
+    function frame:EnableMouse() end
+    function frame:SetMovable() end
+    function frame:RegisterForDrag() end
+    function frame:RegisterForClicks() end
+    function frame:EnableMouseWheel() end
+    function frame:StartMoving() end
+    function frame:StopMovingOrSizing() end
+    function frame:GetPoint() return "CENTER", UIParent, "CENTER", 0, 0 end
+    function frame:GetLeft() return 100 end
+    function frame:GetRight() return 432 end
+    function frame:GetWidth() return 1920 end
+    function frame:CreateTexture() return new_region() end
+    function frame:CreateFontString() return new_region() end
+    created_frames[#created_frames + 1] = frame
+    if name then
+        _G[name] = frame
+    end
+    return frame
+end
+
+UIParent = CreateFrame("Frame", "UIParent")
+GameTooltip = {
+    SetOwner = function() end,
+    SetItemByID = function() end,
+    SetText = function() end,
+    AddLine = function() end,
+    Show = function() end,
+    Hide = function() end,
+}
+"""
+
+
 def _load_goblin():
     lua = LuaRuntime(unpack_returned_tuples=True)
     lua.execute(GOBLIN_STUBS)
@@ -169,6 +246,14 @@ def _load_goblin():
         """
     )
     return lua, lua.globals().ns
+
+
+def _load_goblin_with_panel():
+    lua, ns = _load_goblin()
+    lua.execute(FLIP_PANEL_STUBS)
+    loader = lua.eval("function(path, ns) assert(loadfile(path))(nil, ns) end")
+    loader(str(REPO_ROOT / "GoblinFlip" / "FlipPanel.lua"), ns)
+    return lua, ns
 
 
 def _settings(lua):
@@ -1097,6 +1182,68 @@ class GoblinFlipReplicateTimeoutTests(unittest.TestCase):
         self.assertFalse(bool(ns.scanState.waiting))
         self.assertEqual(int(ns.lastAggregates[2589].listingCount), 1)
         self.assertEqual(int(ns.lastAggregates[2589].minUnit), 40)
+
+
+class GoblinFlipPanelRuntimeTests(unittest.TestCase):
+    def test_refresh_renders_deals_and_right_click_dismisses_row(self):
+        lua, ns = _load_goblin_with_panel()
+        lua.execute(
+            """
+            ns.lastDeals = {
+                {
+                    kind = "VENDOR", tag = "[卖店]", itemID = 2589, name = "亚麻布",
+                    buyQty = 10, count = 10, totalCost = 400, buyoutPrice = 400,
+                    unitBuyout = 40, vendorSellPrice = 50, netProfit = 100, refUnit = 50,
+                },
+                {
+                    kind = "GAP", tag = "[断层]", itemID = 2776, name = "金矿石",
+                    buyQty = 8, count = 8, totalCost = 8000, buyoutPrice = 8000,
+                    unitBuyout = 1000, nextWallPrice = 1800, sellPrice = 1799, netProfit = 2000,
+                },
+                {
+                    kind = "SNIPE", tag = "[抄底]", itemID = 4306, name = "图样",
+                    buyQty = 1, count = 1, totalCost = 4000, buyoutPrice = 4000,
+                    unitBuyout = 4000, refUnit = 10000, sellPrice = 10000, netProfit = 5500,
+                },
+            }
+            """
+        )
+        lua.execute("ns:InitFlipPanel(); ns:ShowFlipPanel(); ns:RefreshFlipPanel()")
+        self.assertIsNotNone(ns.flipPanel)
+        self.assertTrue(bool(ns.flipPanel.shown))
+
+        def visible_rows():
+            rows = []
+            frames = lua.globals().created_frames
+            for i in range(1, len(frames) + 1):
+                frame = frames[i]
+                if frame.deal is not None and bool(frame.shown):
+                    rows.append(frame)
+            return rows
+
+        rows = visible_rows()
+        self.assertEqual(len(rows), 3)
+        line1 = [str(row.line1.text) for row in rows]
+        line2 = [str(row.line2.text) for row in rows]
+        self.assertTrue(any("[卖店]" in text and "亚麻布" in text for text in line1), line1)
+        self.assertTrue(any("[断层]" in text and "金矿石" in text for text in line1), line1)
+        self.assertTrue(any("[抄底]" in text and "图样" in text for text in line1), line1)
+        self.assertTrue(any("卖店净赚" in text for text in line2), line2)
+        self.assertTrue(any("净赚" in text for text in line2), line2)
+        self.assertFalse(bool(ns.flipPanel.emptyText.shown))
+
+        vendor_row = next(row for row in rows if row.deal.kind == "VENDOR")
+        vendor_row.scripts["OnClick"](vendor_row, "RightButton")
+        remaining = visible_rows()
+        remaining_kinds = [str(row.deal.kind) for row in remaining]
+        self.assertEqual(len(remaining), 2)
+        self.assertNotIn("VENDOR", remaining_kinds)
+        self.assertIn("GAP", remaining_kinds)
+        self.assertIn("SNIPE", remaining_kinds)
+
+        lua.execute("ns:RefreshFlipPanel()")
+        remaining_after_refresh = [str(row.deal.kind) for row in visible_rows()]
+        self.assertEqual(remaining_after_refresh, remaining_kinds)
 
 
 class GoblinFlipPanelContractTests(unittest.TestCase):
