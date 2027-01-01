@@ -1034,11 +1034,16 @@ function ns:InitRouteTracker()
         WorldMapFrame:HookScript("OnShow", function()
             -- 每次在副本内重新按 M 打开地图，默认优先展示副本平面图
             bypassToWorldMap = false
-            viewingFloor = nil
+            -- 排队预览或集合信号已选好楼层时保留，避免 OnShow 把 ping 楼层清掉
+            if not previewDungeonKey then
+                viewingFloor = nil
+            end
             ns:RefreshDungeonMapPins(true)
         end)
         WorldMapFrame:HookScript("OnHide", function()
             previewDungeonKey = nil
+            lastMapID = nil
+            lastCanvasW, lastCanvasH = 0, 0
             SetSuiteDungeonMapFlag(false)
             HideDungeonBoardAll()
             if mapSwitchBtn then

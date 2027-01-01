@@ -155,10 +155,14 @@ function ns:InitWorldMapPins()
     end
 
     -- 工具条挂到 UIParent，只锚到大地图；禁止把子框体挂到 WorldMapFrame / ScrollContainer。
+    -- 锚点用 ScrollContainer，避免 GetCanvas() 随平移缩放把工具条拖出可视区域。
+    local function GetWorldMapToolbarAnchor()
+        return WorldMapFrame.ScrollContainer or WorldMapFrame.BorderFrame or WorldMapFrame
+    end
     toolbarFrame = CreateFrame("Frame", "RareHunterWorldMapToolbar", UIParent)
     toolbarFrame:SetSize(224, 24)
     toolbarFrame:SetFrameStrata("HIGH")
-    local anchor = (WorldMapFrame.GetCanvas and WorldMapFrame:GetCanvas()) or WorldMapFrame
+    local anchor = GetWorldMapToolbarAnchor()
     toolbarFrame:SetPoint("BOTTOMLEFT", anchor, "BOTTOMLEFT", 28, 16)
     toolbarFrame:SetFrameLevel((anchor.GetFrameLevel and anchor:GetFrameLevel() or 1) + 50)
     toolbarFrame:Hide()
@@ -167,10 +171,10 @@ function ns:InitWorldMapPins()
         if not toolbarFrame or not WorldMapFrame then
             return
         end
-        local canvas = WorldMapFrame.GetCanvas and WorldMapFrame:GetCanvas() or WorldMapFrame
+        local mapAnchor = GetWorldMapToolbarAnchor()
         toolbarFrame:ClearAllPoints()
-        toolbarFrame:SetPoint("BOTTOMLEFT", canvas, "BOTTOMLEFT", 28, 16)
-        toolbarFrame:SetFrameLevel((canvas.GetFrameLevel and canvas:GetFrameLevel() or 1) + 50)
+        toolbarFrame:SetPoint("BOTTOMLEFT", mapAnchor, "BOTTOMLEFT", 28, 16)
+        toolbarFrame:SetFrameLevel((mapAnchor.GetFrameLevel and mapAnchor:GetFrameLevel() or 1) + 50)
     end
 
     local ok1, guideBtn = pcall(CreateFrame, "Button", nil, toolbarFrame, "SharedButtonSmallTemplate")
@@ -242,6 +246,10 @@ function ns:InitWorldMapPins()
             lastRenderedMapID = nil
             AnchorWorldMapToolbar()
             ns:RefreshWorldMapPins(true)
+            local mapID = WorldMapFrame.GetMapID and WorldMapFrame:GetMapID() or nil
+            if ns.IsRareCanvasVisible and ns:IsRareCanvasVisible() then
+                ns:RefreshZoneGuide(mapID)
+            end
         end)
     end
 end

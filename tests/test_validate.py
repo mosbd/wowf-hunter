@@ -116,6 +116,14 @@ class WorldMapTaintGuardTests(unittest.TestCase):
             "chat_link.lua": 'ChatEdit_InsertLink("link")\n',
             "parent_map.lua": 'CreateFrame("Frame", nil, WorldMapFrame)\n',
             "parent_scroll.lua": 'CreateFrame("Frame", nil, WorldMapFrame.ScrollContainer)\n',
+            "parent_alias.lua": (
+                "local mapContainer = WorldMapFrame.ScrollContainer or WorldMapFrame.BorderFrame or WorldMapFrame\n"
+                'CreateFrame("Frame", nil, mapContainer)\n'
+            ),
+            "pcall_toggle.lua": "pcall(ToggleWorldMap)\n",
+            "pcall_quest.lua": "pcall(QuestMapFrame_OpenToQuestDetails, 12)\n",
+            "pcall_show.lua": "pcall(ShowUIPanel, WorldMapFrame)\n",
+            "pcall_parent.lua": 'pcall(CreateFrame, "Frame", nil, WorldMapFrame)\n',
             "write_field.lua": "WorldMapFrame._hcOverlay = true\n",
             "write_canvas.lua": "WorldMapFrame:GetCanvas().customPin = true\n",
             "canvas_setscript.lua": 'WorldMapFrame:GetCanvas():SetScript("OnMouseUp", function() end)\n',
@@ -137,6 +145,7 @@ class WorldMapTaintGuardTests(unittest.TestCase):
         source = (
             "local canvas = WorldMapFrame:GetCanvas()\n"
             'local overlay = CreateFrame("Frame", nil, canvas)\n'
+            'local direct = CreateFrame("Frame", nil, WorldMapFrame:GetCanvas())\n'
             'WorldMapFrame:HookScript("OnShow", function() end)\n'
             'hooksecurefunc(WorldMapFrame, "OnMapChanged", function() end)\n'
         )
