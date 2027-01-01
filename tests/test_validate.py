@@ -99,6 +99,39 @@ class LuaSyntaxTests(unittest.TestCase):
         validate.check_lua_scope("probe.lua", source, errors)
         self.assertEqual(errors, [])
 
+    def test_rejects_call_to_later_camelcase_local_function(self):
+        source = (
+            "local function VisibleDeals()\n"
+            "  return DealKey({})\n"
+            "end\n"
+            "local function DealKey(deal)\n"
+            "  return tostring(deal)\n"
+            "end\n"
+        )
+        errors: list[str] = []
+        validate.check_lua_local_order("probe.lua", source, errors)
+        self.assertTrue(any(error.startswith("[LUA-LOCAL-ORDER]") and "DealKey" in error for error in errors), errors)
+
+    def test_local_order_accepts_forward_declaration_and_prior_definition(self):
+        source = (
+            "local QueryCurrentItem\n"
+            "local function Advance()\n"
+            "  QueryCurrentItem()\n"
+            "end\n"
+            "local function DealKey(deal)\n"
+            "  return tostring(deal)\n"
+            "end\n"
+            "local function VisibleDeals(deal)\n"
+            "  return DealKey(deal)\n"
+            "end\n"
+            "QueryCurrentItem = function()\n"
+            "  Advance()\n"
+            "end\n"
+        )
+        errors: list[str] = []
+        validate.check_lua_local_order("probe.lua", source, errors)
+        self.assertEqual(errors, [])
+
 
 class WorldMapTaintGuardTests(unittest.TestCase):
     def test_repository_lua_has_no_worldmap_taint_patterns(self):

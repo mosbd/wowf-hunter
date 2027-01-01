@@ -48,6 +48,16 @@ local function MakeButton(parent, w, h, text)
     return btn
 end
 
+local function DealKey(deal)
+    return tostring(deal.kind or "")
+        .. ":"
+        .. tostring(deal.itemID)
+        .. ":"
+        .. tostring(deal.totalCost or deal.buyoutPrice)
+        .. ":"
+        .. tostring(deal.buyQty or deal.count)
+end
+
 local function VisibleDeals()
     local src = ns.lastDeals or {}
     local out = {}
@@ -61,16 +71,6 @@ local function VisibleDeals()
         end
     end
     return out
-end
-
-local function DealKey(deal)
-    return tostring(deal.kind or "")
-        .. ":"
-        .. tostring(deal.itemID)
-        .. ":"
-        .. tostring(deal.totalCost or deal.buyoutPrice)
-        .. ":"
-        .. tostring(deal.buyQty or deal.count)
 end
 
 local function FormatDealAction(deal)
