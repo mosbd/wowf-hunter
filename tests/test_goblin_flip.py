@@ -28,8 +28,10 @@ CreateFrame = function()
 end
 
 timers = {}
+timer_delays = {}
 C_Timer = {
-    After = function(_, fn)
+    After = function(delay, fn)
+        timer_delays[#timer_delays + 1] = delay
         timers[#timers + 1] = fn
     end,
 }
@@ -801,6 +803,77 @@ class GoblinFlipWatchlistScanTests(unittest.TestCase):
         self.assertEqual(int(ns.db.priceHistory[2589].seenScans), 1)
         frame.scripts["OnEvent"](frame, "COMMODITY_SEARCH_RESULTS_UPDATED", 2589)
         self.assertEqual(int(ns.db.priceHistory[2589].seenScans), 1)
+
+    def test_throttle_retry_polls_without_ready_event(self):
+        lua, ns = _load_goblin()
+        _hide_builtin_watchlist(lua, keep=(2770, 2771, 2772, 2840, 2841))
+        lua.execute(
+            """
+            scan_status = ""
+            refresh_count = 0
+            throttle_ready = true
+            ns.SetScanStatus = function(_, text) scan_status = text end
+            ns.RefreshFlipPanel = function()
+                refresh_count = (refresh_count or 0) + 1
+            end
+            """
+        )
+        self.assertTrue(ns.StartWatchlistScan())
+        queries = [int(x) for x in lua.globals().search_queries.values()]
+        self.assertEqual(queries, [2770])
+
+        def fire_pending_once():
+            lua.execute(
+                """
+                local pending = timers
+                timers = {}
+                for i = 1, #pending do
+                    pending[i]()
+                end
+                """
+            )
+
+        for item_id, expected in (
+            (2770, [2770, 2771]),
+            (2771, [2770, 2771, 2772]),
+            (2772, [2770, 2771, 2772, 2840]),
+        ):
+            ns.OnWatchlistSearchResult(item_id, None)
+            fire_pending_once()
+            queries = [int(x) for x in lua.globals().search_queries.values()]
+            self.assertEqual(queries, expected)
+
+        lua.execute("throttle_ready = false")
+        ns.OnWatchlistSearchResult(2840, None)
+        fire_pending_once()
+        queries = [int(x) for x in lua.globals().search_queries.values()]
+        self.assertEqual(queries, [2770, 2771, 2772, 2840])
+        self.assertTrue(bool(ns.IsWatchlistScanRunning()))
+        self.assertTrue(bool(ns.watchState.waitingThrottle))
+        self.assertEqual(lua.globals().scan_status, "硬通货 5/5 等待限流")
+        self.assertGreater(int(lua.globals().refresh_count), 0)
+        delays = [float(x) for x in lua.globals().timer_delays.values()]
+        self.assertIn(0.5, delays)
+        self.assertEqual(float(ns.THROTTLE_RETRY_SEC), 0.5)
+
+        # AUCTION_HOUSE_THROTTLED_SYSTEM_READY never fires; retry must keep polling.
+        lua.execute("flush_timers(3)")
+        queries = [int(x) for x in lua.globals().search_queries.values()]
+        self.assertEqual(queries, [2770, 2771, 2772, 2840])
+        self.assertTrue(bool(ns.IsWatchlistScanRunning()))
+        self.assertTrue(bool(ns.watchState.waitingThrottle))
+
+        lua.execute("throttle_ready = true")
+        fire_pending_once()
+        queries = [int(x) for x in lua.globals().search_queries.values()]
+        self.assertEqual(queries, [2770, 2771, 2772, 2840, 2841])
+        self.assertFalse(bool(ns.watchState.waitingThrottle))
+
+        ns.OnWatchlistSearchResult(2841, None)
+        lua.execute("flush_timers(10)")
+        self.assertFalse(bool(ns.IsWatchlistScanRunning()))
+        printed = [str(msg) for msg in lua.globals().printed.values()]
+        self.assertTrue(any("硬通货扫描完成" in msg for msg in printed), printed)
 
 
 class GoblinFlipReplicateTimeoutTests(unittest.TestCase):

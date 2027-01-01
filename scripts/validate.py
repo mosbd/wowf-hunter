@@ -643,6 +643,10 @@ def check_goblin_flip_contract(errors: list[str], root: str | None = None) -> No
         "AUCTION_HOUSE_THROTTLED_SYSTEM_READY",
         "WATCH_PACE_SEC",
         "WATCH_ITEM_TIMEOUT_SEC",
+        "THROTTLE_RETRY_SEC",
+        "throttleTimerPending",
+        "IsThrottledMessageSystemReady",
+        "等待限流",
         "unitPrice",
         "buyoutAmount",
     ):

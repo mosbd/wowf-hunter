@@ -6,9 +6,13 @@ local _, ns = ...
 -- 精扫走 C_AuctionHouse.SendSearchQuery(itemKey, sorts, false)，itemKey 由
 -- MakeItemKey(itemID) 生成。接口缺失时只提示，不改走 QueryAuctionItems。
 -- 队列一次只查 1 个 itemID；等 COMMODITY_SEARCH_RESULTS_UPDATED 或
--- ITEM_SEARCH_RESULTS_UPDATED，若系统限流则等 AUCTION_HOUSE_THROTTLED_SYSTEM_READY。
--- 每件间隔 WATCH_PACE_SEC（0.35s），单件超时 WATCH_ITEM_TIMEOUT_SEC（3s）后跳过，
--- 避免 0 挂单卡死队列。AUCTION_HOUSE_CLOSED 或点【停止扫描】立即收束。
+-- ITEM_SEARCH_RESULTS_UPDATED。IsThrottledMessageSystemReady() 为假时进入等待，
+-- 刷新状态「硬通货 n/N 等待限流」，并以 THROTTLE_RETRY_SEC（0.5s）轮询重试；
+-- 同时保留 AUCTION_HOUSE_THROTTLED_SYSTEM_READY 作为即时唤醒（该事件在 1.60.1
+-- 可能漏发或早于检查触发）。throttleTimerPending 防止叠加重试定时器。
+-- 每件间隔 WATCH_PACE_SEC（0.5s），单件超时 WATCH_ITEM_TIMEOUT_SEC（3s）后跳过，
+-- 避免 0 挂单或 SendSearchQuery 被限流静默丢弃后卡死队列。
+-- AUCTION_HOUSE_CLOSED 或点【停止扫描】立即收束。
 -- 商品价层读 GetNumCommoditySearchResults / GetCommoditySearchResultInfo
 -- （unitPrice + quantity）；非商品回退 GetNumItemSearchResults /
 -- GetItemSearchResultInfo（buyoutAmount 为该条总价，quantity 为堆叠数）。
@@ -17,17 +21,20 @@ local _, ns = ...
 -- lastSnapshot，不额外发查询。
 -- ============================================================================
 
-local WATCH_PACE_SEC = 0.35
+local WATCH_PACE_SEC = 0.5
 local WATCH_ITEM_TIMEOUT_SEC = 3
+local THROTTLE_RETRY_SEC = 0.5
 local PASSIVE_DEDUPE_SEC = 2
 
 ns.WATCH_PACE_SEC = WATCH_PACE_SEC
 ns.WATCH_ITEM_TIMEOUT_SEC = WATCH_ITEM_TIMEOUT_SEC
+ns.THROTTLE_RETRY_SEC = THROTTLE_RETRY_SEC
 
 local watchState = {
     running = false,
     waitingThrottle = false,
     waitingResult = false,
+    throttleTimerPending = false,
     index = 0,
     total = 0,
     currentItemID = nil,
@@ -265,6 +272,7 @@ local function FinishWatchlistScan(stopped)
     watchState.running = false
     watchState.waitingResult = false
     watchState.waitingThrottle = false
+    watchState.throttleTimerPending = false
     watchState.currentItemID = nil
     local nowStamp = (_G.time and time()) or 0
     ns.evalPriceHistory = SnapshotHistory()
@@ -332,12 +340,25 @@ local function SendCurrentQuery(token)
             if ns.SetScanStatus then
                 ns:SetScanStatus("硬通货 " .. tostring(watchState.index) .. "/" .. tostring(watchState.total) .. " 等待限流")
             end
+            if ns.RefreshFlipPanel then
+                ns:RefreshFlipPanel()
+            end
+            if not watchState.throttleTimerPending then
+                watchState.throttleTimerPending = true
+                After(THROTTLE_RETRY_SEC, function()
+                    watchState.throttleTimerPending = false
+                    if watchState.running and token == watchState.token and watchState.waitingThrottle then
+                        SendCurrentQuery(token)
+                    end
+                end)
+            end
             return
         end
     end
     local itemID = watchState.queue[watchState.index]
     watchState.currentItemID = itemID
     watchState.waitingThrottle = false
+    watchState.throttleTimerPending = false
     watchState.waitingResult = true
     local mok, itemKey = pcall(api.MakeItemKey, itemID)
     if not mok or itemKey == nil or ns.IsSecret(itemKey) then
@@ -419,6 +440,7 @@ function ns.StartWatchlistScan()
     watchState.running = true
     watchState.waitingResult = false
     watchState.waitingThrottle = false
+    watchState.throttleTimerPending = false
     watchState.queue = queue
     watchState.total = #queue
     watchState.index = 1
