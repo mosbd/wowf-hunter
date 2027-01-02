@@ -4,8 +4,17 @@ local _, ns = ...
 -- GoblinFlip 卖店队列契约
 --
 -- 左键 [卖店] 成交行写入 GoblinFlipDB.vendorQueue[itemID] =
---   { name, unitVendor, addedAt }。DISENCHANT / GAP / SNIPE 不得入队。
+--   { name, unitVendor, addedAt, remainingQty, graceUntil }。
+--   DISENCHANT / GAP / SNIPE 不得入队。
 -- 超过 86400 秒的条目自动剔除。
+-- 安全买 1 件每成功 PlaceBid 一次，remainingQty +1；卖出时按该格
+--   实际 stackCount 扣减并钳到 0。remainingQty > 0 时即使背包暂时
+--   为 0 也保留条目（仍受 24 小时 TTL 约束），方便邮箱分批取货。
+-- FinishSell / AbortSell 后若背包已无该 itemID，且没有 remainingQty
+--   或 remainingQty 刚到 0，不立刻删除，写入 graceUntil = now + 120。
+--   2 分钟内再卖完一批则滑动刷新 graceUntil。PruneVendorQueue 在
+--   graceUntil 到期且背包仍为 0 时剔除。背包无可卖格子时浮窗仍隐藏。
+-- 清 / /gf vqueue clear 立即清空，不受宽限或 remainingQty 影响。
 -- 打开商人时只显示浮窗，禁止在 MERCHANT_SHOW 时静默卖出。
 -- 可卖格子必须同时满足：itemID 在未过期队列中、not ns.IsNonVendorItem、
 --   未锁定、not hasNoValue、单位卖店价 > 0。
@@ -20,6 +29,7 @@ local _, ns = ...
 -- ============================================================================
 
 local QUEUE_TTL_SEC = 86400
+local QUEUE_GRACE_SEC = 120
 local SELL_BATCH = 6
 local SELL_PACE_SEC = 0.35
 local SELL_STALL_LIMIT = 3
@@ -35,6 +45,7 @@ local pendingShow = false
 local lastRemainingSlots = nil
 local stallTicks = 0
 local pendingSoldRows = nil
+local BagHasItemID
 
 local function Now()
     if _G.time then
@@ -84,6 +95,24 @@ local function QueueEntry(itemID, db)
     return entry
 end
 
+local function RemainingQty(entry)
+    if type(entry) ~= "table" then
+        return nil
+    end
+    if entry.remainingQty == nil then
+        return nil
+    end
+    local n = tonumber(entry.remainingQty)
+    if not n then
+        return 0
+    end
+    n = math.floor(n)
+    if n < 0 then
+        return 0
+    end
+    return n
+end
+
 function ns.PruneVendorQueue(now, db)
     now = tonumber(now) or Now()
     local queue = EnsureQueue(db)
@@ -92,11 +121,25 @@ function ns.PruneVendorQueue(now, db)
     end
     local removed = 0
     for key, entry in pairs(queue) do
-        local addedAt = 0
-        if type(entry) == "table" then
-            addedAt = tonumber(entry.addedAt) or 0
+        local drop = false
+        if type(entry) ~= "table" then
+            drop = true
+        else
+            local addedAt = tonumber(entry.addedAt) or 0
+            if (now - addedAt) > QUEUE_TTL_SEC then
+                drop = true
+            else
+                local remaining = RemainingQty(entry)
+                local graceUntil = tonumber(entry.graceUntil)
+                if (remaining == nil or remaining <= 0) and graceUntil and now >= graceUntil then
+                    local itemID = SafeNumber(key)
+                    if (not itemID or not BagHasItemID or not BagHasItemID(itemID)) then
+                        drop = true
+                    end
+                end
+            end
         end
-        if type(entry) ~= "table" or (now - addedAt) > QUEUE_TTL_SEC then
+        if drop then
             queue[key] = nil
             removed = removed + 1
         end
@@ -147,15 +190,40 @@ function ns.EnqueueVendorItem(itemID, name, unitVendor)
     else
         label = tostring(label)
     end
+    local prev = queue[itemID] or queue[tostring(itemID)]
+    local remainingQty = RemainingQty(prev)
     queue[itemID] = {
         name = label,
         unitVendor = math.max(0, math.floor(SafeNumber(unitVendor) or 0)),
         addedAt = Now(),
     }
+    if remainingQty ~= nil then
+        queue[itemID].remainingQty = remainingQty
+    end
     queue[tostring(itemID)] = nil
     if ns.Print then
         ns:Print("已加入卖店队列：" .. label)
     end
+    return true
+end
+
+function ns.NoteVendorQueueBought(itemID, qty)
+    itemID = SafeNumber(itemID)
+    if not itemID or itemID <= 0 then
+        return false
+    end
+    itemID = math.floor(itemID)
+    qty = math.floor(SafeNumber(qty) or 1)
+    if qty < 1 then
+        qty = 1
+    end
+    local entry = QueueEntry(itemID)
+    if not entry then
+        return false
+    end
+    local remaining = RemainingQty(entry) or 0
+    entry.remainingQty = remaining + qty
+    entry.graceUntil = nil
     return true
 end
 
@@ -387,7 +455,7 @@ function ns.CollectEligibleVendorSlots()
     return slots, totalCopper
 end
 
-local function BagHasItemID(itemID)
+BagHasItemID = function(itemID)
     itemID = SafeNumber(itemID)
     if not itemID then
         return false
@@ -405,21 +473,51 @@ local function BagHasItemID(itemID)
     return false
 end
 
+local function CreditSoldRemaining(itemID, count)
+    local entry = QueueEntry(itemID)
+    if not entry then
+        return
+    end
+    local remaining = RemainingQty(entry)
+    if remaining == nil then
+        return
+    end
+    count = math.floor(SafeNumber(count) or 1)
+    if count < 1 then
+        count = 1
+    end
+    remaining = remaining - count
+    if remaining < 0 then
+        remaining = 0
+    end
+    entry.remainingQty = remaining
+end
+
 function ns.CleanupSoldVendorQueue()
     ns.PruneVendorQueue()
     local queue = EnsureQueue()
     if not queue then
         return
     end
+    local now = Now()
     local drop = {}
     for key, entry in pairs(queue) do
-        if type(entry) == "table" then
-            local itemID = SafeNumber(key)
-            if itemID and not BagHasItemID(itemID) then
-                drop[#drop + 1] = key
-            end
-        else
+        if type(entry) ~= "table" then
             drop[#drop + 1] = key
+        else
+            local itemID = SafeNumber(key)
+            if not itemID then
+                drop[#drop + 1] = key
+            elseif BagHasItemID(itemID) then
+                entry.graceUntil = nil
+            else
+                local remaining = RemainingQty(entry)
+                if remaining ~= nil and remaining > 0 then
+                    entry.graceUntil = nil
+                else
+                    entry.graceUntil = now + QUEUE_GRACE_SEC
+                end
+            end
         end
     end
     for i = 1, #drop do
@@ -524,6 +622,7 @@ local function CreditPendingSoldRows()
         if row and not SlotStillHolds(row.bag, row.slot, row.itemID) then
             sellSoldSlots = sellSoldSlots + 1
             sellCopper = sellCopper + (row.copper or 0)
+            CreditSoldRemaining(row.itemID, row.stackCount)
         end
     end
     pendingSoldRows = nil
@@ -764,6 +863,7 @@ local function OnMerchantClosed()
 end
 
 local function OnBagUpdateDelayed()
+    ns.PruneVendorQueue()
     if not MerchantIsOpen() then
         return
     end
