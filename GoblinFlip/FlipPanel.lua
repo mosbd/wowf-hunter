@@ -627,6 +627,8 @@ function ns:InitFlipPanel()
 
     local title = MakeFont(panel, 14)
     title:SetPoint("TOPLEFT", panel, "TOPLEFT", 12, -10)
+    title:SetJustifyH("LEFT")
+    title:SetWordWrap(false)
     title:SetText("GoblinFlip v" .. tostring(ns.VERSION or ns.ADDON_VER or ""))
     panel.title = title
 
@@ -646,9 +648,13 @@ function ns:InitFlipPanel()
         RefreshHeatmapButton()
     end)
     panel.heatmapBtn = heatmapBtn
+    title:SetPoint("RIGHT", heatmapBtn, "LEFT", -6, 0)
 
     local capitalLine = MakeFont(panel, 12)
     capitalLine:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -6)
+    capitalLine:SetPoint("RIGHT", panel, "RIGHT", -12, 0)
+    capitalLine:SetJustifyH("LEFT")
+    capitalLine:SetWordWrap(false)
     panel.capitalLine = capitalLine
 
     local minusBtn = MakeButton(panel, 22, 18, "-")
@@ -756,6 +762,7 @@ function ns:InitFlipPanel()
     statusLine:SetPoint("TOPLEFT", watchBtn, "BOTTOMLEFT", 0, -6)
     statusLine:SetPoint("RIGHT", panel, "RIGHT", -12, 0)
     statusLine:SetJustifyH("LEFT")
+    statusLine:SetWordWrap(false)
     panel.statusLine = statusLine
 
     local filterTabs = {}
@@ -792,8 +799,11 @@ function ns:InitFlipPanel()
     panel.list = list
 
     local emptyText = MakeFont(list, 12)
-    emptyText:SetPoint("CENTER", list, "CENTER", 0, 0)
-    emptyText:SetText("暂无捡漏结果。可先扫硬通货，或改总利/单次，也可用 /gf minprofit")
+    emptyText:SetPoint("LEFT", list, "LEFT", 12, 0)
+    emptyText:SetPoint("RIGHT", list, "RIGHT", -12, 0)
+    emptyText:SetJustifyH("CENTER")
+    emptyText:SetWordWrap(true)
+    emptyText:SetText("暂无捡漏。可先扫硬通货，或改总利/单次，也可用 /gf minprofit")
     panel.emptyText = emptyText
 
     for slot = 1, VISIBLE_ROWS do

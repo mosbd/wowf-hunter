@@ -157,18 +157,20 @@ AuctionHouseFrame = {
 
 FLIP_PANEL_STUBS = r"""
 local function new_region()
-    local region = { shown = true, text = "" }
+    local region = { shown = true, text = "", points = {} }
     function region:SetAllPoints() end
     function region:SetColorTexture() end
-    function region:SetPoint() end
+    function region:SetPoint(point, rel, relPoint, x, y)
+        self.points[#self.points + 1] = { point, rel, relPoint, x or 0, y or 0 }
+    end
     function region:SetFont() end
     function region:GetFont() return "Fonts\\FRIZQT__.TTF", 12, "" end
     function region:SetShadowColor() end
     function region:SetShadowOffset() end
     function region:SetText(value) self.text = value or "" end
     function region:GetText() return self.text end
-    function region:SetJustifyH() end
-    function region:SetWordWrap() end
+    function region:SetJustifyH(value) self.justifyH = value end
+    function region:SetWordWrap(value) self.wordWrap = value and true or false end
     function region:Show() self.shown = true end
     function region:Hide() self.shown = false end
     function region:IsShown() return self.shown end
@@ -194,9 +196,15 @@ CreateFrame = function(kind, name, parent)
     function frame:Hide() self.shown = false end
     function frame:Show() self.shown = true end
     function frame:IsShown() return self.shown end
-    function frame:SetSize() end
-    function frame:SetHeight() end
-    function frame:SetPoint() end
+    function frame:SetSize(w, h)
+        self.width = w
+        self.height = h
+    end
+    function frame:SetHeight(h) self.height = h end
+    function frame:SetPoint(point, rel, relPoint, x, y)
+        self.points = self.points or {}
+        self.points[#self.points + 1] = { point, rel, relPoint, x or 0, y or 0 }
+    end
     function frame:ClearAllPoints() end
     function frame:SetFrameStrata() end
     function frame:SetClampedToScreen() end
@@ -1749,13 +1757,13 @@ class GoblinFlipPanelContractTests(unittest.TestCase):
         self.assertNotIn("AuctionHouseFrame,", panel)
         self.assertNotIn('SetScript("OnShow"', panel)
         toc = (REPO_ROOT / "GoblinFlip" / "GoblinFlip.toc").read_text(encoding="utf-8")
-        self.assertIn("## Version: 0.5.1", toc)
+        self.assertIn("## Version: 0.5.2", toc)
         self.assertIn("Watchlist.lua", toc)
         self.assertIn("Disenchant.lua", toc)
         self.assertIn("WatchlistScanner.lua", toc)
         self.assertIn("VendorSeller.lua", toc)
         core = (REPO_ROOT / "GoblinFlip" / "Core.lua").read_text(encoding="utf-8")
-        self.assertIn('ADDON_VER = "0.5.1"', core)
+        self.assertIn('ADDON_VER = "0.5.2"', core)
 
 
 def _use_v031_defaults(lua):
@@ -2381,7 +2389,7 @@ class GoblinFlipV040BrowseAndGuardTests(unittest.TestCase):
             """
         )
         lua.execute("ns:InitFlipPanel(); ns:ShowFlipPanel(); ns:RefreshFlipPanel()")
-        self.assertEqual(str(ns.ADDON_VER), "0.5.1")
+        self.assertEqual(str(ns.ADDON_VER), "0.5.2")
         self.assertTrue(bool(ns.flipPanel.shown))
         self.assertIn("全服扫描", str(ns.flipPanel.scanBtn.label.text))
         rows = []
@@ -2394,7 +2402,7 @@ class GoblinFlipV040BrowseAndGuardTests(unittest.TestCase):
         self.assertTrue(any("[卖店]" in text and "亚麻布" in text for text in line1), line1)
         self.assertTrue(any("[拆魔]" in text and "精制秘银胸甲" in text for text in line1), line1)
         toc = (REPO_ROOT / "GoblinFlip" / "GoblinFlip.toc").read_text(encoding="utf-8")
-        self.assertIn("## Version: 0.5.1", toc)
+        self.assertIn("## Version: 0.5.2", toc)
 
 
 def _enable_incremental_browse_api(lua):
@@ -3489,10 +3497,10 @@ class GoblinFlipV048PanelThresholdTests(unittest.TestCase):
 
     def test_panel_header_shows_loaded_version(self):
         lua, ns = self._ready_panel()
-        self.assertEqual(str(ns.VERSION), "0.5.1")
-        self.assertEqual(str(ns.ADDON_VER), "0.5.1")
-        self.assertIn("v0.5.1", str(ns.flipPanel.title.text))
-        self.assertIn("GoblinFlip v0.5.1", str(ns.flipPanel.title.text))
+        self.assertEqual(str(ns.VERSION), "0.5.2")
+        self.assertEqual(str(ns.ADDON_VER), "0.5.2")
+        self.assertIn("v0.5.2", str(ns.flipPanel.title.text))
+        self.assertIn("GoblinFlip v0.5.2", str(ns.flipPanel.title.text))
 
     def test_panel_shows_initial_minprofit_and_minunit_in_silver(self):
         lua, ns = self._ready_panel()
@@ -4556,6 +4564,122 @@ class GoblinFlipVendorSellerTests(unittest.TestCase):
         self.assertEqual(_sold_item_ids(lua), [2589])
         handler("vqueue clear")
         self.assertEqual(_queue_ids(ns), [])
+
+
+def _lua_same(lua, left, right):
+    return bool(lua.eval("function(a, b) return a == b end")(left, right))
+
+
+def _layout_points(region):
+    points = []
+    stored = region.points
+    if stored is None:
+        return points
+    for i in range(1, len(stored) + 1):
+        row = stored[i]
+        points.append(
+            (
+                str(row[1]),
+                row[2],
+                str(row[3]) if row[3] is not None else None,
+                float(row[4] or 0),
+                float(row[5] or 0),
+            )
+        )
+    return points
+
+
+def _has_layout_point(lua, region, point, relative, relative_point, x, y):
+    for item in _layout_points(region):
+        if (
+            item[0] == point
+            and _lua_same(lua, item[1], relative)
+            and item[2] == relative_point
+            and item[3] == x
+            and item[4] == y
+        ):
+            return True
+    return False
+
+
+class GoblinFlipTextBoundsTests(unittest.TestCase):
+    def test_flip_panel_dynamic_text_stays_inside_frame(self):
+        lua, ns = _load_goblin_with_panel()
+        lua.execute("ns:InitFlipPanel(); ns:ShowFlipPanel(); ns:RefreshFlipPanel()")
+        panel = ns.flipPanel
+        empty = panel.emptyText
+        self.assertTrue(_has_layout_point(lua, empty, "LEFT", panel.list, "LEFT", 12, 0))
+        self.assertTrue(_has_layout_point(lua, empty, "RIGHT", panel.list, "RIGHT", -12, 0))
+        self.assertFalse(_has_layout_point(lua, empty, "CENTER", panel.list, "CENTER", 0, 0))
+        self.assertEqual(str(empty.justifyH), "CENTER")
+        self.assertTrue(bool(empty.wordWrap))
+        self.assertIn("/gf minprofit", str(empty.text))
+        self.assertTrue(bool(empty.shown))
+
+        capital = panel.capitalLine
+        self.assertTrue(_has_layout_point(lua, capital, "TOPLEFT", panel.title, "BOTTOMLEFT", 0, -6))
+        self.assertTrue(_has_layout_point(lua, capital, "RIGHT", panel, "RIGHT", -12, 0))
+        self.assertEqual(str(capital.justifyH), "LEFT")
+        self.assertFalse(bool(capital.wordWrap))
+        lua.execute("ns.db.capitalCopper = 123456789; ns.db.maxSingleRatio = 0.30; ns:RefreshFlipPanel()")
+        self.assertIn("金", str(panel.capitalLine.text))
+        self.assertIn("银", str(panel.capitalLine.text))
+        self.assertIn("铜", str(panel.capitalLine.text))
+        self.assertFalse(bool(panel.capitalLine.wordWrap))
+
+        status = panel.statusLine
+        self.assertTrue(_has_layout_point(lua, status, "TOPLEFT", panel.watchBtn, "BOTTOMLEFT", 0, -6))
+        self.assertTrue(_has_layout_point(lua, status, "RIGHT", panel, "RIGHT", -12, 0))
+        self.assertEqual(str(status.justifyH), "LEFT")
+        self.assertFalse(bool(status.wordWrap))
+        lua.execute('ns:SetScanStatus("全服实时扫描中：已收 128 种，正在精准复核候选盘口并刷新侧栏成交列表")')
+        self.assertFalse(bool(panel.statusLine.wordWrap))
+        self.assertIn("全服实时扫描中", str(panel.statusLine.text))
+
+        title = panel.title
+        self.assertTrue(_has_layout_point(lua, title, "TOPLEFT", panel, "TOPLEFT", 12, -10))
+        self.assertTrue(_has_layout_point(lua, title, "RIGHT", panel.heatmapBtn, "LEFT", -6, 0))
+        self.assertEqual(str(title.justifyH), "LEFT")
+        self.assertFalse(bool(title.wordWrap))
+        self.assertIn("GoblinFlip v0.5.2", str(title.text))
+
+    def test_vendor_sell_button_clamps_dynamic_label(self):
+        lua, ns = _load_goblin_with_vendor()
+        lua.execute(
+            """
+            now_ts = 7000
+            register_item(2589, "亚麻布", 1, 6856, 7, 5)
+            ns.EnqueueVendorItem(2589, "亚麻布", 6856)
+            for slot = 1, 16 do
+                set_bag_slot(0, slot, 2589, 1, false, false)
+            end
+            set_bag_slot(1, 1, 2589, 1, false, false)
+            set_bag_slot(1, 2, 2589, 1, false, false)
+            MerchantFrame.shown = true
+            """
+        )
+        _fire_vendor_event(ns, "MERCHANT_SHOW")
+        helper = ns.vendorSellerFrame
+        self.assertEqual(int(helper.width), 276)
+        self.assertEqual(int(helper.height), 32)
+        self.assertEqual(int(helper.sellBtn.width), 236)
+        self.assertEqual(int(helper.clearBtn.width), 28)
+        label = helper.sellBtn.label
+        self.assertTrue(_has_layout_point(lua, label, "LEFT", helper.sellBtn, "LEFT", 4, 0))
+        self.assertTrue(_has_layout_point(lua, label, "RIGHT", helper.sellBtn, "RIGHT", -4, 0))
+        self.assertEqual(str(label.justifyH), "CENTER")
+        self.assertFalse(bool(label.wordWrap))
+        text = str(label.text)
+        self.assertIn("卖捡漏货 (18格", text)
+        self.assertIn(str(ns.FormatMoney(18 * 6856)), text)
+        self.assertIn("金", text)
+        self.assertIn("银", text)
+        self.assertIn("铜", text)
+        clear_label = helper.clearBtn.label
+        self.assertTrue(_has_layout_point(lua, clear_label, "LEFT", helper.clearBtn, "LEFT", 4, 0))
+        self.assertTrue(_has_layout_point(lua, clear_label, "RIGHT", helper.clearBtn, "RIGHT", -4, 0))
+        self.assertEqual(str(clear_label.justifyH), "CENTER")
+        self.assertFalse(bool(clear_label.wordWrap))
 
 
 if __name__ == "__main__":
