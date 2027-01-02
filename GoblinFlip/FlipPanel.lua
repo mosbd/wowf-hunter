@@ -418,6 +418,10 @@ local function CreateRow(parent, slot)
             RefreshRows()
             return
         end
+        -- 扫描中左键先停后台询价队列，已核实成交留在 lastDeals，再打开该物品。
+        if ns.IsWatchlistScanRunning and ns.IsWatchlistScanRunning() and ns.StopWatchlistScan then
+            ns.StopWatchlistScan()
+        end
         SearchAuctionItem(deal.itemID, deal.name)
     end)
     row:EnableMouseWheel(true)

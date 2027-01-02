@@ -1728,12 +1728,12 @@ class GoblinFlipPanelContractTests(unittest.TestCase):
         self.assertNotIn("AuctionHouseFrame,", panel)
         self.assertNotIn('SetScript("OnShow"', panel)
         toc = (REPO_ROOT / "GoblinFlip" / "GoblinFlip.toc").read_text(encoding="utf-8")
-        self.assertIn("## Version: 0.4.5", toc)
+        self.assertIn("## Version: 0.4.6", toc)
         self.assertIn("Watchlist.lua", toc)
         self.assertIn("Disenchant.lua", toc)
         self.assertIn("WatchlistScanner.lua", toc)
         core = (REPO_ROOT / "GoblinFlip" / "Core.lua").read_text(encoding="utf-8")
-        self.assertIn('ADDON_VER = "0.4.5"', core)
+        self.assertIn('ADDON_VER = "0.4.6"', core)
 
 
 def _use_v031_defaults(lua):
@@ -2359,7 +2359,7 @@ class GoblinFlipV040BrowseAndGuardTests(unittest.TestCase):
             """
         )
         lua.execute("ns:InitFlipPanel(); ns:ShowFlipPanel(); ns:RefreshFlipPanel()")
-        self.assertEqual(str(ns.ADDON_VER), "0.4.5")
+        self.assertEqual(str(ns.ADDON_VER), "0.4.6")
         self.assertTrue(bool(ns.flipPanel.shown))
         self.assertIn("全服扫描", str(ns.flipPanel.scanBtn.label.text))
         rows = []
@@ -2372,7 +2372,7 @@ class GoblinFlipV040BrowseAndGuardTests(unittest.TestCase):
         self.assertTrue(any("[卖店]" in text and "亚麻布" in text for text in line1), line1)
         self.assertTrue(any("[拆魔]" in text and "精制秘银胸甲" in text for text in line1), line1)
         toc = (REPO_ROOT / "GoblinFlip" / "GoblinFlip.toc").read_text(encoding="utf-8")
-        self.assertIn("## Version: 0.4.5", toc)
+        self.assertIn("## Version: 0.4.6", toc)
 
 
 def _enable_incremental_browse_api(lua):
@@ -3147,6 +3147,187 @@ class GoblinFlipV045BrowseVendorGuardTests(unittest.TestCase):
         self.assertIsNotNone(sweep)
         self.assertEqual(int(sweep.netProfit), 120)
         self.assertNotIn(774, _deal_item_ids(ns, "VENDOR"))
+
+
+class GoblinFlipV046StreamingDealTests(unittest.TestCase):
+    def test_evaluate_single_item_and_upsert_match_full_scan_rules(self):
+        lua, ns = _load_goblin()
+        settings = _use_v031_defaults(lua)
+        vendor = _agg(
+            lua,
+            itemID=2589,
+            name="亚麻布",
+            quality=1,
+            classID=7,
+            maxStack=20,
+            vendorSellPrice=1500,
+            listingCount=1,
+            totalQty=20,
+            source="verify",
+            tiers=[(1000, 20)],
+        )
+        thin = _agg(
+            lua,
+            itemID=774,
+            name="孔雀石",
+            quality=1,
+            classID=7,
+            maxStack=20,
+            vendorSellPrice=15,
+            listingCount=2,
+            totalQty=622,
+            source="verify",
+            tiers=[(10, 24), (15, 598)],
+        )
+        gap = _agg(
+            lua,
+            itemID=2776,
+            name="金矿石",
+            quality=1,
+            classID=7,
+            maxStack=20,
+            vendorSellPrice=50,
+            listingCount=2,
+            totalQty=13,
+            medianUnit=1800,
+            source="watchlist",
+            tiers=[(1000, 8), (1800, 5)],
+        )
+        history = lua.table_from({})
+        ns.lastAggregates = lua.table_from({2589: vendor, 774: thin, 2776: gap})
+        vendor_deal = ns.EvaluateSingleItemDeal(vendor, history, settings)
+        self.assertIsNotNone(vendor_deal)
+        self.assertEqual(str(vendor_deal.kind), "VENDOR")
+        self.assertIsNone(ns.EvaluateSingleItemDeal(thin, history, settings))
+        gap_deal = ns.EvaluateSingleItemDeal(gap, history, settings)
+        self.assertIsNotNone(gap_deal)
+        self.assertEqual(str(gap_deal.kind), "GAP")
+
+        deals = lua.table_from([])
+        self.assertFalse(bool(ns.UpsertStreamedDeal(deals, 774, None)))
+        self.assertTrue(bool(ns.UpsertStreamedDeal(deals, 2776, gap_deal)))
+        self.assertTrue(bool(ns.UpsertStreamedDeal(deals, 2589, vendor_deal)))
+        self.assertEqual(str(deals[1].kind), "VENDOR")
+        self.assertEqual(int(deals[1].itemID), 2589)
+        self.assertEqual(str(deals[2].kind), "GAP")
+        self.assertTrue(bool(ns.UpsertStreamedDeal(deals, 2589, None)))
+        self.assertEqual(len(deals), 1)
+        self.assertEqual(int(deals[1].itemID), 2776)
+        self.assertFalse(bool(ns.UpsertStreamedDeal(deals, 2589, None)))
+
+    def test_verify_streams_first_vendor_before_later_candidates_finish(self):
+        lua, ns = _load_goblin()
+        _use_v031_defaults(lua)
+        lua.execute(
+            """
+            refresh_count = 0
+            ns.RefreshFlipPanel = function()
+                refresh_count = (refresh_count or 0) + 1
+            end
+            register_item(2589, "亚麻布", 1, 1500, 7, 5, 1, 20)
+            register_item(774, "孔雀石", 1, 15, 7, 4, 1, 20)
+            register_item(2592, "毛料", 1, 1800, 7, 5, 1, 20)
+            commodity_results[2589] = {
+                { unitPrice = 1000, quantity = 20 },
+            }
+            commodity_results[774] = {
+                { unitPrice = 10, quantity = 24 },
+                { unitPrice = 15, quantity = 598 },
+            }
+            commodity_results[2592] = {
+                { unitPrice = 1200, quantity = 20 },
+            }
+            """
+        )
+        self.assertTrue(ns.StartCandidateVerifyScan(lua.table_from([2589, 774, 2592])))
+        self.assertTrue(bool(ns.IsWatchlistScanRunning()))
+        self.assertEqual(int(ns.watchState.currentItemID), 2589)
+        refresh_after_start = int(lua.globals().refresh_count)
+        ns.OnWatchlistSearchResult(2589, None)
+        self.assertTrue(bool(ns.IsWatchlistScanRunning()))
+        self.assertIn(2589, _deal_item_ids(ns, "VENDOR"))
+        self.assertNotIn(774, _deal_item_ids(ns))
+        self.assertNotIn(2592, _deal_item_ids(ns))
+        self.assertGreater(int(lua.globals().refresh_count), refresh_after_start)
+        self.assertEqual(int(ns.watchState.index), 2)
+
+        _flush_pending_once(lua)
+        self.assertEqual(int(ns.watchState.currentItemID), 774)
+        refresh_before_thin = int(lua.globals().refresh_count)
+        ns.OnWatchlistSearchResult(774, None)
+        self.assertTrue(bool(ns.IsWatchlistScanRunning()))
+        self.assertEqual(int(lua.globals().refresh_count), refresh_before_thin)
+        self.assertIn(2589, _deal_item_ids(ns, "VENDOR"))
+        self.assertNotIn(774, _deal_item_ids(ns, "VENDOR"))
+        self.assertEqual(int(ns.lastAggregates[774].tiers[1].qty), 24)
+
+    def test_watchlist_streams_gap_before_second_item_finishes(self):
+        lua, ns = _load_goblin()
+        lua.execute(
+            """
+            refresh_count = 0
+            ns.RefreshFlipPanel = function()
+                refresh_count = (refresh_count or 0) + 1
+            end
+            register_item(2776, "金矿石", 1, 50, 7, 7)
+            register_item(4338, "魔纹布", 1, 25, 7, 5)
+            commodity_results[2776] = {
+                { unitPrice = 1000, quantity = 8 },
+                { unitPrice = 1800, quantity = 5 },
+            }
+            """
+        )
+        _hide_builtin_watchlist(lua, keep=(2776, 4338))
+        self.assertTrue(ns.StartWatchlistScan())
+        self.assertEqual(int(ns.watchState.currentItemID), 2776)
+        ns.OnWatchlistSearchResult(2776, None)
+        self.assertTrue(bool(ns.IsWatchlistScanRunning()))
+        kinds = _deal_kinds(ns)
+        self.assertTrue("GAP" in kinds or "SNIPE" in kinds, kinds)
+        self.assertIn(2776, _deal_item_ids(ns))
+        self.assertNotIn(4338, _deal_item_ids(ns))
+        queries = [int(x) for x in lua.globals().search_queries.values()]
+        self.assertEqual(queries, [2776])
+
+    def test_clicking_streamed_deal_stops_scan_and_keeps_deal_visible(self):
+        lua, ns = _load_goblin_with_panel()
+        _use_v031_defaults(lua)
+        lua.execute(
+            """
+            register_item(2589, "亚麻布", 1, 1500, 7, 5, 1, 20)
+            register_item(774, "孔雀石", 1, 15, 7, 4, 1, 20)
+            commodity_results[2589] = {
+                { unitPrice = 1000, quantity = 20 },
+            }
+            """
+        )
+        lua.execute("ns:InitFlipPanel(); ns:ShowFlipPanel()")
+        self.assertTrue(ns.StartCandidateVerifyScan(lua.table_from([2589, 774])))
+        ns.OnWatchlistSearchResult(2589, None)
+        self.assertTrue(bool(ns.IsWatchlistScanRunning()))
+        self.assertIn(2589, _deal_item_ids(ns, "VENDOR"))
+
+        rows = []
+        frames = lua.globals().created_frames
+        for i in range(1, len(frames) + 1):
+            frame = frames[i]
+            if frame.deal is not None and bool(frame.shown):
+                rows.append(frame)
+        self.assertGreaterEqual(len(rows), 1)
+        vendor_row = next(row for row in rows if int(row.deal.itemID) == 2589)
+        vendor_row.scripts["OnClick"](vendor_row, "LeftButton")
+        self.assertFalse(bool(ns.IsWatchlistScanRunning()))
+        self.assertIn(2589, _deal_item_ids(ns, "VENDOR"))
+        visible = []
+        for i in range(1, len(frames) + 1):
+            frame = frames[i]
+            if frame.deal is not None and bool(frame.shown):
+                visible.append(int(frame.deal.itemID))
+        self.assertIn(2589, visible)
+        printed = [str(msg) for msg in lua.globals().printed.values()]
+        self.assertTrue(any("已停止精准复核" in msg for msg in printed), printed)
+        queries = [int(x) for x in lua.globals().search_queries.values()]
+        self.assertIn(2589, queries)
 
 
 if __name__ == "__main__":
