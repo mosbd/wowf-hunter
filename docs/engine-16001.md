@@ -41,6 +41,7 @@
     * `/reload` 后 `GetItemInfo` 缓存是冷的，未命中时返回 `nil`。GoblinFlip 把真实静态字段写入 `GoblinFlipDB.itemMeta`；冷缓存时仍 `RequestLoadItemDataByID`，并立刻回退 `itemMeta` 或非占位 `lastSnapshot`。全新物品可再读 `C_AuctionHouse.GetItemKeyInfo` 的 `itemName` / `quality`。禁止用 `"物品XXXX"` / `0` 覆盖已保存的真实元数据。浏览收尾若仍有 pending 物品，解析后再补跑一次精准复核，候选用已复核集合去重。
     * 限流：`IsThrottledMessageSystemReady()` 为假时用 `C_Timer` 轮询重试（精扫 `0.2s`，浏览补漏 `0.25s`），并同时监听 `AUCTION_HOUSE_THROTTLED_SYSTEM_READY`（该事件可能漏发或早到）。精扫件间隔 `0.05s`、单件超时 `1.5s`，真正节奏交给限流接口。返回值先 `pcall` 再 `ns.IsSecret`。
     * `Blizzard_AuctionHouseUI` 按需加载，仅在 `AUCTION_HOUSE_SHOW` 后惰性 `HookScript`。侧栏 `CreateFrame(..., UIParent)`，禁止 Parent / `SetScript` / 写字段到 `AuctionHouseFrame`。实现细节见 `GoblinFlip/*.lua` 顶部契约。
+    * 热力采样按 `time()` 对齐 900 秒刻度。手动全服扫描复用当次 `aggregates` 填空档；后台采样只走已有浏览接口，且不得改 `lastDeals` 或启动精准复核。
 13. **WorldMapFrame 污染**：禁止 `AddDataProvider`、`AddCanvasClickHandler`、对地图框 `SetScript`、向 `WorldMapFrame` / `ScrollContainer` / `GetCanvas()` 写字段，以及不安全代码调用 `ToggleWorldMap` / `ShowUIPanel(WorldMapFrame)`。覆盖层挂 `GetCanvas()`，监视帧挂 `UIParent`。打开任务详情只 `SetSelectedQuest` 并提示按 `L`；副本地图未开时提示按 `M`。
 
 ## 4. UI 布局与模板实测经验

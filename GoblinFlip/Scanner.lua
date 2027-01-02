@@ -82,6 +82,17 @@ local _, ns = ...
 -- 回退路径 StartFullScan 必须在 pcall(ReplicateItems) 之前设置 waiting=true，防止同步
 -- REPLICATE_ITEM_LIST_UPDATE 被漏接。若事件未到但 GetNumReplicateItems()>0，
 -- 2.5s 早检立即 BeginProcessReplicateList，不必空等 12s。回退路径仍保留 15 分钟冷却。
+--
+-- 热力采样：HEATMAP_SLOT_SEC=900，slot=math.floor(now/900)*900，对齐 :00/:15/:30/:45。
+-- 帧写入 GoblinFlipDB.heatmapSamples[slot]；同一刻度已有帧则永不覆盖。
+-- 手动 browse/replicate 全服扫描完成后，若该刻度仍空，从 scanState.aggregates 记
+-- src="manual" 紧凑帧，不额外发拍卖行查询。w 只保留观察名单 itemID。
+-- 超过 HEATMAP_MAX_SLOTS=1344 时丢掉最旧刻度。
+-- GoblinFlipDB.heatmapAuto 默认 false。开启且拍卖行打开时，每 15s 检查空档；
+-- 扫描/复核/精扫进行中，或 now-lastUserActionAt<30，则不启动后台采样。
+-- 后台 scanState.heatmapOnly 只写 heatmapSamples 并保温 itemMeta，禁止改 ns.lastDeals、
+-- 禁止 MaybeStartBrowseVerify、禁止清空侧栏成交行。用户点成交行、全服扫描或扫硬通货时
+-- 立即 AbortHeatmapScan，手动操作零等待。
 -- ============================================================================
 
 local CHUNK_SIZE = 400
@@ -94,6 +105,10 @@ local FINALIZE_CHUNK_SIZE = 500
 local BROWSE_POLL_SEC = 0.25
 local BROWSE_STALL_SEC = 20
 local ITEM_INFO_DEBOUNCE_SEC = 0.5
+local HEATMAP_SLOT_SEC = 900
+local HEATMAP_MAX_SLOTS = 1344
+local HEATMAP_IDLE_SEC = 30
+local HEATMAP_TICK_SEC = 15
 
 ns.SCAN_CHUNK_SIZE = CHUNK_SIZE
 ns.SCAN_COOLDOWN_SEC = SCAN_COOLDOWN_SEC
@@ -105,6 +120,10 @@ ns.FINALIZE_CHUNK_SIZE = FINALIZE_CHUNK_SIZE
 ns.BROWSE_POLL_SEC = BROWSE_POLL_SEC
 ns.BROWSE_STALL_SEC = BROWSE_STALL_SEC
 ns.ITEM_INFO_DEBOUNCE_SEC = ITEM_INFO_DEBOUNCE_SEC
+ns.HEATMAP_SLOT_SEC = HEATMAP_SLOT_SEC
+ns.HEATMAP_MAX_SLOTS = HEATMAP_MAX_SLOTS
+ns.HEATMAP_IDLE_SEC = HEATMAP_IDLE_SEC
+ns.HEATMAP_TICK_SEC = HEATMAP_TICK_SEC
 
 local scanState = {
     waiting = false,
@@ -130,10 +149,15 @@ local scanState = {
     browseIngestedCount = 0,
     browseKindCount = 0,
     itemInfoDebouncePending = false,
+    heatmapOnly = false,
     verifiedCandidates = {},
     browseVerifyRetryPasses = 0,
     hadPendingAtComplete = false,
+    heatmapManualPending = false,
 }
+
+ns.lastUserActionAt = 0
+local heatmapTickerToken = 0
 
 ns.scanState = scanState
 ns.lastDeals = {}
@@ -588,6 +612,7 @@ function ns.BeginAggregation()
     scanState.verifiedCandidates = {}
     scanState.browseVerifyRetryPasses = 0
     scanState.hadPendingAtComplete = false
+    scanState.heatmapManualPending = false
     return scanState.aggregates
 end
 
@@ -757,6 +782,198 @@ local function CopyTiers(tiers, maxCount)
         }
     end
     return out
+end
+
+local function HeatmapNow(now)
+    if now ~= nil then
+        return math.floor(tonumber(now) or 0)
+    end
+    if _G.time then
+        return math.floor(tonumber(time()) or 0)
+    end
+    return 0
+end
+
+function ns.HeatmapSlot(now)
+    now = HeatmapNow(now)
+    return math.floor(now / HEATMAP_SLOT_SEC) * HEATMAP_SLOT_SEC
+end
+
+local function HeatmapFrameAt(samples, slot)
+    if type(samples) ~= "table" then
+        return nil
+    end
+    local frame = samples[slot]
+    if type(frame) ~= "table" then
+        frame = samples[tostring(slot)]
+    end
+    if type(frame) ~= "table" then
+        return nil
+    end
+    return frame
+end
+
+function ns.HeatmapSlotFilled(db, slot)
+    db = db or ns.db
+    if type(db) ~= "table" then
+        return false
+    end
+    slot = slot or ns.HeatmapSlot()
+    return HeatmapFrameAt(db.heatmapSamples, slot) ~= nil
+end
+
+local function CollectWatchlistSet(db)
+    local set = {}
+    local ids = nil
+    if ns.GetWatchlistIDs then
+        ids = ns.GetWatchlistIDs(db)
+    elseif ns.GetWatchlist then
+        ids = ns.GetWatchlist(db)
+    end
+    if type(ids) ~= "table" then
+        return set
+    end
+    for i = 1, #ids do
+        local itemID = tonumber(ids[i])
+        if itemID and itemID > 0 then
+            set[itemID] = true
+        end
+    end
+    return set
+end
+
+function ns.PruneHeatmapSamples(db)
+    db = db or ns.db
+    if type(db) ~= "table" or type(db.heatmapSamples) ~= "table" then
+        return 0
+    end
+    local maxSlots = math.max(1, math.floor(tonumber(ns.HEATMAP_MAX_SLOTS) or HEATMAP_MAX_SLOTS))
+    local slots = {}
+    for key in pairs(db.heatmapSamples) do
+        local slot = tonumber(key)
+        if slot then
+            slots[#slots + 1] = math.floor(slot)
+        else
+            db.heatmapSamples[key] = nil
+        end
+    end
+    table.sort(slots)
+    local extra = #slots - maxSlots
+    local removed = 0
+    if extra > 0 then
+        for i = 1, extra do
+            local slot = slots[i]
+            db.heatmapSamples[slot] = nil
+            db.heatmapSamples[tostring(slot)] = nil
+            removed = removed + 1
+        end
+    end
+    return removed
+end
+
+function ns.SanitizeHeatmapSamples(db)
+    db = db or ns.db
+    if type(db) ~= "table" then
+        return
+    end
+    if type(db.heatmapSamples) ~= "table" then
+        db.heatmapSamples = {}
+        return
+    end
+    local cleaned = {}
+    for key, frame in pairs(db.heatmapSamples) do
+        local slot = tonumber(key)
+        if slot and type(frame) == "table" then
+            slot = math.floor(slot)
+            slot = math.floor(slot / HEATMAP_SLOT_SEC) * HEATMAP_SLOT_SEC
+            local watch = {}
+            if type(frame.w) == "table" then
+                for itemKey, row in pairs(frame.w) do
+                    local itemID = tonumber(itemKey)
+                    if itemID and itemID > 0 and type(row) == "table" then
+                        watch[itemID] = {
+                            m = math.max(0, math.floor(tonumber(row.m) or 0)),
+                            q = math.max(0, math.floor(tonumber(row.q) or 0)),
+                        }
+                    end
+                end
+            end
+            local src = frame.src
+            if src ~= "auto" then
+                src = "manual"
+            end
+            cleaned[slot] = {
+                t = math.max(0, math.floor(tonumber(frame.t) or slot)),
+                s = slot,
+                src = src,
+                kinds = math.max(0, math.floor(tonumber(frame.kinds) or 0)),
+                qty = math.max(0, math.floor(tonumber(frame.qty) or 0)),
+                belowVendor = math.max(0, math.floor(tonumber(frame.belowVendor) or 0)),
+                w = watch,
+            }
+        end
+    end
+    db.heatmapSamples = cleaned
+    ns.PruneHeatmapSamples(db)
+end
+
+function ns.BuildHeatmapFrame(aggregates, src, now)
+    now = HeatmapNow(now)
+    local slot = ns.HeatmapSlot(now)
+    local kinds = 0
+    local qty = 0
+    local belowVendor = 0
+    local watch = {}
+    local watchSet = CollectWatchlistSet(ns.db)
+    for itemID, bucket in pairs(aggregates or {}) do
+        if type(bucket) == "table" then
+            kinds = kinds + 1
+            local totalQty = math.max(0, math.floor(tonumber(bucket.totalQty) or 0))
+            qty = qty + totalQty
+            local minUnit = tonumber(bucket.minUnit) or tonumber(bucket.minUnitBuyout) or 0
+            local vendor = tonumber(bucket.vendorSellPrice) or 0
+            if vendor > 0 and minUnit > 0 and vendor > minUnit then
+                belowVendor = belowVendor + 1
+            end
+            local id = tonumber(bucket.itemID) or tonumber(itemID)
+            if id and watchSet[id] and minUnit > 0 then
+                watch[id] = {
+                    m = math.floor(minUnit),
+                    q = totalQty,
+                }
+            end
+        end
+    end
+    if src ~= "auto" then
+        src = "manual"
+    end
+    return {
+        t = now,
+        s = slot,
+        src = src,
+        kinds = kinds,
+        qty = qty,
+        belowVendor = belowVendor,
+        w = watch,
+    }
+end
+
+function ns.RecordHeatmapSample(aggregates, src, now)
+    local db = ns.db
+    if type(db) ~= "table" then
+        return false
+    end
+    if type(db.heatmapSamples) ~= "table" then
+        db.heatmapSamples = {}
+    end
+    now = HeatmapNow(now)
+    local slot = ns.HeatmapSlot(now)
+    if ns.HeatmapSlotFilled(db, slot) then
+        return false
+    end
+    db.heatmapSamples[slot] = ns.BuildHeatmapFrame(aggregates, src, now)
+    ns.PruneHeatmapSamples(db)
+    return true
 end
 
 function ns.MergeLastSnapshot(db, aggregates, scanAt, source)
@@ -993,6 +1210,9 @@ local function PreciseScanRunning()
 end
 
 local function PublishDeals()
+    if scanState.heatmapOnly then
+        return
+    end
     -- 精准复核进行中时 lastAggregates 已被真实盘口改写，禁止用浏览桶整表覆盖。
     if not PreciseScanRunning() then
         ns.lastAggregates = scanState.aggregates
@@ -1021,11 +1241,18 @@ local function PersistScanSlice(ids, startIndex, lastIndex, scanAt)
         local itemID = ids[i]
         slice[itemID] = aggregates[itemID]
     end
+    if scanState.heatmapOnly then
+        ns.MergeLastSnapshot(ns.db, slice, scanAt, scanState.source or "browse")
+        return
+    end
     ns.UpdatePriceHistory(ns.db, slice, scanAt)
     ns.MergeLastSnapshot(ns.db, slice, scanAt, scanState.source or "replicate")
 end
 
 local function MaybeStartBrowseVerify()
+    if scanState.heatmapOnly then
+        return false
+    end
     if scanState.source ~= "browse" then
         return false
     end
@@ -1091,24 +1318,49 @@ local function MaybeRetryBrowseVerifyAfterReeval()
     return MaybeStartBrowseVerify()
 end
 
+local function RecordCompletedHeatmap(src)
+    if not ns.RecordHeatmapSample then
+        return false
+    end
+    return ns.RecordHeatmapSample(scanState.aggregates, src, scanState.finalizeNow)
+end
+
 local function AfterPendingItemsResolved()
     ns.ReevaluatePendingItems()
     if not PreciseScanRunning() then
         PublishDeals()
     end
     scanState.reeval = false
+    if scanState.heatmapManualPending then
+        scanState.heatmapManualPending = false
+        RecordCompletedHeatmap("manual")
+    end
     MaybeRetryBrowseVerifyAfterReeval()
 end
 
 local function CompleteScan()
+    local heatmapOnly = scanState.heatmapOnly == true
     scanState.processing = false
     scanState.waiting = false
     scanState.finalizing = false
     scanState.finalizePhase = nil
+    if heatmapOnly then
+        RecordCompletedHeatmap("auto")
+        scanState.heatmapOnly = false
+        scanState.heatmapManualPending = false
+        scanState.reeval = false
+        scanState.pendingItems = {}
+        return
+    end
     if ns.db then
         ns.db.lastScanAt = scanState.finalizeNow or ((time and time()) or 0)
     end
     scanState.hadPendingAtComplete = next(scanState.pendingItems) ~= nil
+    if scanState.hadPendingAtComplete then
+        scanState.heatmapManualPending = true
+    else
+        RecordCompletedHeatmap("manual")
+    end
     if scanState.hadPendingAtComplete then
         scanState.reeval = true
         if _G.C_Timer and _G.C_Timer.After then
@@ -1132,6 +1384,9 @@ local function CompleteScan()
 end
 
 local function PublishScanDeals()
+    if scanState.heatmapOnly then
+        return
+    end
     -- 先按扫描前的历史估价，再写入本次最低价，避免当次低价把参考中位价拉低。
     ns.evalPriceHistory = ns.SnapshotPriceHistory(ns.db)
     PublishDeals()
@@ -1144,8 +1399,12 @@ function ns.FinishScan()
     scanState.finalizeNow = (time and time()) or 0
     PublishScanDeals()
     if ns.db then
-        ns.UpdatePriceHistory(ns.db, scanState.aggregates, scanState.finalizeNow)
-        ns.MergeLastSnapshot(ns.db, scanState.aggregates, scanState.finalizeNow, scanState.source or "replicate")
+        if scanState.heatmapOnly then
+            ns.MergeLastSnapshot(ns.db, scanState.aggregates, scanState.finalizeNow, scanState.source or "browse")
+        else
+            ns.UpdatePriceHistory(ns.db, scanState.aggregates, scanState.finalizeNow)
+            ns.MergeLastSnapshot(ns.db, scanState.aggregates, scanState.finalizeNow, scanState.source or "replicate")
+        end
     end
     CompleteScan()
 end
@@ -1170,6 +1429,9 @@ local function SetFinalizeStatus()
         end
     else
         pct = math.floor(pct / 2)
+    end
+    if scanState.heatmapOnly then
+        return
     end
     if ns.SetScanStatus then
         ns:SetScanStatus("整理盘口 " .. tostring(pct) .. "%")
@@ -1248,7 +1510,7 @@ function ns.BeginChunkedFinishScan()
     scanState.finalizeIDs = CollectAggregateIDs(scanState.aggregates)
     scanState.finalizeIndex = 1
     scanState.finalizePhase = "finalize"
-    if ns.SetScanStatus then
+    if ns.SetScanStatus and not scanState.heatmapOnly then
         ns:SetScanStatus("整理盘口 0%")
     end
     return ns.ProcessFinishChunk()
@@ -1277,7 +1539,7 @@ function ns.ProcessScanChunk(chunkSize)
             pct = 100
         end
     end
-    if ns.SetScanStatus then
+    if ns.SetScanStatus and not scanState.heatmapOnly then
         ns:SetScanStatus("扫描中 " .. tostring(pct) .. "%...")
     end
     if done then
@@ -1579,7 +1841,7 @@ local function NoteBrowseProgress(rowCount)
         scanState.browseLastProgressAt = NowClock()
     end
     local kinds = BrowseKindCount()
-    if ns.SetScanStatus then
+    if ns.SetScanStatus and not scanState.heatmapOnly then
         ns:SetScanStatus("全服实时扫描中：已收 " .. tostring(kinds) .. " 种...")
     end
     return kinds
@@ -1647,14 +1909,20 @@ local function ContinueBrowseScan(allowCatchUp)
     local last = scanState.browseLastProgressAt or scanState.startedAt or now
     if (now - last) >= BROWSE_STALL_SEC then
         if kinds > 0 or rowCount > 0 then
-            ns:Print("全服实时扫描等待超时，改用已收到的 " .. tostring(kinds) .. " 种商品。")
+            if not scanState.heatmapOnly then
+                ns:Print("全服实时扫描等待超时，改用已收到的 " .. tostring(kinds) .. " 种商品。")
+            end
             FinishBrowseScan()
             return true
         end
+        local heatmapOnly = scanState.heatmapOnly == true
         scanState.waiting = false
-        ns:Print("全服实时扫描超时，可先用扫硬通货。")
-        if ns.SetScanStatus then
-            ns:SetScanStatus("全服实时扫描超时，可先用扫硬通货")
+        scanState.heatmapOnly = false
+        if not heatmapOnly then
+            ns:Print("全服实时扫描超时，可先用扫硬通货。")
+            if ns.SetScanStatus then
+                ns:SetScanStatus("全服实时扫描超时，可先用扫硬通货")
+            end
         end
         return false
     end
@@ -1777,16 +2045,23 @@ local function StartBrowseScan()
     scanState.verifiedCandidates = {}
     scanState.browseVerifyRetryPasses = 0
     scanState.hadPendingAtComplete = false
+    scanState.heatmapManualPending = false
     ns.BeginAggregation()
     scanState.source = "browse"
-    if ns.SetScanStatus then
+    if ns.SetScanStatus and not scanState.heatmapOnly then
         ns:SetScanStatus("全服实时扫描中：已收 0 种...")
     end
-    ns:Print("已请求全服实时扫描，正在等待服务器返回。")
+    if not scanState.heatmapOnly then
+        ns:Print("已请求全服实时扫描，正在等待服务器返回。")
+    end
     local ok = pcall(api.SendBrowseQuery, { searchString = "", sorts = {}, filters = {} })
     if not ok then
+        local heatmapOnly = scanState.heatmapOnly == true
         scanState.waiting = false
-        ns:Print("全服实时扫描请求失败，请稍后再试。")
+        scanState.heatmapOnly = false
+        if not heatmapOnly then
+            ns:Print("全服实时扫描请求失败，请稍后再试。")
+        end
         return false
     end
     if scanState.waiting and (scanState.browseIngestedCount or 0) == 0 then
@@ -1798,7 +2073,101 @@ local function StartBrowseScan()
     return true
 end
 
+function ns.AbortHeatmapScan()
+    if scanState.heatmapOnly ~= true then
+        return false
+    end
+    scanState.heatmapOnly = false
+    scanState.waiting = false
+    scanState.processing = false
+    scanState.finalizing = false
+    scanState.finalizePhase = nil
+    scanState.browsePollPending = false
+    scanState.browseToken = (scanState.browseToken or 0) + 1
+    scanState.reeval = false
+    scanState.itemInfoDebouncePending = false
+    return true
+end
+
+local function ScanBusy()
+    return scanState.processing or scanState.waiting or scanState.finalizing
+end
+
+function ns.StartHeatmapScan()
+    if ScanBusy() then
+        return false
+    end
+    if ns.IsWatchlistScanRunning and ns.IsWatchlistScanRunning() then
+        return false
+    end
+    if not ns.IsAuctionHouseShown() then
+        return false
+    end
+    if ns.HeatmapSlotFilled(ns.db) then
+        return false
+    end
+    if not ns.HasBrowseScanAPI() then
+        return false
+    end
+    scanState.heatmapOnly = true
+    return StartBrowseScan()
+end
+
+function ns.HeatmapAutoTick()
+    local db = ns.db
+    if type(db) ~= "table" or db.heatmapAuto ~= true then
+        return false
+    end
+    if not ns.IsAuctionHouseShown() then
+        return false
+    end
+    if ScanBusy() then
+        return false
+    end
+    if ns.IsWatchlistScanRunning and ns.IsWatchlistScanRunning() then
+        return false
+    end
+    local now = HeatmapNow()
+    local last = tonumber(ns.lastUserActionAt) or 0
+    if (now - last) < HEATMAP_IDLE_SEC then
+        return false
+    end
+    if ns.HeatmapSlotFilled(db, ns.HeatmapSlot(now)) then
+        return false
+    end
+    return ns.StartHeatmapScan()
+end
+
+function ns.SyncHeatmapTicker()
+    heatmapTickerToken = heatmapTickerToken + 1
+    local db = ns.db
+    if type(db) ~= "table" or db.heatmapAuto ~= true then
+        return
+    end
+    if not (_G.C_Timer and _G.C_Timer.After) then
+        return
+    end
+    local token = heatmapTickerToken
+    local function tick()
+        if token ~= heatmapTickerToken then
+            return
+        end
+        ns.HeatmapAutoTick()
+        if token == heatmapTickerToken and ns.db and ns.db.heatmapAuto == true then
+            _G.C_Timer.After(HEATMAP_TICK_SEC, tick)
+        end
+    end
+    _G.C_Timer.After(HEATMAP_TICK_SEC, tick)
+end
+
 function ns.StartFullScan()
+    if ns.NoteUserActivity then
+        ns.NoteUserActivity()
+    end
+    if scanState.heatmapOnly then
+        ns.AbortHeatmapScan()
+    end
+    scanState.heatmapOnly = false
     if scanState.processing or scanState.waiting or scanState.finalizing then
         ns:Print("正在扫描中，请稍候。")
         return false
@@ -1833,6 +2202,7 @@ function ns.StartFullScan()
     end
     -- 必须先进入 waiting，再调 ReplicateItems。1.60.1 上该调用可能同步触发
     -- REPLICATE_ITEM_LIST_UPDATE；若 waiting 仍为 false，OnReplicateItemListUpdate 会漏接。
+    scanState.heatmapOnly = false
     scanState.waiting = true
     scanState.mode = "replicate"
     scanState.source = "replicate"
@@ -1881,6 +2251,9 @@ function ns:InitScanner()
     frame:RegisterEvent("AUCTION_HOUSE_SHOW")
     frame:RegisterEvent("AUCTION_HOUSE_CLOSED")
     frame:RegisterEvent("GET_ITEM_INFO_RECEIVED")
+    frame:RegisterEvent("AUCTION_HOUSE_PURCHASE_COMPLETED")
+    frame:RegisterEvent("COMMODITY_PURCHASE_SUCCEEDED")
+    frame:RegisterEvent("ITEM_PURCHASED")
     frame:SetScript("OnEvent", function(_, event, arg1)
         if event == "REPLICATE_ITEM_LIST_UPDATE" then
             ns.OnReplicateItemListUpdate()
@@ -1891,13 +2264,20 @@ function ns:InitScanner()
         elseif event == "AUCTION_HOUSE_THROTTLED_SYSTEM_READY" then
             ns.OnBrowseThrottleReady()
         elseif event == "AUCTION_HOUSE_SHOW" then
+            if ns.NoteUserActivity then
+                ns.NoteUserActivity()
+            end
             if ns.HookAuctionHouseFrame then
                 ns.HookAuctionHouseFrame()
             end
             if ns.ShowFlipPanel then
                 ns:ShowFlipPanel()
             end
+            ns.SyncHeatmapTicker()
         elseif event == "AUCTION_HOUSE_CLOSED" then
+            if scanState.heatmapOnly then
+                ns.AbortHeatmapScan()
+            end
             scanState.waiting = false
             scanState.browsePollPending = false
             scanState.browseToken = (scanState.browseToken or 0) + 1
@@ -1908,6 +2288,13 @@ function ns:InitScanner()
             if ns.HideFlipPanel then
                 ns:HideFlipPanel()
             end
+        elseif event == "AUCTION_HOUSE_PURCHASE_COMPLETED" or event == "COMMODITY_PURCHASE_SUCCEEDED" or event == "ITEM_PURCHASED" then
+            if ns.NoteUserActivity then
+                ns.NoteUserActivity()
+            end
+            if scanState.heatmapOnly then
+                ns.AbortHeatmapScan()
+            end
         elseif event == "GET_ITEM_INFO_RECEIVED" then
             if scanState.waiting or scanState.processing or scanState.finalizing or PreciseScanRunning() then
                 return
@@ -1916,4 +2303,5 @@ function ns:InitScanner()
         end
     end)
     ns.scannerFrame = frame
+    ns.SyncHeatmapTicker()
 end

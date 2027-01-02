@@ -3,7 +3,7 @@ local addonName, ns = ...
 -- GoblinFlip 核心：SavedVariables 默认值、秘密值守卫、货币格式化与斜杠指令。
 -- 本插件独立于 RareHunter / HunterCoop，不写入 WowfHunterFrame 四页签顶栏。
 
-local ADDON_VER = "0.4.9"
+local ADDON_VER = "0.5.0"
 ns.ADDON_VER = ADDON_VER
 ns.VERSION = ADDON_VER
 
@@ -37,6 +37,8 @@ local DEFAULTS = {
     watchlistExtra = {},
     watchlistHidden = {},
     nonVendorItems = {},
+    heatmapSamples = {},
+    heatmapAuto = false,
     point = "TOPLEFT",
     relPoint = "TOPRIGHT",
     x = 8,
@@ -133,6 +135,13 @@ function ns.SanitizeDB(db)
     end
     if type(db.nonVendorItems) ~= "table" then
         db.nonVendorItems = {}
+    end
+    db.heatmapAuto = db.heatmapAuto == true
+    if type(db.heatmapSamples) ~= "table" then
+        db.heatmapSamples = {}
+    end
+    if ns.SanitizeHeatmapSamples then
+        ns.SanitizeHeatmapSamples(db)
     end
 end
 
@@ -240,6 +249,63 @@ end
 
 function ns.SetMinUnitProfitCopper(copper)
     return ApplyProfitCopper("minUnitProfit", copper)
+end
+
+function ns.NoteUserActivity(now)
+    now = tonumber(now) or ((_G.time and time()) or 0)
+    ns.lastUserActionAt = now
+    return ns.lastUserActionAt
+end
+
+function ns.SetHeatmapAuto(enabled)
+    if not ns.db then
+        return false
+    end
+    ns.db.heatmapAuto = enabled == true
+    ns.SanitizeDB(ns.db)
+    if ns.SyncHeatmapTicker then
+        ns.SyncHeatmapTicker()
+    end
+    if ns.RefreshFlipPanel then
+        ns:RefreshFlipPanel()
+    end
+    return true
+end
+
+local function CountHeatmapSlots(db)
+    local n = 0
+    if type(db) ~= "table" or type(db.heatmapSamples) ~= "table" then
+        return 0
+    end
+    for _ in pairs(db.heatmapSamples) do
+        n = n + 1
+    end
+    return n
+end
+
+local function HandleHeatmapSlash(rest)
+    rest = strtrim(tostring(rest or "")):lower()
+    if not ns.db then
+        ns:Print("设置尚未就绪，请稍后再试。")
+        return
+    end
+    if rest == "on" then
+        ns.SetHeatmapAuto(true)
+        ns:Print("15分钟热力采样已开启。拍卖行打开且空闲时，每个整点刻度最多采 1 帧。")
+        return
+    end
+    if rest == "off" then
+        ns.SetHeatmapAuto(false)
+        ns:Print("15分钟热力采样已关闭。手动全服扫描仍会填空档。")
+        return
+    end
+    if rest == "" or rest == "status" then
+        local state = ns.db.heatmapAuto and "开" or "关"
+        local slot = ns.HeatmapSlot and ns.HeatmapSlot() or 0
+        ns:Print("15分采:" .. state .. "，已存 " .. tostring(CountHeatmapSlots(ns.db)) .. " 帧，当前刻度 " .. tostring(slot))
+        return
+    end
+    ns:Print("用法：|cffffd100/gf heatmap on|off|status|r")
 end
 
 local function ParseSilverArg(rest)
@@ -442,8 +508,13 @@ local function HandleSlash(msg)
         HandleNoVendorSlash(rest)
         return
     end
+    if cmd == "heatmap" then
+        HandleHeatmapSlash(rest)
+        return
+    end
     ns:Print("指令：|cffffd100/gf|r 面板 | |cffffd100/gf watch|r 扫硬通货 | |cffffd100/gf scan|r 全服扫描 | |cffffd100/gf add/del/list|r 观察名单 | |cffffd100/gf minprofit/minunit|r 利润门槛")
     ns:Print("|cffffd100/gf novendor <物品ID>|r 加入不可卖店名单；|cffffd100/gf novendor del <物品ID>|r 移除；|cffffd100/gf novendor list|r 查看")
+    ns:Print("|cffffd100/gf heatmap on|off|status|r 开关 15 分钟热力采样")
 end
 
 _G.SLASH_GOBLINFLIP1 = "/gf"
