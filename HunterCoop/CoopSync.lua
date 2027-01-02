@@ -33,7 +33,7 @@ local _, ns = ...
 
 local PREFIX = "HunterCoop"
 local PROTO_VER = "1"
-local ADDON_VER = "0.6.0" -- 必须与 HunterCoop.toc 的 Version 一致（validate.py 强制）
+local ADDON_VER = "0.6.1" -- 必须与 HunterCoop.toc 的 Version 一致（validate.py 强制）
 local MAX_ADDON_MESSAGE_BYTES = 255
 
 local DUO_PARTNERS = {

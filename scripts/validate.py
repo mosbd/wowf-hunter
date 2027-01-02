@@ -259,6 +259,8 @@ def check_loot_compare_contract(errors: list[str], root: str | None = None) -> N
         "RequestLoadItemDataByID",
         "正在读取已装备物品",
         "已装备同款",
+        "无猎人有效属性",
+        'equipLoc == "INVTYPE_TRINKET"',
     )
     for needle in required:
         if needle not in text:
@@ -267,6 +269,8 @@ def check_loot_compare_contract(errors: list[str], root: str | None = None) -> N
         errors.append("[LOOT-COMPARE] ScanMyEquippedGear must not iterate EQUIP_LOC_TO_SLOTS with pairs()")
     if "eval and eval.score or 0" in text and "IsItemCached" not in text:
         errors.append("[LOOT-COMPARE] uncached equipped items must not fall back to score 0")
+    if "ilvl * 0.8" in text:
+        errors.append("[LOOT-COMPARE] weapons/armor must not use the ilvl * 0.8 hunter-score fallback")
 
 
 WORLDMAP_FORBIDDEN_CALLS = {
