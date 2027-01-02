@@ -250,7 +250,11 @@ local function ShowDealTooltip(row, deal)
         tip:AddLine("扣5%抽成后净利  " .. ns.FormatMoney(deal.netProfit), 0.55, 0.8, 1)
     end
     tip:AddLine("当前挂单数  " .. tostring(deal.listingCount or 0), 0.85, 0.85, 0.85)
-    tip:AddLine("左键在拍卖行定位该物品，右键暂时隐藏本条", 0.7, 0.7, 0.7)
+    if deal.kind == "VENDOR" then
+        tip:AddLine("左键在拍卖行定位该物品并加入卖店队列，右键暂时隐藏本条", 0.7, 0.7, 0.7)
+    else
+        tip:AddLine("左键在拍卖行定位该物品，右键暂时隐藏本条", 0.7, 0.7, 0.7)
+    end
     tip:Show()
 end
 
@@ -576,6 +580,9 @@ local function CreateRow(parent, slot)
         end
         if ns.IsWatchlistScanRunning and ns.IsWatchlistScanRunning() and ns.StopWatchlistScan then
             ns.StopWatchlistScan()
+        end
+        if deal.kind == "VENDOR" and ns.EnqueueVendorItem then
+            ns.EnqueueVendorItem(deal.itemID, deal.name, deal.vendorSellPrice)
         end
         SearchAuctionItem(deal.itemID, deal.name)
     end)

@@ -594,6 +594,7 @@ def check_goblin_flip_contract(errors: list[str], root: str | None = None) -> No
         "GoblinFlip/WatchlistScanner.lua",
         "GoblinFlip/Arbitrage.lua",
         "GoblinFlip/FlipPanel.lua",
+        "GoblinFlip/VendorSeller.lua",
     )
     texts: dict[str, str] = {}
     for rel in required_files:
@@ -607,11 +608,11 @@ def check_goblin_flip_contract(errors: list[str], root: str | None = None) -> No
         except OSError as exc:
             errors.append(f"[GOBLIN-FLIP] cannot read {rel}: {exc}")
     toc = texts.get("GoblinFlip/GoblinFlip.toc", "")
-    for needle in ("## Interface: 16001", "## Version: 0.5.0", "## SavedVariables: GoblinFlipDB"):
+    for needle in ("## Interface: 16001", "## Version: 0.5.1", "## SavedVariables: GoblinFlipDB"):
         if needle not in toc:
             errors.append(f"[GOBLIN-FLIP] GoblinFlip.toc missing {needle}")
     toc_files = [line.strip() for line in toc.splitlines() if line.strip() and not line.strip().startswith("#")]
-    for lua_name in ("Core.lua", "Watchlist.lua", "Disenchant.lua", "Arbitrage.lua", "Scanner.lua", "WatchlistScanner.lua", "FlipPanel.lua"):
+    for lua_name in ("Core.lua", "Watchlist.lua", "Disenchant.lua", "Arbitrage.lua", "Scanner.lua", "WatchlistScanner.lua", "FlipPanel.lua", "VendorSeller.lua"):
         if lua_name not in toc_files:
             errors.append(f"[GOBLIN-FLIP] GoblinFlip.toc must list {lua_name}")
     if "Disenchant.lua" in toc_files and "Arbitrage.lua" in toc_files:
@@ -643,6 +644,10 @@ def check_goblin_flip_contract(errors: list[str], root: str | None = None) -> No
         'cmd == "heatmap"',
         "function ns.NoteUserActivity",
         "function ns.SetHeatmapAuto",
+        "vendorQueue",
+        'cmd == "vqueue"',
+        'cmd == "sell"',
+        "InitVendorSeller",
     ):
         if needle not in core:
             errors.append(f"[GOBLIN-FLIP] Core.lua missing required guard: {needle}")
@@ -864,11 +869,45 @@ def check_goblin_flip_contract(errors: list[str], root: str | None = None) -> No
         "15分采:开",
         "AbortHeatmapScan",
         "SetHeatmapAuto",
+        "EnqueueVendorItem",
+        'deal.kind == "VENDOR"',
     ):
         if needle not in panel:
             errors.append(f"[GOBLIN-FLIP] FlipPanel.lua missing required guard: {needle}")
-    if "COMBAT_LOG_EVENT_UNFILTERED" in panel or "COMBAT_LOG_EVENT_UNFILTERED" in scanner:
+    seller = texts.get("GoblinFlip/VendorSeller.lua", "")
+    for needle in (
+        "vendorQueue",
+        "function ns.EnqueueVendorItem",
+        "function ns.PruneVendorQueue",
+        "function ns.ClearVendorQueue",
+        "function ns.CollectEligibleVendorSlots",
+        "function ns.SellQueuedVendorItems",
+        "function ns:InitVendorSeller",
+        "MERCHANT_SHOW",
+        "MERCHANT_CLOSED",
+        "BAG_UPDATE_DELAYED",
+        "C_Container.GetContainerNumSlots",
+        "C_Container.GetContainerItemInfo",
+        "C_Container.UseContainerItem",
+        "GetContainerNumSlots",
+        "GetContainerItemInfo",
+        "UseContainerItem",
+        "ns.IsSecret",
+        "ns.IsNonVendorItem",
+        "hasNoValue",
+        "isLocked",
+        "86400",
+        "C_Timer.After",
+        "卖捡漏货",
+        'CreateFrame("Frame", "GoblinFlipVendorSellerFrame", _G.UIParent)',
+        "MerchantFrame",
+    ):
+        if needle not in seller:
+            errors.append(f"[GOBLIN-FLIP] VendorSeller.lua missing required guard: {needle}")
+    if "COMBAT_LOG_EVENT_UNFILTERED" in panel or "COMBAT_LOG_EVENT_UNFILTERED" in scanner or "COMBAT_LOG_EVENT_UNFILTERED" in seller:
         errors.append("[GOBLIN-FLIP] GoblinFlip must not use COMBAT_LOG_EVENT_UNFILTERED")
+    if 'CreateFrame("Frame"' in seller and "MerchantFrame)" in seller:
+        errors.append("[GOBLIN-FLIP] VendorSeller.lua must not parent the helper frame to MerchantFrame")
 
 
 def check_quest_align_contract(errors: list[str], root: str | None = None) -> None:
