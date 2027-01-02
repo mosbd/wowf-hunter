@@ -1706,12 +1706,12 @@ class GoblinFlipPanelContractTests(unittest.TestCase):
         self.assertNotIn("AuctionHouseFrame,", panel)
         self.assertNotIn('SetScript("OnShow"', panel)
         toc = (REPO_ROOT / "GoblinFlip" / "GoblinFlip.toc").read_text(encoding="utf-8")
-        self.assertIn("## Version: 0.4.0", toc)
+        self.assertIn("## Version: 0.4.1", toc)
         self.assertIn("Watchlist.lua", toc)
         self.assertIn("Disenchant.lua", toc)
         self.assertIn("WatchlistScanner.lua", toc)
         core = (REPO_ROOT / "GoblinFlip" / "Core.lua").read_text(encoding="utf-8")
-        self.assertIn('ADDON_VER = "0.4.0"', core)
+        self.assertIn('ADDON_VER = "0.4.1"', core)
 
 
 def _use_v031_defaults(lua):
@@ -2077,11 +2077,13 @@ def _enable_browse_api(lua):
         browse_more_called = 0
         browse_full = false
         browse_results = {}
+        getbrowse_calls = 0
         C_AuctionHouse.SendBrowseQuery = function(query)
             browse_query_called = (browse_query_called or 0) + 1
             browse_last_query = query
         end
         C_AuctionHouse.GetBrowseResults = function()
+            getbrowse_calls = (getbrowse_calls or 0) + 1
             return browse_results
         end
         C_AuctionHouse.HasFullBrowseResults = function()
@@ -2110,7 +2112,7 @@ class GoblinFlipV040BrowseAndGuardTests(unittest.TestCase):
             register_item(2589, "亚麻布", 1, 25, 7, 5, 1, 20)
             register_item(7935, "精制秘银胸甲", 2, 800, 4, 4, 48, 1)
             browse_page1 = {
-                { itemKey = { itemID = 11176, itemLevel = 0, itemSuffix = 0 }, minPrice = 3174, totalQuantity = 5000 },
+                { itemKey = { itemID = 11176, itemLevel = 0, itemSuffix = 0 }, minPrice = 3174, totalQuantity = 10252 },
                 { itemKey = { itemID = 2589, itemLevel = 0, itemSuffix = 0 }, minPrice = 10, totalQuantity = 40 },
             }
             browse_page2 = {
@@ -2334,7 +2336,7 @@ class GoblinFlipV040BrowseAndGuardTests(unittest.TestCase):
             """
         )
         lua.execute("ns:InitFlipPanel(); ns:ShowFlipPanel(); ns:RefreshFlipPanel()")
-        self.assertEqual(str(ns.ADDON_VER), "0.4.0")
+        self.assertEqual(str(ns.ADDON_VER), "0.4.1")
         self.assertTrue(bool(ns.flipPanel.shown))
         self.assertIn("全服扫描", str(ns.flipPanel.scanBtn.label.text))
         rows = []
@@ -2347,8 +2349,203 @@ class GoblinFlipV040BrowseAndGuardTests(unittest.TestCase):
         self.assertTrue(any("[卖店]" in text and "亚麻布" in text for text in line1), line1)
         self.assertTrue(any("[拆魔]" in text and "精制秘银胸甲" in text for text in line1), line1)
         toc = (REPO_ROOT / "GoblinFlip" / "GoblinFlip.toc").read_text(encoding="utf-8")
-        self.assertIn("## Version: 0.4.0", toc)
+        self.assertIn("## Version: 0.4.1", toc)
+
+
+def _enable_incremental_browse_api(lua):
+    lua.execute(
+        """
+        browse_query_called = 0
+        browse_more_called = 0
+        browse_full = false
+        browse_results = {}
+        browse_pages = {}
+        browse_page_index = 0
+        getbrowse_calls = 0
+        C_AuctionHouse.SendBrowseQuery = function(query)
+            browse_query_called = (browse_query_called or 0) + 1
+            browse_last_query = query
+        end
+        C_AuctionHouse.GetBrowseResults = function()
+            getbrowse_calls = (getbrowse_calls or 0) + 1
+            return browse_results
+        end
+        C_AuctionHouse.HasFullBrowseResults = function()
+            return browse_full == true
+        end
+        C_AuctionHouse.RequestMoreBrowseResults = function()
+            browse_more_called = (browse_more_called or 0) + 1
+        end
+        function append_browse_page(page)
+            for i = 1, #page do
+                browse_results[#browse_results + 1] = page[i]
+            end
+        end
+        """
+    )
+
+
+class GoblinFlipV041BrowsePerfTests(unittest.TestCase):
+    def test_added_payload_ingests_5000_rows_without_quadratic_getiteminfo(self):
+        lua, ns = _load_goblin()
+        _enable_incremental_browse_api(lua)
+        lua.execute(
+            """
+            browse_pages = {}
+            for page = 1, 100 do
+                local rows = {}
+                for i = 1, 50 do
+                    local itemID = 20000 + (page - 1) * 50 + i
+                    register_item(itemID, "浏览物品" .. itemID, 1, 20, 7, 5, 1, 20)
+                    rows[i] = {
+                        itemKey = { itemID = itemID, itemLevel = 0, itemSuffix = 0 },
+                        minPrice = 100 + i,
+                        totalQuantity = 2,
+                    }
+                end
+                browse_pages[page] = rows
+            end
+            browse_results = {}
+            append_browse_page(browse_pages[1])
+            browse_full = false
+            getiteminfo_calls = 0
+            getbrowse_calls = 0
+            """
+        )
+        ns.InitScanner()
+        self.assertTrue(ns.StartFullScan())
+        self.assertEqual(int(ns.scanState.browseIngestedCount), 50)
+        self.assertEqual(int(ns.scanState.browseKindCount), 50)
+        frame = ns.scannerFrame
+        for page in range(2, 101):
+            lua.execute(
+                f"""
+                append_browse_page(browse_pages[{page}])
+                if {page} == 100 then
+                    browse_full = true
+                end
+                """
+            )
+            added = lua.globals().browse_pages[page]
+            before_getbrowse = int(lua.globals().getbrowse_calls)
+            frame.scripts["OnEvent"](frame, "AUCTION_HOUSE_BROWSE_RESULTS_ADDED", added)
+            self.assertEqual(int(lua.globals().getbrowse_calls), before_getbrowse)
+        lua.execute("flush_timers(40)")
+        self.assertEqual(int(ns.scanState.browseIngestedCount), 5000)
+        self.assertLessEqual(int(lua.globals().getiteminfo_calls), 5000)
+        self.assertEqual(int(ns.lastAggregates[20001].listingCount), 1)
+        self.assertEqual(int(ns.lastAggregates[25000].minUnit), 150)
+        self.assertFalse(bool(ns.scanState.waiting))
+        self.assertFalse(bool(ns.scanState.processing))
+        self.assertTrue(bool(lua.globals().browse_full))
+
+    def test_added_nil_payload_ingests_only_tail_slice(self):
+        lua, ns = _load_goblin()
+        _enable_incremental_browse_api(lua)
+        lua.execute(
+            """
+            register_item(2589, "亚麻布", 1, 25, 7, 5)
+            register_item(2592, "毛料", 1, 30, 7, 5)
+            register_item(4306, "丝绸", 1, 150, 7, 5)
+            browse_page1 = {
+                { itemKey = { itemID = 2589, itemLevel = 0, itemSuffix = 0 }, minPrice = 10, totalQuantity = 20 },
+                { itemKey = { itemID = 2592, itemLevel = 0, itemSuffix = 0 }, minPrice = 20, totalQuantity = 10 },
+            }
+            browse_page2_tail = {
+                { itemKey = { itemID = 4306, itemLevel = 0, itemSuffix = 0 }, minPrice = 40, totalQuantity = 8 },
+            }
+            browse_results = {}
+            append_browse_page(browse_page1)
+            browse_full = false
+            getiteminfo_calls = 0
+            """
+        )
+        ns.InitScanner()
+        self.assertTrue(ns.StartFullScan())
+        self.assertEqual(int(ns.scanState.browseIngestedCount), 2)
+        first_calls = int(lua.globals().getiteminfo_calls)
+        self.assertEqual(first_calls, 2)
+        lua.execute("append_browse_page(browse_page2_tail)")
+        frame = ns.scannerFrame
+        frame.scripts["OnEvent"](frame, "AUCTION_HOUSE_BROWSE_RESULTS_ADDED", None)
+        self.assertEqual(int(ns.scanState.browseIngestedCount), 3)
+        self.assertEqual(int(lua.globals().getiteminfo_calls), 3)
+        self.assertEqual(int(ns.scanState.aggregates[2589].listingCount), 1)
+        self.assertEqual(int(ns.scanState.aggregates[4306].minUnit), 40)
+        lua.execute("browse_full = true")
+        ns.OnBrowseResultsPoll()
+        lua.execute("flush_timers(20)")
+        self.assertEqual(int(ns.lastAggregates[2589].listingCount), 1)
+        self.assertEqual(int(lua.globals().getiteminfo_calls), 3)
+
+    def test_throttle_and_poll_do_not_rebuild_or_recall_getiteminfo(self):
+        lua, ns = _load_goblin()
+        _enable_incremental_browse_api(lua)
+        lua.execute(
+            """
+            register_item(2589, "亚麻布", 1, 25, 7, 5)
+            register_item(2592, "毛料", 1, 30, 7, 5)
+            browse_page1 = {
+                { itemKey = { itemID = 2589, itemLevel = 0, itemSuffix = 0 }, minPrice = 10, totalQuantity = 20 },
+                { itemKey = { itemID = 2592, itemLevel = 0, itemSuffix = 0 }, minPrice = 20, totalQuantity = 10 },
+            }
+            browse_results = {}
+            append_browse_page(browse_page1)
+            browse_full = false
+            getiteminfo_calls = 0
+            """
+        )
+        ns.InitScanner()
+        self.assertTrue(ns.StartFullScan())
+        calls_after_start = int(lua.globals().getiteminfo_calls)
+        lua.execute(
+            """
+            ns.scanState.aggregates._rebuildMark = 41
+            ns.scanState.itemMetaCache._rebuildMark = 42
+            """
+        )
+        frame = ns.scannerFrame
+        frame.scripts["OnEvent"](frame, "AUCTION_HOUSE_THROTTLED_SYSTEM_READY")
+        ns.OnBrowseResultsPoll()
+        self.assertEqual(int(lua.globals().getiteminfo_calls), calls_after_start)
+        self.assertEqual(int(ns.scanState.aggregates._rebuildMark), 41)
+        self.assertEqual(int(ns.scanState.itemMetaCache._rebuildMark), 42)
+        self.assertEqual(int(ns.scanState.aggregates[2589].listingCount), 1)
+        self.assertEqual(int(ns.scanState.browseIngestedCount), 2)
+        self.assertTrue(bool(ns.scanState.waiting))
+        self.assertEqual(float(ns.BROWSE_POLL_SEC), 0.25)
+
+    def test_getiteminfo_received_during_browse_wait_does_not_publish(self):
+        lua, ns = _load_goblin()
+        _enable_incremental_browse_api(lua)
+        lua.execute(
+            """
+            register_item(2589, "亚麻布", 1, 25, 7, 5)
+            browse_page1 = {
+                { itemKey = { itemID = 2589, itemLevel = 0, itemSuffix = 0 }, minPrice = 10, totalQuantity = 20 },
+            }
+            browse_results = {}
+            append_browse_page(browse_page1)
+            browse_full = false
+            publish_calls = 0
+            local original = ns.RecomputeDeals
+            ns.RecomputeDeals = function(...)
+                publish_calls = (publish_calls or 0) + 1
+                return original(...)
+            end
+            """
+        )
+        ns.InitScanner()
+        self.assertTrue(ns.StartFullScan())
+        self.assertTrue(bool(ns.scanState.waiting))
+        lua.globals().ns.scanState.pendingItems[2589] = True
+        frame = ns.scannerFrame
+        for _ in range(50):
+            frame.scripts["OnEvent"](frame, "GET_ITEM_INFO_RECEIVED", 2589, True)
+        self.assertEqual(int(lua.globals().publish_calls), 0)
+        self.assertTrue(bool(ns.scanState.waiting))
 
 
 if __name__ == "__main__":
     unittest.main()
+

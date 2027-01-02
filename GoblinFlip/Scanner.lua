@@ -9,9 +9,20 @@ local _, ns = ...
 -- 必须先设 waiting=true 且 mode="browse"，再发查询，防止同步
 -- AUCTION_HOUSE_BROWSE_RESULTS_UPDATED 被漏接。
 -- 监听 AUCTION_HOUSE_BROWSE_RESULTS_UPDATED / AUCTION_HOUSE_BROWSE_RESULTS_ADDED /
--- AUCTION_HOUSE_THROTTLED_SYSTEM_READY。每次用 pcall + ns.IsSecret 读取
--- GetBrowseResults()。HasFullBrowseResults() 为假时调用 RequestMoreBrowseResults，
--- 并以 0.35s 轮询补漏（限流恢复事件可能漏发）。连续 20s 无新结果则收束已收行，
+-- AUCTION_HOUSE_THROTTLED_SYSTEM_READY。GetBrowseResults() 返回截至当前的累计数组；
+-- AUCTION_HOUSE_BROWSE_RESULTS_ADDED 的 addedBrowseResults 只含本页新增行。
+-- 浏览摄入必须按增量 O(delta) 进行：UPDATED 时 BeginAggregation 一次并读入
+-- 1..#results，写入 browseIngestedCount；ADDED 优先只摄入事件载荷，禁止每页
+-- 从 1..N 全量 RebuildBrowseAggregates，也禁止每页清空 itemMetaCache。
+-- 载荷缺失时只摄入尾切片 results[browseIngestedCount+1 .. #results]。
+-- browseKindCount 在 IngestBrowseResult 新建 bucket 时递增，禁止每页
+-- CountAggregateKinds。THROTTLED_SYSTEM_READY 与 0.25s 轮询只检查
+-- HasFullBrowseResults / 停滞超时 / RequestMoreBrowseResults；仅当
+-- browseIngestedCount==0（漏接首个 UPDATED）才读一次 GetBrowseResults。
+-- 扫描 waiting/processing/finalizing 期间 GET_ITEM_INFO_RECEIVED 立即返回；
+-- 扫描结束后用 0.5s 合并突发，避免每秒数百次 PublishDeals。
+-- HasFullBrowseResults() 为假时立即调用 RequestMoreBrowseResults（零人工延迟），
+-- 并以 0.25s 轮询补漏（限流恢复事件可能漏发）。连续 20s 无新结果则收束已收行，
 -- 禁止无限等待。浏览接口无 15 分钟冷却，只禁止扫描进行中再开一次。
 -- BrowseResultInfo：itemKey.itemID / itemKey.itemSuffix / itemKey.itemLevel、
 -- minPrice、totalQuantity。按 itemID 聚合：保留最便宜 minPrice，累加 totalQty，
@@ -66,8 +77,9 @@ local SCAN_WAIT_SEC = 12
 local SCAN_EARLY_CHECK_SEC = 2.5
 local MAX_SAVED_TIERS = 5
 local FINALIZE_CHUNK_SIZE = 500
-local BROWSE_POLL_SEC = 0.35
+local BROWSE_POLL_SEC = 0.25
 local BROWSE_STALL_SEC = 20
+local ITEM_INFO_DEBOUNCE_SEC = 0.5
 
 ns.SCAN_CHUNK_SIZE = CHUNK_SIZE
 ns.SCAN_COOLDOWN_SEC = SCAN_COOLDOWN_SEC
@@ -78,6 +90,7 @@ ns.MAX_SAVED_TIERS = MAX_SAVED_TIERS
 ns.FINALIZE_CHUNK_SIZE = FINALIZE_CHUNK_SIZE
 ns.BROWSE_POLL_SEC = BROWSE_POLL_SEC
 ns.BROWSE_STALL_SEC = BROWSE_STALL_SEC
+ns.ITEM_INFO_DEBOUNCE_SEC = ITEM_INFO_DEBOUNCE_SEC
 
 local scanState = {
     waiting = false,
@@ -100,6 +113,9 @@ local scanState = {
     browseLastProgressAt = 0,
     browsePollPending = false,
     browseToken = 0,
+    browseIngestedCount = 0,
+    browseKindCount = 0,
+    itemInfoDebouncePending = false,
 }
 
 ns.scanState = scanState
@@ -401,6 +417,8 @@ function ns.BeginAggregation()
     scanState.finalizeIndex = 1
     scanState.finalizePhase = nil
     scanState.finalizeNow = 0
+    scanState.browseIngestedCount = 0
+    scanState.browseKindCount = 0
     return scanState.aggregates
 end
 
@@ -1082,6 +1100,9 @@ function ns.IngestBrowseResult(row, aggregates)
             source = "browse",
         }
         aggregates[itemID] = bucket
+        if aggregates == scanState.aggregates then
+            scanState.browseKindCount = (scanState.browseKindCount or 0) + 1
+        end
     end
     if itemSuffix ~= 0 then
         bucket.hasRandomSuffix = true
@@ -1157,6 +1178,26 @@ function ns.BrowseHasFullResults()
     return full == true
 end
 
+function ns.IngestBrowseSlice(rows, fromIndex, toIndex)
+    if type(rows) ~= "table" or ns.IsSecret(rows) then
+        return 0
+    end
+    fromIndex = math.floor(tonumber(fromIndex) or 1)
+    toIndex = math.floor(tonumber(toIndex) or #rows)
+    if fromIndex < 1 then
+        fromIndex = 1
+    end
+    local ingested = 0
+    for i = fromIndex, toIndex do
+        local row = rows[i]
+        if row ~= nil and not ns.IsSecret(row) then
+            ns.IngestBrowseResult(row, scanState.aggregates)
+            ingested = ingested + 1
+        end
+    end
+    return ingested
+end
+
 function ns.RebuildBrowseAggregates(results)
     ns.BeginAggregation()
     scanState.source = "browse"
@@ -1165,9 +1206,8 @@ function ns.RebuildBrowseAggregates(results)
         return 0
     end
     local n = #results
-    for i = 1, n do
-        ns.IngestBrowseResult(results[i], scanState.aggregates)
-    end
+    ns.IngestBrowseSlice(results, 1, n)
+    scanState.browseIngestedCount = n
     return n
 end
 
@@ -1180,6 +1220,104 @@ local function FinishBrowseScan()
     else
         ns.FinishScan()
     end
+end
+
+local function BrowseKindCount()
+    local kinds = tonumber(scanState.browseKindCount) or 0
+    if kinds > 0 then
+        return kinds
+    end
+    return CountAggregateKinds(scanState.aggregates)
+end
+
+local function NoteBrowseProgress(rowCount)
+    rowCount = tonumber(rowCount) or (scanState.browseIngestedCount or 0)
+    if rowCount > (scanState.browseLastCount or 0) then
+        scanState.browseLastCount = rowCount
+        scanState.browseLastProgressAt = NowClock()
+    end
+    local kinds = BrowseKindCount()
+    if ns.SetScanStatus then
+        ns:SetScanStatus("全服实时扫描中：已收 " .. tostring(kinds) .. " 种...")
+    end
+    return kinds
+end
+
+local function IngestBrowseTailIfNeeded()
+    local ingested = scanState.browseIngestedCount or 0
+    if ingested > 0 then
+        return ingested
+    end
+    local results = ns.ReadBrowseResults()
+    if not results then
+        return 0
+    end
+    local n = #results
+    if n <= 0 then
+        return 0
+    end
+    ns.IngestBrowseSlice(results, 1, n)
+    scanState.browseIngestedCount = n
+    NoteBrowseProgress(n)
+    return n
+end
+
+local function RequestMoreBrowseIfNeeded()
+    if ns.BrowseHasFullResults() then
+        return false
+    end
+    local api = _G.C_AuctionHouse
+    if api and api.RequestMoreBrowseResults then
+        pcall(api.RequestMoreBrowseResults)
+        return true
+    end
+    return false
+end
+
+local function CatchUpBrowseTail()
+    local ingested = scanState.browseIngestedCount or 0
+    local results = ns.ReadBrowseResults()
+    if not results then
+        return ingested
+    end
+    local n = #results
+    local startAt = ingested + 1
+    if n >= startAt then
+        ns.IngestBrowseSlice(results, startAt, n)
+        scanState.browseIngestedCount = n
+        NoteBrowseProgress(n)
+    end
+    return scanState.browseIngestedCount or 0
+end
+
+local function ContinueBrowseScan(allowCatchUp)
+    local kinds = BrowseKindCount()
+    local rowCount = scanState.browseIngestedCount or 0
+    if ns.BrowseHasFullResults() then
+        if allowCatchUp then
+            CatchUpBrowseTail()
+        end
+        FinishBrowseScan()
+        return true
+    end
+    RequestMoreBrowseIfNeeded()
+    local now = NowClock()
+    local last = scanState.browseLastProgressAt or scanState.startedAt or now
+    if (now - last) >= BROWSE_STALL_SEC then
+        if kinds > 0 or rowCount > 0 then
+            ns:Print("全服实时扫描等待超时，改用已收到的 " .. tostring(kinds) .. " 种商品。")
+            FinishBrowseScan()
+            return true
+        end
+        scanState.waiting = false
+        ns:Print("全服实时扫描超时，可先用扫硬通货。")
+        if ns.SetScanStatus then
+            ns:SetScanStatus("全服实时扫描超时，可先用扫硬通货")
+        end
+        return false
+    end
+    ns.ScheduleBrowsePoll()
+    return false
 end
 
 function ns.ScheduleBrowsePoll()
@@ -1204,51 +1342,87 @@ function ns.OnBrowseResultsUpdated()
     if not scanState.waiting or scanState.mode ~= "browse" then
         return false
     end
+    ns.BeginAggregation()
+    scanState.source = "browse"
+    scanState.mode = "browse"
     local results = ns.ReadBrowseResults()
     local rowCount = 0
     if results then
-        rowCount = ns.RebuildBrowseAggregates(results)
+        rowCount = #results
+        ns.IngestBrowseSlice(results, 1, rowCount)
+        scanState.browseIngestedCount = rowCount
     end
-    local kinds = CountAggregateKinds(scanState.aggregates)
-    if rowCount > (scanState.browseLastCount or 0) then
-        scanState.browseLastCount = rowCount
-        scanState.browseLastProgressAt = NowClock()
-    end
-    if ns.SetScanStatus then
-        ns:SetScanStatus("全服实时扫描中：已收 " .. tostring(kinds) .. " 种...")
-    end
-    if ns.BrowseHasFullResults() then
-        FinishBrowseScan()
-        return true
-    end
-    local api = _G.C_AuctionHouse
-    if api and api.RequestMoreBrowseResults then
-        pcall(api.RequestMoreBrowseResults)
-    end
-    local now = NowClock()
-    local last = scanState.browseLastProgressAt or scanState.startedAt or now
-    if (now - last) >= BROWSE_STALL_SEC then
-        if kinds > 0 or rowCount > 0 then
-            ns:Print("全服实时扫描等待超时，改用已收到的 " .. tostring(kinds) .. " 种商品。")
-            FinishBrowseScan()
-            return true
-        end
-        scanState.waiting = false
-        ns:Print("全服实时扫描超时，可先用扫硬通货。")
-        if ns.SetScanStatus then
-            ns:SetScanStatus("全服实时扫描超时，可先用扫硬通货")
-        end
+    NoteBrowseProgress(rowCount)
+    return ContinueBrowseScan(false)
+end
+
+function ns.OnBrowseResultsAdded(addedRows)
+    if not scanState.waiting or scanState.mode ~= "browse" then
         return false
     end
-    ns.ScheduleBrowsePoll()
-    return false
+    if type(addedRows) == "table" and not ns.IsSecret(addedRows) and #addedRows > 0 then
+        ns.IngestBrowseSlice(addedRows, 1, #addedRows)
+        scanState.browseIngestedCount = (scanState.browseIngestedCount or 0) + #addedRows
+    else
+        local results = ns.ReadBrowseResults()
+        if results then
+            local n = #results
+            local startAt = (scanState.browseIngestedCount or 0) + 1
+            if n >= startAt then
+                ns.IngestBrowseSlice(results, startAt, n)
+                scanState.browseIngestedCount = n
+            end
+        end
+    end
+    NoteBrowseProgress(scanState.browseIngestedCount)
+    return ContinueBrowseScan(false)
+end
+
+function ns.OnBrowseThrottleReady()
+    if not scanState.waiting or scanState.mode ~= "browse" then
+        return false
+    end
+    IngestBrowseTailIfNeeded()
+    return ContinueBrowseScan(true)
 end
 
 function ns.OnBrowseResultsPoll()
     if not scanState.waiting or scanState.mode ~= "browse" then
         return false
     end
-    return ns.OnBrowseResultsUpdated()
+    IngestBrowseTailIfNeeded()
+    return ContinueBrowseScan(true)
+end
+
+function ns.ScheduleItemInfoReeval()
+    if scanState.waiting or scanState.processing or scanState.finalizing then
+        return
+    end
+    if not (scanState.reeval or next(scanState.pendingItems) ~= nil) then
+        return
+    end
+    if _G.C_Timer and _G.C_Timer.After then
+        if scanState.itemInfoDebouncePending then
+            return
+        end
+        scanState.itemInfoDebouncePending = true
+        _G.C_Timer.After(ITEM_INFO_DEBOUNCE_SEC, function()
+            scanState.itemInfoDebouncePending = false
+            if scanState.waiting or scanState.processing or scanState.finalizing then
+                return
+            end
+            if scanState.reeval or next(scanState.pendingItems) ~= nil then
+                ns.ReevaluatePendingItems()
+                PublishDeals()
+                scanState.reeval = false
+            end
+        end)
+        return
+    end
+    ns.ReevaluatePendingItems()
+    if not scanState.processing then
+        PublishDeals()
+    end
 end
 
 local function StartBrowseScan()
@@ -1261,6 +1435,8 @@ local function StartBrowseScan()
     scanState.browseLastProgressAt = scanState.startedAt
     scanState.browsePollPending = false
     scanState.browseToken = (scanState.browseToken or 0) + 1
+    scanState.browseIngestedCount = 0
+    scanState.browseKindCount = 0
     ns.BeginAggregation()
     scanState.source = "browse"
     if ns.SetScanStatus then
@@ -1273,7 +1449,7 @@ local function StartBrowseScan()
         ns:Print("全服实时扫描请求失败，请稍后再试。")
         return false
     end
-    if scanState.waiting then
+    if scanState.waiting and (scanState.browseIngestedCount or 0) == 0 then
         ns.OnBrowseResultsUpdated()
     end
     if scanState.waiting then
@@ -1362,11 +1538,15 @@ function ns:InitScanner()
     frame:RegisterEvent("AUCTION_HOUSE_SHOW")
     frame:RegisterEvent("AUCTION_HOUSE_CLOSED")
     frame:RegisterEvent("GET_ITEM_INFO_RECEIVED")
-    frame:SetScript("OnEvent", function(_, event)
+    frame:SetScript("OnEvent", function(_, event, arg1)
         if event == "REPLICATE_ITEM_LIST_UPDATE" then
             ns.OnReplicateItemListUpdate()
-        elseif event == "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED" or event == "AUCTION_HOUSE_BROWSE_RESULTS_ADDED" or event == "AUCTION_HOUSE_THROTTLED_SYSTEM_READY" then
+        elseif event == "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED" then
             ns.OnBrowseResultsUpdated()
+        elseif event == "AUCTION_HOUSE_BROWSE_RESULTS_ADDED" then
+            ns.OnBrowseResultsAdded(arg1)
+        elseif event == "AUCTION_HOUSE_THROTTLED_SYSTEM_READY" then
+            ns.OnBrowseThrottleReady()
         elseif event == "AUCTION_HOUSE_SHOW" then
             if ns.HookAuctionHouseFrame then
                 ns.HookAuctionHouseFrame()
@@ -1378,6 +1558,7 @@ function ns:InitScanner()
             scanState.waiting = false
             scanState.browsePollPending = false
             scanState.browseToken = (scanState.browseToken or 0) + 1
+            scanState.itemInfoDebouncePending = false
             if ns.StopWatchlistScan then
                 ns.StopWatchlistScan()
             end
@@ -1385,12 +1566,10 @@ function ns:InitScanner()
                 ns:HideFlipPanel()
             end
         elseif event == "GET_ITEM_INFO_RECEIVED" then
-            if scanState.reeval or next(scanState.pendingItems) ~= nil then
-                ns.ReevaluatePendingItems()
-                if not scanState.processing then
-                    PublishDeals()
-                end
+            if scanState.waiting or scanState.processing or scanState.finalizing then
+                return
             end
+            ns.ScheduleItemInfoReeval()
         end
     end)
     ns.scannerFrame = frame

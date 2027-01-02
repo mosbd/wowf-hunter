@@ -34,7 +34,7 @@
 10. **任务标签**：`Enum.QuestTag.Group = 1` 是精英/组队，不是副本。副本/团队只认 `Dungeon=81`、`Heroic=85`、`Raid=62`、`Raid10=88`、`Raid25=89`，或 `tagName` 含 `地下城` / `团队` / `Dungeon` / `Raid`。
 11. **登录未缓存装备**：`GetInventoryItemLink` 已有链接时 `C_Item.GetItemInfo` 仍可能为 `nil`。禁止把未缓存槽写成 `0/0`；`C_Item.RequestLoadItemDataByID` 后在 `GET_ITEM_INFO_RECEIVED` 重扫。
 12. **拍卖行 `C_AuctionHouse`**
-    * 全服实时扫描走 `SendBrowseQuery` + `RequestMoreBrowseResults`（无 15 分钟冷却），读 `GetBrowseResults()` 的实时 `minPrice` / `totalQuantity`。事件：`AUCTION_HOUSE_BROWSE_RESULTS_UPDATED` / `AUCTION_HOUSE_BROWSE_RESULTS_ADDED`。`HasFullBrowseResults()` 为假时继续翻页。
+    * 全服实时扫描走 `SendBrowseQuery` + `RequestMoreBrowseResults`（无 15 分钟冷却），读浏览行的实时 `minPrice` / `totalQuantity`。`GetBrowseResults()` 返回截至当前的累计数组；`AUCTION_HOUSE_BROWSE_RESULTS_UPDATED` 无载荷，表示首屏/重置；`AUCTION_HOUSE_BROWSE_RESULTS_ADDED` 的 `addedBrowseResults` 只含本页新增行。摄入必须按增量进行：首屏读一次累计结果，之后只吃新增页或尾切片，禁止每页从 `1..N` 全量重建并清空 `itemMetaCache`。`HasFullBrowseResults()` 为假时立即翻页，并以 `0.25s` 轮询补漏。扫描进行中必须忽略 `GET_ITEM_INFO_RECEIVED` 风暴，结束后再合并重估。
     * 多层盘口深度走 `MakeItemKey` + `SendSearchQuery`（约 100 次/分钟，禁止用来扫全服）。商品读 `GetCommoditySearchResultInfo`（`unitPrice` + `quantity`）；非商品读 `GetItemSearchResultInfo`。`1.60.1` 分组非商品的 `buyoutAmount` 已是单件一口价，禁止再除以 `quantity`（例如 `14512` 的 `30016`）。
     * `ReplicateItems` 仅作浏览接口缺失时的回退：商品切片可能截断或过期、服务端约每小时刷新、高峰期限流，且有约 15 分钟冷却。回退时 `GetReplicateItemInfo` 的可堆叠 `buyoutPrice` 是挂单总价，单价 `math.floor(buyoutPrice / count)`；`maxStack==1` 时 `buyoutPrice` 已是单件一口价。`QueryAuctionItems` 不存在。纯一口价，丢弃无 `buyoutPrice` 的挂单，不回退 `minBid`。
     * 限流：`IsThrottledMessageSystemReady()` 为假时用 `C_Timer` 以 `0.3s–0.5s` 轮询重试，并同时监听 `AUCTION_HOUSE_THROTTLED_SYSTEM_READY`（该事件可能漏发或早到）。返回值先 `pcall` 再 `ns.IsSecret`。
