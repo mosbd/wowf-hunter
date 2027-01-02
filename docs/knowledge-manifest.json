@@ -47,7 +47,7 @@
       "path": "docs/roadmap.md",
       "owner": "planning",
       "last_verified": "2027-01-02",
-      "content_sha256": "5772f0db4ba1f1a92ad1a56ff10d7ec9bb23d4a3c54c201e65e76372600684a9",
+      "content_sha256": "42023f9ceee76f7bfb9787227c4830c5adf5248b5b40959955e05d5cbde7b256",
       "source_build": "1.60.1.71346",
       "sources": [
         "https://wago.tools/db2/Map/csv?build=1.60.1.71346",

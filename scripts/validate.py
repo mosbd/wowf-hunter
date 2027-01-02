@@ -607,7 +607,7 @@ def check_goblin_flip_contract(errors: list[str], root: str | None = None) -> No
         except OSError as exc:
             errors.append(f"[GOBLIN-FLIP] cannot read {rel}: {exc}")
     toc = texts.get("GoblinFlip/GoblinFlip.toc", "")
-    for needle in ("## Interface: 16001", "## Version: 0.4.7", "## SavedVariables: GoblinFlipDB"):
+    for needle in ("## Interface: 16001", "## Version: 0.4.8", "## SavedVariables: GoblinFlipDB"):
         if needle not in toc:
             errors.append(f"[GOBLIN-FLIP] GoblinFlip.toc missing {needle}")
     toc_files = [line.strip() for line in toc.splitlines() if line.strip() and not line.strip().startswith("#")]
@@ -631,6 +631,9 @@ def check_goblin_flip_contract(errors: list[str], root: str | None = None) -> No
         'cmd == "novendor"',
         "minProfit",
         "minUnitProfit",
+        "function ns.SetMinProfitCopper",
+        "function ns.SetMinUnitProfitCopper",
+        "ns.VERSION = ADDON_VER",
         "watchlistExtra",
         "watchlistHidden",
         "nonVendorItems",
@@ -830,6 +833,14 @@ def check_goblin_flip_contract(errors: list[str], root: str | None = None) -> No
         "SendSearchQuery",
         "/gf minprofit",
         "StopWatchlistScan",
+        'CreateFrame("EditBox"',
+        "总利(银)",
+        "单次(银)",
+        "OnEnterPressed",
+        "OnEscapePressed",
+        "OnEditFocusLost",
+        "HasFocus",
+        "GoblinFlip v",
     ):
         if needle not in panel:
             errors.append(f"[GOBLIN-FLIP] FlipPanel.lua missing required guard: {needle}")

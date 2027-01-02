@@ -3,8 +3,9 @@ local addonName, ns = ...
 -- GoblinFlip 核心：SavedVariables 默认值、秘密值守卫、货币格式化与斜杠指令。
 -- 本插件独立于 RareHunter / HunterCoop，不写入 WowfHunterFrame 四页签顶栏。
 
-local ADDON_VER = "0.4.7"
+local ADDON_VER = "0.4.8"
 ns.ADDON_VER = ADDON_VER
+ns.VERSION = ADDON_VER
 
 local issecretvalue = _G.issecretvalue
 
@@ -137,6 +138,25 @@ function ns.GetMaxSingleCopper(db)
     return math.floor(capital * ratio)
 end
 
+function ns.FormatSilverInput(copper)
+    copper = math.floor(tonumber(copper) or 0)
+    if copper < 0 then
+        copper = 0
+    end
+    local whole = math.floor(copper / 100)
+    local frac = copper % 100
+    if frac == 0 then
+        return tostring(whole)
+    end
+    if frac < 10 then
+        return tostring(whole) .. ".0" .. tostring(frac)
+    end
+    if frac % 10 == 0 then
+        return tostring(whole) .. "." .. tostring(math.floor(frac / 10))
+    end
+    return tostring(whole) .. "." .. tostring(frac)
+end
+
 function ns.FormatMoney(copper)
     copper = math.floor(tonumber(copper) or 0)
     local sign = ""
@@ -193,6 +213,28 @@ local function RefreshDealViews()
     if ns.RefreshFlipPanel then
         ns:RefreshFlipPanel()
     end
+end
+
+local function ApplyProfitCopper(field, copper)
+    if not ns.db then
+        return false
+    end
+    copper = tonumber(copper)
+    if copper == nil or copper < 0 then
+        return false
+    end
+    ns.db[field] = math.max(0, math.floor(copper))
+    ns.SanitizeDB(ns.db)
+    RefreshDealViews()
+    return true
+end
+
+function ns.SetMinProfitCopper(copper)
+    return ApplyProfitCopper("minProfit", copper)
+end
+
+function ns.SetMinUnitProfitCopper(copper)
+    return ApplyProfitCopper("minUnitProfit", copper)
 end
 
 local function ParseSilverArg(rest)
@@ -369,9 +411,7 @@ local function HandleSlash(msg)
             ns:Print("当前最低总利润 " .. ns.FormatMoney(ns.db.minProfit or DEFAULTS.minProfit) .. "。用法 /gf minprofit <银数>")
             return
         end
-        ns.db.minProfit = silver * 100
-        ns.SanitizeDB(ns.db)
-        RefreshDealViews()
+        ns.SetMinProfitCopper(silver * 100)
         ns:Print("最低总利润已设为 " .. ns.FormatMoney(ns.db.minProfit))
         return
     end
@@ -389,9 +429,7 @@ local function HandleSlash(msg)
             ns:Print("当前非堆叠单件利润 " .. ns.FormatMoney(ns.db.minUnitProfit or DEFAULTS.minUnitProfit) .. "。用法 /gf minunit <银数>")
             return
         end
-        ns.db.minUnitProfit = silver * 100
-        ns.SanitizeDB(ns.db)
-        RefreshDealViews()
+        ns.SetMinUnitProfitCopper(silver * 100)
         ns:Print("非堆叠单件利润已设为 " .. ns.FormatMoney(ns.db.minUnitProfit))
         return
     end

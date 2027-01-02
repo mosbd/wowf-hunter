@@ -213,6 +213,22 @@ CreateFrame = function(kind, name, parent)
     function frame:GetWidth() return 1920 end
     function frame:CreateTexture() return new_region() end
     function frame:CreateFontString() return new_region() end
+    function frame:SetFont() end
+    function frame:SetAutoFocus() end
+    function frame:SetTextInsets() end
+    function frame:SetMaxLetters() end
+    function frame:SetJustifyH() end
+    function frame:SetText(value) self.text = value or "" end
+    function frame:GetText() return self.text or "" end
+    function frame:HasFocus() return self.focused == true end
+    function frame:SetFocus() self.focused = true end
+    function frame:ClearFocus()
+        local had_focus = self.focused == true
+        self.focused = false
+        if had_focus and self.scripts and self.scripts["OnEditFocusLost"] then
+            self.scripts["OnEditFocusLost"](self)
+        end
+    end
     created_frames[#created_frames + 1] = frame
     if name then
         _G[name] = frame
@@ -1728,12 +1744,12 @@ class GoblinFlipPanelContractTests(unittest.TestCase):
         self.assertNotIn("AuctionHouseFrame,", panel)
         self.assertNotIn('SetScript("OnShow"', panel)
         toc = (REPO_ROOT / "GoblinFlip" / "GoblinFlip.toc").read_text(encoding="utf-8")
-        self.assertIn("## Version: 0.4.7", toc)
+        self.assertIn("## Version: 0.4.8", toc)
         self.assertIn("Watchlist.lua", toc)
         self.assertIn("Disenchant.lua", toc)
         self.assertIn("WatchlistScanner.lua", toc)
         core = (REPO_ROOT / "GoblinFlip" / "Core.lua").read_text(encoding="utf-8")
-        self.assertIn('ADDON_VER = "0.4.7"', core)
+        self.assertIn('ADDON_VER = "0.4.8"', core)
 
 
 def _use_v031_defaults(lua):
@@ -2359,7 +2375,7 @@ class GoblinFlipV040BrowseAndGuardTests(unittest.TestCase):
             """
         )
         lua.execute("ns:InitFlipPanel(); ns:ShowFlipPanel(); ns:RefreshFlipPanel()")
-        self.assertEqual(str(ns.ADDON_VER), "0.4.7")
+        self.assertEqual(str(ns.ADDON_VER), "0.4.8")
         self.assertTrue(bool(ns.flipPanel.shown))
         self.assertIn("全服扫描", str(ns.flipPanel.scanBtn.label.text))
         rows = []
@@ -2372,7 +2388,7 @@ class GoblinFlipV040BrowseAndGuardTests(unittest.TestCase):
         self.assertTrue(any("[卖店]" in text and "亚麻布" in text for text in line1), line1)
         self.assertTrue(any("[拆魔]" in text and "精制秘银胸甲" in text for text in line1), line1)
         toc = (REPO_ROOT / "GoblinFlip" / "GoblinFlip.toc").read_text(encoding="utf-8")
-        self.assertIn("## Version: 0.4.7", toc)
+        self.assertIn("## Version: 0.4.8", toc)
 
 
 def _enable_incremental_browse_api(lua):
@@ -3446,6 +3462,150 @@ class GoblinFlipV047VendorFloorTests(unittest.TestCase):
         self.assertEqual(len(deals), 1)
         self.assertEqual(deals[1].kind, "VENDOR")
         self.assertEqual(int(deals[1].netProfit), 35)
+
+
+def _visible_panel_item_ids(lua):
+    ids = []
+    frames = lua.globals().created_frames
+    for i in range(1, len(frames) + 1):
+        frame = frames[i]
+        if frame.deal is not None and bool(frame.shown):
+            ids.append(int(frame.deal.itemID))
+    return ids
+
+
+class GoblinFlipV048PanelThresholdTests(unittest.TestCase):
+    def _ready_panel(self):
+        lua, ns = _load_goblin_with_panel()
+        _use_v031_defaults(lua)
+        lua.execute("ns:InitFlipPanel(); ns:ShowFlipPanel(); ns:RefreshFlipPanel()")
+        return lua, ns
+
+    def test_panel_header_shows_loaded_version(self):
+        lua, ns = self._ready_panel()
+        self.assertEqual(str(ns.VERSION), "0.4.8")
+        self.assertEqual(str(ns.ADDON_VER), "0.4.8")
+        self.assertIn("v0.4.8", str(ns.flipPanel.title.text))
+        self.assertIn("GoblinFlip v0.4.8", str(ns.flipPanel.title.text))
+
+    def test_panel_shows_initial_minprofit_and_minunit_in_silver(self):
+        lua, ns = self._ready_panel()
+        self.assertEqual(str(ns.flipPanel.minProfitLabel.text), "总利(银)")
+        self.assertEqual(str(ns.flipPanel.minUnitLabel.text), "单次(银)")
+        self.assertEqual(str(ns.flipPanel.minProfitBox.kind), "EditBox")
+        self.assertEqual(str(ns.flipPanel.minUnitBox.kind), "EditBox")
+        self.assertEqual(str(ns.flipPanel.minProfitBox.text), "50")
+        self.assertEqual(str(ns.flipPanel.minUnitBox.text), "20")
+        self.assertNotIn(".0", str(ns.flipPanel.minProfitBox.text))
+        self.assertNotIn(".0", str(ns.flipPanel.minUnitBox.text))
+
+    def test_editboxes_persist_and_reveal_low_profit_vendor_deal(self):
+        lua, ns = self._ready_panel()
+        verified = _agg(
+            lua,
+            itemID=10399,
+            name="变节者胸甲",
+            quality=1,
+            classID=4,
+            maxStack=1,
+            vendorSellPrice=200,
+            listingCount=1,
+            totalQty=1,
+            tiers=[(165, 1)],
+        )
+        verified.source = "verify"
+        lua.execute("ns.lastAggregates = {}")
+        ns.lastAggregates[10399] = verified
+        ns.RecomputeDeals()
+        ns.RefreshFlipPanel()
+        self.assertNotIn(10399, _deal_item_ids(ns, "VENDOR"))
+        self.assertNotIn(10399, _visible_panel_item_ids(lua))
+
+        profit_box = ns.flipPanel.minProfitBox
+        unit_box = ns.flipPanel.minUnitBox
+        profit_box.focused = True
+        profit_box.text = "0"
+        profit_box.scripts["OnEnterPressed"](profit_box)
+        self.assertEqual(int(ns.db.minProfit), 0)
+        self.assertEqual(str(profit_box.text), "0")
+        self.assertFalse(bool(profit_box.focused))
+
+        unit_box.focused = True
+        unit_box.text = "0"
+        unit_box.scripts["OnEditFocusLost"](unit_box)
+        self.assertEqual(int(ns.db.minUnitProfit), 0)
+        self.assertEqual(str(unit_box.text), "0")
+        self.assertIn(10399, _deal_item_ids(ns, "VENDOR"))
+        self.assertIn(10399, _visible_panel_item_ids(lua))
+
+    def test_escape_restores_saved_value_and_clears_focus(self):
+        lua, ns = self._ready_panel()
+        box = ns.flipPanel.minProfitBox
+        box.focused = True
+        box.text = "999"
+        box.scripts["OnEscapePressed"](box)
+        self.assertEqual(str(box.text), "50")
+        self.assertFalse(bool(box.focused))
+        self.assertEqual(int(ns.db.minProfit), 5000)
+
+        unit_box = ns.flipPanel.minUnitBox
+        unit_box.focused = True
+        unit_box.text = "3"
+        unit_box.scripts["OnEscapePressed"](unit_box)
+        self.assertEqual(str(unit_box.text), "20")
+        self.assertFalse(bool(unit_box.focused))
+        self.assertEqual(int(ns.db.minUnitProfit), 2000)
+
+    def test_invalid_editbox_input_restores_saved_value(self):
+        lua, ns = self._ready_panel()
+        box = ns.flipPanel.minProfitBox
+        box.focused = True
+        box.text = "abc"
+        box.scripts["OnEnterPressed"](box)
+        self.assertEqual(int(ns.db.minProfit), 5000)
+        self.assertEqual(str(box.text), "50")
+
+        box.focused = True
+        box.text = "-5"
+        box.scripts["OnEditFocusLost"](box)
+        self.assertEqual(int(ns.db.minProfit), 5000)
+        self.assertEqual(str(box.text), "50")
+
+        unit_box = ns.flipPanel.minUnitBox
+        unit_box.focused = True
+        unit_box.text = "abc"
+        unit_box.scripts["OnEnterPressed"](unit_box)
+        self.assertEqual(int(ns.db.minUnitProfit), 2000)
+        self.assertEqual(str(unit_box.text), "20")
+
+        unit_box.focused = True
+        unit_box.text = "-5"
+        unit_box.scripts["OnEditFocusLost"](unit_box)
+        self.assertEqual(int(ns.db.minUnitProfit), 2000)
+        self.assertEqual(str(unit_box.text), "20")
+
+    def test_slash_commands_sync_editboxes_unless_focused(self):
+        lua, ns = self._ready_panel()
+        handler = lua.globals().SlashCmdList["GOBLINFLIP"]
+        handler("minprofit 10")
+        handler("minunit 5")
+        self.assertEqual(int(ns.db.minProfit), 1000)
+        self.assertEqual(int(ns.db.minUnitProfit), 500)
+        self.assertEqual(str(ns.flipPanel.minProfitBox.text), "10")
+        self.assertEqual(str(ns.flipPanel.minUnitBox.text), "5")
+
+        profit_box = ns.flipPanel.minProfitBox
+        profit_box.focused = True
+        profit_box.text = "77"
+        handler("minprofit 12")
+        ns.RefreshFlipPanel()
+        self.assertEqual(int(ns.db.minProfit), 1200)
+        self.assertEqual(str(profit_box.text), "77")
+        self.assertTrue(bool(profit_box.focused))
+
+        profit_box.focused = False
+        ns.RefreshFlipPanel()
+        self.assertEqual(str(profit_box.text), "12")
 
 
 if __name__ == "__main__":
