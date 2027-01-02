@@ -3,7 +3,7 @@ local addonName, ns = ...
 -- GoblinFlip 核心：SavedVariables 默认值、秘密值守卫、货币格式化与斜杠指令。
 -- 本插件独立于 RareHunter / HunterCoop，不写入 WowfHunterFrame 四页签顶栏。
 
-local ADDON_VER = "0.4.8"
+local ADDON_VER = "0.4.9"
 ns.ADDON_VER = ADDON_VER
 ns.VERSION = ADDON_VER
 
@@ -33,6 +33,7 @@ local DEFAULTS = {
     priceHistory = {},
     history = {},
     lastSnapshot = {},
+    itemMeta = {},
     watchlistExtra = {},
     watchlistHidden = {},
     nonVendorItems = {},
@@ -106,6 +107,10 @@ function ns.SanitizeDB(db)
     end
     if type(db.lastSnapshot) ~= "table" then
         db.lastSnapshot = {}
+    end
+    db.itemMeta = db.itemMeta or {}
+    if type(db.itemMeta) ~= "table" then
+        db.itemMeta = {}
     end
     local maxSavedTiers = math.max(1, math.floor(tonumber(ns.MAX_SAVED_TIERS) or 5))
     for _, snap in pairs(db.lastSnapshot) do
