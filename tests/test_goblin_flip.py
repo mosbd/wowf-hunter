@@ -1728,12 +1728,12 @@ class GoblinFlipPanelContractTests(unittest.TestCase):
         self.assertNotIn("AuctionHouseFrame,", panel)
         self.assertNotIn('SetScript("OnShow"', panel)
         toc = (REPO_ROOT / "GoblinFlip" / "GoblinFlip.toc").read_text(encoding="utf-8")
-        self.assertIn("## Version: 0.4.6", toc)
+        self.assertIn("## Version: 0.4.7", toc)
         self.assertIn("Watchlist.lua", toc)
         self.assertIn("Disenchant.lua", toc)
         self.assertIn("WatchlistScanner.lua", toc)
         core = (REPO_ROOT / "GoblinFlip" / "Core.lua").read_text(encoding="utf-8")
-        self.assertIn('ADDON_VER = "0.4.6"', core)
+        self.assertIn('ADDON_VER = "0.4.7"', core)
 
 
 def _use_v031_defaults(lua):
@@ -2359,7 +2359,7 @@ class GoblinFlipV040BrowseAndGuardTests(unittest.TestCase):
             """
         )
         lua.execute("ns:InitFlipPanel(); ns:ShowFlipPanel(); ns:RefreshFlipPanel()")
-        self.assertEqual(str(ns.ADDON_VER), "0.4.6")
+        self.assertEqual(str(ns.ADDON_VER), "0.4.7")
         self.assertTrue(bool(ns.flipPanel.shown))
         self.assertIn("全服扫描", str(ns.flipPanel.scanBtn.label.text))
         rows = []
@@ -2372,7 +2372,7 @@ class GoblinFlipV040BrowseAndGuardTests(unittest.TestCase):
         self.assertTrue(any("[卖店]" in text and "亚麻布" in text for text in line1), line1)
         self.assertTrue(any("[拆魔]" in text and "精制秘银胸甲" in text for text in line1), line1)
         toc = (REPO_ROOT / "GoblinFlip" / "GoblinFlip.toc").read_text(encoding="utf-8")
-        self.assertIn("## Version: 0.4.6", toc)
+        self.assertIn("## Version: 0.4.7", toc)
 
 
 def _enable_incremental_browse_api(lua):
@@ -3328,6 +3328,124 @@ class GoblinFlipV046StreamingDealTests(unittest.TestCase):
         self.assertTrue(any("已停止精准复核" in msg for msg in printed), printed)
         queries = [int(x) for x in lua.globals().search_queries.values()]
         self.assertIn(2589, queries)
+
+
+class GoblinFlipV047VendorFloorTests(unittest.TestCase):
+    def test_stackable_twelve_copper_spread_enters_verify_candidates(self):
+        lua, ns = _load_goblin()
+        settings = _use_v031_defaults(lua)
+        settings.maxSingleBuy = 2000000
+        settings.maxSingleCopper = 2000000
+        silk_bag = _agg(
+            lua,
+            itemID=4245,
+            name="丝绸小包",
+            quality=1,
+            classID=1,
+            maxStack=20,
+            vendorSellPrice=2000,
+            listingCount=1,
+            totalQty=571,
+            source="browse",
+            tiers=[(1988, 571)],
+        )
+        self.assertFalse(bool(ns.IsNonStackable(silk_bag)))
+        self.assertEqual(2000 - 1988, 12)
+        self.assertEqual(12 * 571, 6852)
+        self.assertGreaterEqual(6852, int(settings.minProfit))
+        candidates = ns.CollectBrowseVerifyCandidates(
+            lua.table_from({4245: silk_bag}),
+            lua.table_from({}),
+            settings,
+        )
+        self.assertIn(4245, _candidate_ids(candidates))
+
+    def test_one_to_thirty_five_copper_spreads_enter_candidates_when_floors_are_zero(self):
+        lua, ns = _load_goblin()
+        lua.execute(
+            """
+            ns.db.minProfit = 0
+            ns.db.minProfitCopper = 0
+            ns.db.minUnitProfit = 0
+            """
+        )
+        settings = ns.BuildArbitrageSettings(ns.db)
+        self.assertEqual(int(settings.minProfit), 0)
+        self.assertEqual(int(settings.minUnitProfit), 0)
+        wolfhide = _agg(
+            lua,
+            itemID=4235,
+            name="厚狼皮",
+            quality=1,
+            classID=7,
+            maxStack=20,
+            vendorSellPrice=50,
+            listingCount=1,
+            totalQty=20,
+            source="browse",
+            tiers=[(49, 20)],
+        )
+        chest = _agg(
+            lua,
+            itemID=10399,
+            name="变节者胸甲",
+            quality=1,
+            classID=4,
+            maxStack=1,
+            vendorSellPrice=200,
+            listingCount=1,
+            totalQty=1,
+            source="browse",
+            tiers=[(165, 1)],
+        )
+        self.assertEqual(50 - 49, 1)
+        self.assertEqual(200 - 165, 35)
+        self.assertTrue(bool(ns.IsNonStackable(chest)))
+        candidates = ns.CollectBrowseVerifyCandidates(
+            lua.table_from({4235: wolfhide, 10399: chest}),
+            lua.table_from({}),
+            settings,
+        )
+        ids = _candidate_ids(candidates)
+        self.assertIn(4235, ids)
+        self.assertIn(10399, ids)
+
+    def test_vendor_sweep_emits_thirty_five_copper_when_minprofit_zero(self):
+        lua, ns = _load_goblin()
+        default_settings = _use_v031_defaults(lua)
+        verified = _agg(
+            lua,
+            itemID=10399,
+            name="变节者胸甲",
+            quality=1,
+            classID=4,
+            maxStack=1,
+            vendorSellPrice=200,
+            listingCount=1,
+            totalQty=1,
+            source="verify",
+            tiers=[(165, 1)],
+        )
+        self.assertIsNone(ns.EvaluateVendorSweep(verified, default_settings))
+        lua.execute(
+            """
+            ns.db.minProfit = 0
+            ns.db.minProfitCopper = 0
+            ns.db.minUnitProfit = 0
+            """
+        )
+        zero_settings = ns.BuildArbitrageSettings(ns.db)
+        deal = ns.EvaluateVendorSweep(verified, zero_settings)
+        self.assertIsNotNone(deal)
+        self.assertEqual(deal.kind, "VENDOR")
+        self.assertEqual(str(deal.tag), "[卖店]")
+        self.assertEqual(int(deal.netProfit), 35)
+        self.assertEqual(int(deal.netUnitProfit), 35)
+        self.assertTrue(bool(ns.PassesDealProfitGates(deal, verified, zero_settings)))
+        deals = ns.EvaluateScan(lua.table_from({10399: verified}), lua.table_from({}), zero_settings)
+        self.assertEqual(len(deals), 1)
+        self.assertEqual(deals[1].kind, "VENDOR")
+        self.assertEqual(int(deals[1].netProfit), 35)
 
 
 if __name__ == "__main__":

@@ -59,8 +59,10 @@ local _, ns = ...
 -- 优先级 VENDOR > DISENCHANT > SNIPE，组内按估计利润降序，itemID 去重。
 -- 候选估计必须继续检查 source=="browse" 桶：对浏览桶做浅拷贝并去掉 source，
 --   再调用 EvaluateVendorSweep / EvaluateDisenchantDeal，禁止依赖它们对浏览桶返回成交。
--- VENDOR：卖店价与最低单价差至少 1 银，且按可负担数量估计总利润 >= minProfit；
---   非堆叠还要求单件利润 >= minUnitProfit。浏览估计已通过 EvaluateVendorSweep 的也收录。
+-- VENDOR：卖店价高于最低单价即可（哪怕只高 1 铜），且按可负担数量估计总利润
+--   >= max(1, minProfit)；非堆叠还要求单件利润 >= minUnitProfit。浏览估计已通过
+--   EvaluateVendorSweep 的也收录。EvaluateVendorSweep 默认仍要求总利润 >= 1 银；
+--   仅当 minProfit 或 minProfitCopper 被显式设为 0 时，卖店总利润门槛降到 1 铜。
 --   不可卖店物品（内置 5530 致盲粉、用户黑名单、拾取绑定）整件跳过，不占用复核名额。
 -- DISENCHANT：浏览估计已通过 EvaluateDisenchantDeal。
 -- SNIPE：可转卖（非灰色垃圾、无随机后缀、非绿装护甲/武器），priceHistory 至少 3 个样本，
@@ -265,7 +267,15 @@ function ns.EvaluateVendorSweep(itemAgg, settings)
         return nil
     end
     local netProfit = vendor * qty - cost
-    if netProfit < (settings.vendorMinProfit or 100) then
+    local vendorFloor = settings.vendorMinProfit or 100
+    local minProfit = settings.minProfit
+    if minProfit == nil then
+        minProfit = settings.minProfitCopper
+    end
+    if minProfit ~= nil and math.floor(Num(minProfit, 0)) == 0 then
+        vendorFloor = 1
+    end
+    if netProfit < vendorFloor then
         return nil
     end
     local unit = math.floor(cost / qty)
@@ -692,7 +702,7 @@ local function VendorCandidateProfit(itemAgg, settings)
         return nil
     end
     local unitProfit = vendor - minUnit
-    if unitProfit < 100 then
+    if unitProfit <= 0 then
         return nil
     end
     local qty = AffordableQty(minUnit, itemAgg.totalQty, settings)
@@ -701,12 +711,13 @@ local function VendorCandidateProfit(itemAgg, settings)
     end
     local totalProfit = unitProfit * qty
     local minProfit = math.floor(Num(settings.minProfit, Num(settings.minProfitCopper, 5000)))
+    local profitFloor = math.max(1, minProfit)
     if ns.IsNonStackable(itemAgg) then
         local minUnitProfit = math.floor(Num(settings.minUnitProfit, 2000))
-        if unitProfit < minUnitProfit or totalProfit < minProfit then
+        if unitProfit < minUnitProfit or totalProfit < profitFloor then
             return nil
         end
-    elseif totalProfit < minProfit then
+    elseif totalProfit < profitFloor then
         return nil
     end
     return totalProfit
