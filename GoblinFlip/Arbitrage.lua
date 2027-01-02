@@ -9,7 +9,9 @@ local _, ns = ...
 --
 -- 输入 itemAgg:
 --   tiers[] = { price, qty } 升序整数单价层
---   minUnit, medianUnit, listingCount, totalQty, vendorSellPrice, quality, name
+--   minUnit, medianUnit, listingCount, totalQty, vendorSellPrice, quality, name, bindType
+-- 不可卖店：ns.IsNonVendorItem 命中内置表、db.nonVendorItems 或 bindType==1 时，
+--   EvaluateVendorSweep 与 CollectBrowseVerifyCandidates 立即跳过该物品。
 -- 输入 history:
 --   samples[], medianUnit, seenScans, lastScanAt
 -- 输入 settings:
@@ -46,6 +48,7 @@ local _, ns = ...
 -- 优先级 VENDOR > DISENCHANT > SNIPE，组内按估计利润降序，itemID 去重。
 -- VENDOR：卖店价与最低单价差至少 1 银，且按可负担数量估计总利润 >= minProfit；
 --   非堆叠还要求单件利润 >= minUnitProfit。浏览桶已通过 EvaluateVendorSweep 的也收录。
+--   不可卖店物品（内置 5530 致盲粉、用户黑名单、拾取绑定）整件跳过，不占用复核名额。
 -- DISENCHANT：浏览桶已通过 EvaluateDisenchantDeal。
 -- SNIPE：可转卖（非灰色垃圾、无随机后缀、非绿装护甲/武器），priceHistory 至少 3 个样本，
 --   refUnit = ComputeConservativeRefUnit(samples) > 0，
@@ -59,6 +62,26 @@ local function Num(value, fallback)
         return fallback
     end
     return n
+end
+
+-- 致盲粉 5530：WoW: Forever 1.60.1 热修后无法卖店，但 GetItemInfo 仍返回 sellPrice=125。
+ns.NON_VENDOR_BUILTIN = { [5530] = true }
+
+function ns.IsNonVendorItem(itemID, db, itemAgg)
+    itemID = tonumber(itemID)
+    if itemID and ns.NON_VENDOR_BUILTIN and ns.NON_VENDOR_BUILTIN[itemID] then
+        return true
+    end
+    db = db or ns.db
+    if itemID and type(db) == "table" and type(db.nonVendorItems) == "table" then
+        if db.nonVendorItems[itemID] or db.nonVendorItems[tostring(itemID)] then
+            return true
+        end
+    end
+    if itemAgg and tonumber(itemAgg.bindType) == 1 then
+        return true
+    end
+    return false
 end
 
 function ns.IsNonStackable(record)
@@ -175,6 +198,9 @@ end
 function ns.EvaluateVendorSweep(itemAgg, settings)
     settings = settings or ns.BuildArbitrageSettings()
     if type(itemAgg) ~= "table" or type(itemAgg.tiers) ~= "table" then
+        return nil
+    end
+    if ns.IsNonVendorItem(itemAgg.itemID, ns.db, itemAgg) then
         return nil
     end
     local vendor = math.floor(Num(itemAgg.vendorSellPrice, 0))
@@ -662,24 +688,27 @@ function ns.CollectBrowseVerifyCandidates(aggregates, priceHistory, settings)
     for itemID, itemAgg in pairs(aggregates) do
         if type(itemAgg) == "table" then
             itemAgg.itemID = itemAgg.itemID or itemID
-            local history = HistoryRow(priceHistory, itemAgg.itemID)
-            local vendorProfit = VendorCandidateProfit(itemAgg, settings)
-            local vendorDeal = ns.EvaluateVendorSweep(itemAgg, settings)
-            if vendorDeal and ns.PassesDealProfitGates(vendorDeal, itemAgg, settings) then
-                vendorProfit = math.max(vendorProfit or 0, math.floor(Num(vendorDeal.netProfit, 0)))
-            end
-            if vendorProfit then
-                RememberCandidate(best, itemAgg.itemID, 1, vendorProfit)
-            end
-            if ns.EvaluateDisenchantDeal then
-                local deDeal = ns.EvaluateDisenchantDeal(itemAgg, settings, aggregates)
-                if deDeal and ns.PassesDealProfitGates(deDeal, itemAgg, settings) then
-                    RememberCandidate(best, itemAgg.itemID, 2, deDeal.netProfit)
+            -- 不可卖店物品不进入精准复核，避免浪费 SendSearchQuery 名额。
+            if not ns.IsNonVendorItem(itemAgg.itemID, ns.db, itemAgg) then
+                local history = HistoryRow(priceHistory, itemAgg.itemID)
+                local vendorProfit = VendorCandidateProfit(itemAgg, settings)
+                local vendorDeal = ns.EvaluateVendorSweep(itemAgg, settings)
+                if vendorDeal and ns.PassesDealProfitGates(vendorDeal, itemAgg, settings) then
+                    vendorProfit = math.max(vendorProfit or 0, math.floor(Num(vendorDeal.netProfit, 0)))
                 end
-            end
-            local snipeProfit = SnipeCandidateProfit(itemAgg, history, settings)
-            if snipeProfit then
-                RememberCandidate(best, itemAgg.itemID, 3, snipeProfit)
+                if vendorProfit then
+                    RememberCandidate(best, itemAgg.itemID, 1, vendorProfit)
+                end
+                if ns.EvaluateDisenchantDeal then
+                    local deDeal = ns.EvaluateDisenchantDeal(itemAgg, settings, aggregates)
+                    if deDeal and ns.PassesDealProfitGates(deDeal, itemAgg, settings) then
+                        RememberCandidate(best, itemAgg.itemID, 2, deDeal.netProfit)
+                    end
+                end
+                local snipeProfit = SnipeCandidateProfit(itemAgg, history, settings)
+                if snipeProfit then
+                    RememberCandidate(best, itemAgg.itemID, 3, snipeProfit)
+                end
             end
         end
     end

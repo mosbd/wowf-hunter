@@ -3,7 +3,7 @@ local addonName, ns = ...
 -- GoblinFlip 核心：SavedVariables 默认值、秘密值守卫、货币格式化与斜杠指令。
 -- 本插件独立于 RareHunter / HunterCoop，不写入 WowfHunterFrame 四页签顶栏。
 
-local ADDON_VER = "0.4.2"
+local ADDON_VER = "0.4.3"
 ns.ADDON_VER = ADDON_VER
 
 local issecretvalue = _G.issecretvalue
@@ -34,6 +34,7 @@ local DEFAULTS = {
     lastSnapshot = {},
     watchlistExtra = {},
     watchlistHidden = {},
+    nonVendorItems = {},
     point = "TOPLEFT",
     relPoint = "TOPRIGHT",
     x = 8,
@@ -124,6 +125,9 @@ function ns.SanitizeDB(db)
     if type(db.watchlistHidden) ~= "table" then
         db.watchlistHidden = {}
     end
+    if type(db.nonVendorItems) ~= "table" then
+        db.nonVendorItems = {}
+    end
 end
 
 function ns.GetMaxSingleCopper(db)
@@ -201,6 +205,108 @@ local function ParseSilverArg(rest)
         return nil, false
     end
     return silver, true
+end
+
+local function EnsureNonVendorTable(db)
+    db = db or ns.db
+    if type(db) ~= "table" then
+        return nil
+    end
+    if type(db.nonVendorItems) ~= "table" then
+        db.nonVendorItems = {}
+    end
+    return db
+end
+
+local function CollectSortedIDs(source)
+    local ids = {}
+    if type(source) ~= "table" then
+        return ids
+    end
+    for key, enabled in pairs(source) do
+        if enabled then
+            local itemID = tonumber(key)
+            if itemID and itemID > 0 then
+                ids[#ids + 1] = math.floor(itemID)
+            end
+        end
+    end
+    table.sort(ids)
+    return ids
+end
+
+local function PrintNoVendorList(db)
+    db = EnsureNonVendorTable(db) or {}
+    local builtin = CollectSortedIDs(ns.NON_VENDOR_BUILTIN)
+    local custom = CollectSortedIDs(db.nonVendorItems)
+    ns:Print("不可卖店名单：内置 " .. tostring(#builtin) .. "，自选 " .. tostring(#custom))
+    if #builtin > 0 then
+        local labels = {}
+        for i = 1, #builtin do
+            local itemID = builtin[i]
+            if itemID == 5530 then
+                labels[#labels + 1] = "5530(致盲粉)"
+            else
+                labels[#labels + 1] = tostring(itemID)
+            end
+        end
+        ns:Print("内置: " .. table.concat(labels, ", "))
+    end
+    if #custom > 0 then
+        local labels = {}
+        for i = 1, #custom do
+            labels[#labels + 1] = tostring(custom[i])
+        end
+        ns:Print("自选: " .. table.concat(labels, ", "))
+    end
+end
+
+local function HandleNoVendorSlash(rest)
+    rest = strtrim(tostring(rest or ""))
+    if not ns.db then
+        ns:Print("设置尚未就绪，请稍后再试。")
+        return
+    end
+    local db = EnsureNonVendorTable(ns.db)
+    local sub, subrest = rest:match("^(%S+)%s*(.-)$")
+    sub = sub and sub:lower() or ""
+    subrest = subrest or ""
+    if sub == "" then
+        ns:Print("用法：|cffffd100/gf novendor <物品ID>|r  |  |cffffd100/gf novendor del <物品ID>|r  |  |cffffd100/gf novendor list|r")
+        return
+    end
+    if sub == "list" then
+        PrintNoVendorList(db)
+        return
+    end
+    if sub == "del" then
+        local itemID = ns.ParseItemID and ns.ParseItemID(subrest)
+        if not itemID then
+            ns:Print("用法：|cffffd100/gf novendor del <物品ID>|r")
+            return
+        end
+        local hadCustom = db.nonVendorItems[itemID] or db.nonVendorItems[tostring(itemID)]
+        db.nonVendorItems[itemID] = nil
+        db.nonVendorItems[tostring(itemID)] = nil
+        if ns.NON_VENDOR_BUILTIN and ns.NON_VENDOR_BUILTIN[itemID] then
+            ns:Print(tostring(itemID) .. " 是内置不可卖店物品，仍会排除 [卖店]。")
+        elseif hadCustom then
+            ns:Print("已从不可卖店名单移除 " .. tostring(itemID))
+        else
+            ns:Print("不可卖店名单里没有 " .. tostring(itemID))
+        end
+        RefreshDealViews()
+        return
+    end
+    local itemID = ns.ParseItemID and ns.ParseItemID(rest)
+    if not itemID then
+        ns:Print("用法：|cffffd100/gf novendor <物品ID>|r")
+        return
+    end
+    db.nonVendorItems[itemID] = true
+    db.nonVendorItems[tostring(itemID)] = nil
+    ns:Print("已加入不可卖店名单 " .. tostring(itemID))
+    RefreshDealViews()
 end
 
 local function HandleSlash(msg)
@@ -289,7 +395,12 @@ local function HandleSlash(msg)
         ns:Print("非堆叠单件利润已设为 " .. ns.FormatMoney(ns.db.minUnitProfit))
         return
     end
+    if cmd == "novendor" then
+        HandleNoVendorSlash(rest)
+        return
+    end
     ns:Print("指令：|cffffd100/gf|r 面板 | |cffffd100/gf watch|r 扫硬通货 | |cffffd100/gf scan|r 全服扫描 | |cffffd100/gf add/del/list|r 观察名单 | |cffffd100/gf minprofit/minunit|r 利润门槛")
+    ns:Print("|cffffd100/gf novendor <物品ID>|r 加入不可卖店名单；|cffffd100/gf novendor del <物品ID>|r 移除；|cffffd100/gf novendor list|r 查看")
 end
 
 _G.SLASH_GOBLINFLIP1 = "/gf"

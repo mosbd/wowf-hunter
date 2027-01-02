@@ -203,6 +203,7 @@ function ns.ReadCommoditySearchAggregate(itemID)
                     subClassID = meta and meta.subClassID,
                     itemLevel = meta and meta.itemLevel,
                     maxStack = meta and meta.maxStack,
+                    bindType = meta and meta.bindType,
                 }, aggregates)
             end
         end
@@ -266,6 +267,7 @@ function ns.ReadItemSearchAggregate(itemID, itemKey)
                         subClassID = meta and meta.subClassID,
                         itemLevel = meta and meta.itemLevel,
                         maxStack = meta and meta.maxStack,
+                        bindType = meta and meta.bindType,
                     }, aggregates)
                 end
             end

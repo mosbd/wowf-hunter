@@ -51,8 +51,9 @@ local _, ns = ...
 -- 合成一条，count 是同价挂单条数，buyoutPrice 已是单件一口价。
 -- 例如 图样：信念外衣 14512、maxStack==1、count=8、buyoutPrice=30016，
 -- 单价必须保持 30016，禁止再除以 count 得到假的 3752。
--- LookupItemMeta 读取 GetItemInfo 第 4 返回值 itemLevel 与第 8 返回值 itemStackCount
--- （写入 meta.maxStack），并随 classID 写入 bucket 与 lastSnapshot。
+-- LookupItemMeta 读取 GetItemInfo 第 4 返回值 itemLevel、第 8 返回值 itemStackCount
+-- （写入 meta.maxStack）与第 14 返回值 bindType（先经 ns.IsSecret），并随 classID
+-- 写入 bucket 与 lastSnapshot。bindType==1 视为拾取绑定，不参与 [卖店]。
 -- 全服扫描按 itemID 缓存 LookupItemMeta，同一物品最多查询一次 GetItemInfo。
 -- 聚合键为 itemID：按整数 unitBuyout 合并为升序价格层
 -- tiers = { { price = p1, qty = q1 }, { price = p2, qty = q2 }, ... }，
@@ -273,11 +274,11 @@ function ns.LookupItemMeta(itemID)
     if not getter then
         return nil, false
     end
-    local ok, itemName, _, itemQuality, itemLevel, _, _, _, itemStackCount, _, _, sellPrice, classID, subClassID = pcall(getter, itemID)
+    local ok, itemName, _, itemQuality, itemLevel, _, _, _, itemStackCount, _, _, sellPrice, classID, subClassID, bindType = pcall(getter, itemID)
     if not ok then
         return nil, false
     end
-    if ns.IsSecret(itemName) or ns.IsSecret(itemQuality) or ns.IsSecret(itemLevel) or ns.IsSecret(itemStackCount) or ns.IsSecret(sellPrice) or ns.IsSecret(classID) or ns.IsSecret(subClassID) then
+    if ns.IsSecret(itemName) or ns.IsSecret(itemQuality) or ns.IsSecret(itemLevel) or ns.IsSecret(itemStackCount) or ns.IsSecret(sellPrice) or ns.IsSecret(classID) or ns.IsSecret(subClassID) or ns.IsSecret(bindType) then
         return nil, false
     end
     if not itemName then
@@ -294,6 +295,7 @@ function ns.LookupItemMeta(itemID)
         vendorSellPrice = SafeNumber(sellPrice) or 0,
         classID = SafeNumber(classID),
         subClassID = SafeNumber(subClassID),
+        bindType = SafeNumber(bindType),
     }, false
 end
 
@@ -405,6 +407,7 @@ function ns.ReadReplicateItem(index)
         subClassID = meta and meta.subClassID or nil,
         itemLevel = meta and meta.itemLevel or nil,
         maxStack = meta and meta.maxStack or nil,
+        bindType = meta and meta.bindType or nil,
         texture = SafeNumber(texture),
         pendingItem = pending and true or false,
         hasAllInfo = hasAllInfo,
@@ -489,6 +492,7 @@ function ns.IngestListing(listing, aggregates)
             quality = listing.quality or 0,
             itemLevel = listing.itemLevel or 0,
             maxStack = listing.maxStack,
+            bindType = listing.bindType,
             hasRandomSuffix = false,
         }
         aggregates[itemID] = bucket
@@ -517,6 +521,9 @@ function ns.IngestListing(listing, aggregates)
     end
     if listing.maxStack then
         bucket.maxStack = listing.maxStack
+    end
+    if listing.bindType ~= nil then
+        bucket.bindType = listing.bindType
     end
     if listing.pendingItem then
         scanState.pendingItems[itemID] = true
@@ -610,6 +617,7 @@ function ns.MergeLastSnapshot(db, aggregates, scanAt, source)
                 classID = bucket.classID,
                 itemLevel = bucket.itemLevel,
                 maxStack = bucket.maxStack,
+                bindType = bucket.bindType,
                 tiers = CopyTiers(bucket.tiers, MAX_SAVED_TIERS),
                 scannedAt = scanAt,
                 source = source or "scan",
@@ -692,6 +700,9 @@ function ns.ReevaluatePendingItems()
             bucket.quality = meta.itemQuality or bucket.quality
             bucket.itemLevel = meta.itemLevel or bucket.itemLevel
             bucket.maxStack = meta.maxStack or bucket.maxStack
+            if meta.bindType ~= nil then
+                bucket.bindType = meta.bindType
+            end
             local listings = bucket.listings or {}
             for i = 1, #listings do
                 local listing = listings[i]
@@ -702,6 +713,9 @@ function ns.ReevaluatePendingItems()
                 listing.quality = meta.itemQuality or listing.quality
                 listing.itemLevel = meta.itemLevel or listing.itemLevel
                 listing.maxStack = meta.maxStack or listing.maxStack
+                if meta.bindType ~= nil then
+                    listing.bindType = meta.bindType
+                end
                 listing.pendingItem = false
             end
             if type(bucket.cheapestListing) == "table" then
@@ -713,6 +727,9 @@ function ns.ReevaluatePendingItems()
                 listing.quality = meta.itemQuality or listing.quality
                 listing.itemLevel = meta.itemLevel or listing.itemLevel
                 listing.maxStack = meta.maxStack or listing.maxStack
+                if meta.bindType ~= nil then
+                    listing.bindType = meta.bindType
+                end
                 listing.pendingItem = false
             end
             local live = ns.lastAggregates and ns.lastAggregates[itemID]
@@ -724,6 +741,9 @@ function ns.ReevaluatePendingItems()
                 live.quality = meta.itemQuality or live.quality
                 live.itemLevel = meta.itemLevel or live.itemLevel
                 live.maxStack = meta.maxStack or live.maxStack
+                if meta.bindType ~= nil then
+                    live.bindType = meta.bindType
+                end
             end
             scanState.pendingItems[itemID] = nil
         end
@@ -1155,6 +1175,7 @@ function ns.IngestBrowseResult(row, aggregates)
             quality = meta and meta.itemQuality or 0,
             itemLevel = itemLevel or 0,
             maxStack = meta and meta.maxStack or nil,
+            bindType = meta and meta.bindType or nil,
             hasRandomSuffix = false,
             source = "browse",
         }
@@ -1186,6 +1207,9 @@ function ns.IngestBrowseResult(row, aggregates)
             bucket.itemLevel = itemLevel
         end
         bucket.maxStack = meta.maxStack or bucket.maxStack
+        if meta.bindType ~= nil then
+            bucket.bindType = meta.bindType
+        end
     elseif (not bucket.itemLevel or bucket.itemLevel <= 0) and itemLevel and itemLevel > 0 then
         bucket.itemLevel = itemLevel
     end
@@ -1205,6 +1229,7 @@ function ns.IngestBrowseResult(row, aggregates)
         subClassID = bucket.subClassID,
         itemLevel = bucket.itemLevel,
         maxStack = bucket.maxStack,
+        bindType = bucket.bindType,
         pendingItem = pending and true or false,
     }
     if not bucket.cheapestListing or minPrice <= (tonumber(bucket.cheapestListing.unitBuyout) or minPrice) then
