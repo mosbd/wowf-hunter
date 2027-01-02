@@ -2,7 +2,7 @@
 ## Title: GoblinFlip |cffffd10030金捡漏|r
 ## Notes: 独立拍卖行捡漏：硬通货精扫、全服实时扫描、卖店必赚、拆魔期望与低价抄底，默认30金本金风控
 ## Author: 郝漂亮 & 郝无聊 & Copilot
-## Version: 0.4.5
+## Version: 0.4.6
 ## SavedVariables: GoblinFlipDB
 
 Core.lua

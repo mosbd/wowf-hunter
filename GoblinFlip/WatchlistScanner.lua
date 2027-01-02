@@ -13,7 +13,14 @@ local _, ns = ...
 -- 每件间隔 WATCH_PACE_SEC（0.05s），单件超时 WATCH_ITEM_TIMEOUT_SEC（1.5s）后跳过，
 -- 避免 0 挂单或 SendSearchQuery 被限流静默丢弃后卡死队列。真正节奏交给
 -- IsThrottledMessageSystemReady() 与 AUCTION_HOUSE_THROTTLED_SYSTEM_READY。
--- 扫描进行中每件只更新 SetScanStatus；开始、结束、停止与被动询价才 RefreshFlipPanel。
+-- 扫描进行中每件更新 SetScanStatus。结果到达后只评估当前 itemID：
+-- EvaluateSingleItemDeal + UpsertStreamedDeal 写入 ns.lastDeals；changed 为真才
+-- RefreshFlipPanel，让已核实的 [卖店]/[拆魔]/[断层]/[抄底] 立刻上榜。未达标的
+-- 薄货不重绘侧栏。禁止在每跳对全部 lastAggregates 调用 EvaluateScan。
+-- 开始、结束、停止与被动询价仍 RefreshFlipPanel。收尾 FinishWatchlistScan 再跑
+-- 一遍 PublishWatchDeals + PersistMarket 做最终一致性。
+-- 扫描中左键成交行必须先 StopWatchlistScan，保留已核实 lastDeals，再打开拍卖行搜索，
+-- 避免手动 SendSearchQuery 与后台队列撞车。
 -- AUCTION_HOUSE_CLOSED 或点【停止扫描】立即收束。
 -- 商品价层读 GetNumCommoditySearchResults / GetCommoditySearchResultInfo
 -- （unitPrice + quantity）。非商品回退 GetNumItemSearchResults /
@@ -483,6 +490,24 @@ QueryCurrentItem = function(token)
     SendCurrentQuery(token)
 end
 
+local function StreamVerifiedDeal(itemID, bucket)
+    ns.lastDeals = ns.lastDeals or {}
+    local deal = nil
+    if bucket and ns.EvaluateSingleItemDeal then
+        local settings = ns.GetArbitrageSettings and ns.GetArbitrageSettings() or nil
+        deal = ns.EvaluateSingleItemDeal(bucket, ns.evalPriceHistory, settings)
+    end
+    local changed = false
+    if ns.UpsertStreamedDeal then
+        changed = ns.UpsertStreamedDeal(ns.lastDeals, itemID, deal) == true
+    end
+    SetPreciseProgressStatus(false)
+    if changed and ns.RefreshFlipPanel then
+        ns:RefreshFlipPanel()
+    end
+    return changed
+end
+
 function ns.OnWatchlistSearchResult(itemID, itemKey)
     itemID = SafeNumber(itemID)
     if not itemID and type(itemKey) == "table" and not ns.IsSecret(itemKey) then
@@ -494,20 +519,19 @@ function ns.OnWatchlistSearchResult(itemID, itemKey)
     if watchState.running and watchState.waitingResult and watchState.currentItemID == itemID then
         local bucket = ns.ReadSearchAggregate(itemID, itemKey)
         ns.lastAggregates = ns.lastAggregates or {}
+        ns.lastDeals = ns.lastDeals or {}
         if bucket then
             watchState.aggregates[itemID] = bucket
             ns.lastAggregates[itemID] = bucket
+            StreamVerifiedDeal(itemID, bucket)
         elseif IsVerifyMode() then
             -- 0 条一口价：浏览盘口里的纯竞标或已售假 [卖店]/[拆魔] 必须拿掉。
             watchState.aggregates[itemID] = nil
             ns.lastAggregates[itemID] = nil
+            StreamVerifiedDeal(itemID, nil)
+        else
+            SetPreciseProgressStatus(false)
         end
-        if bucket or IsVerifyMode() then
-            if ns.RecomputeDeals then
-                ns.RecomputeDeals()
-            end
-        end
-        SetPreciseProgressStatus(false)
         AdvanceWatchlist(watchState.token)
         return
     end
@@ -564,6 +588,8 @@ function ns.StartWatchlistScan()
         return false
     end
     ns:Print("开始扫硬通货，共 " .. tostring(#queue) .. " 条，无全服快照冷却。")
+    ns.evalPriceHistory = SnapshotHistory()
+    ns.lastDeals = ns.lastDeals or {}
     return BeginPreciseQueue(queue, "watchlist")
 end
 
@@ -586,6 +612,11 @@ function ns.StartCandidateVerifyScan(itemIDs, opts)
     if #queue == 0 then
         return false
     end
+    -- 复核沿用浏览扫描前快照；缺失时才补拍，避免当次低价改写参考中位。
+    if not ns.evalPriceHistory then
+        ns.evalPriceHistory = SnapshotHistory()
+    end
+    ns.lastDeals = ns.lastDeals or {}
     return BeginPreciseQueue(queue, "verify")
 end
 

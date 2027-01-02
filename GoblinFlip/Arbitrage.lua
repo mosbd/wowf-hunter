@@ -47,6 +47,13 @@ local _, ns = ...
 --   最低价层数量去出 [卖店]/[拆魔]。EvaluateVendorSweep / EvaluateDisenchantDeal
 --   对 source=="browse" 一律返回 nil。已核实多层盘口 source 为
 --   "verify" / "watchlist" / "passive" / "replicate"，或单测合成桶 source==nil。
+-- 流式上榜：EvaluateSingleItemDeal 只评估当前这一件，评分规则与 EvaluateScan
+--   共用 EvaluateItemDeals，禁止另写一套门槛。priceHistory 是整表快照，按 itemID 取行。
+--   UpsertStreamedDeal(deals, itemID, deal) 先删掉同 itemID 旧行，deal 非空再追加，
+--   再用 SortDeals 按 VENDOR > DISENCHANT > GAP > SNIPE、利润降序重排。
+--   返回 changed：新增、替换或删除为 true；原先没有且现在也没有为 false。
+--   精扫/复核每跳只做这一件 O(1) 评估 + O(|deals|) 列表更新，禁止对全部
+--   lastAggregates 调用 EvaluateScan。
 -- CollectBrowseVerifyCandidates：全服浏览盘口只有 1 层（minPrice + totalQuantity），
 -- 收尾后挑出最多 MAX_VERIFY_CANDIDATES=80 件候选，交给 SendSearchQuery 精准复核。
 -- 优先级 VENDOR > DISENCHANT > SNIPE，组内按估计利润降序，itemID 去重。
@@ -576,6 +583,57 @@ function ns.EvaluateScan(aggregates, priceHistory, settings)
         end
     end
     return ns.SortDeals(deals)
+end
+
+function ns.EvaluateSingleItemDeal(itemAgg, priceHistory, settings)
+    settings = settings or ns.BuildArbitrageSettings()
+    if type(itemAgg) ~= "table" then
+        return nil
+    end
+    local itemID = itemAgg.itemID
+    local history = nil
+    if type(priceHistory) == "table" and itemID ~= nil then
+        history = priceHistory[itemID] or priceHistory[tostring(itemID)]
+        if type(history) ~= "table" then
+            history = nil
+        end
+    end
+    local itemDeals = ns.EvaluateItemDeals(itemAgg, history, settings, ns.lastAggregates)
+    if type(itemDeals) == "table" then
+        return itemDeals[1]
+    end
+    return nil
+end
+
+function ns.UpsertStreamedDeal(deals, itemID, deal)
+    if type(deals) ~= "table" then
+        return false
+    end
+    itemID = tonumber(itemID)
+    if not itemID then
+        return false
+    end
+    local had = false
+    local i = 1
+    while i <= #deals do
+        local row = deals[i]
+        if type(row) == "table" and tonumber(row.itemID) == itemID then
+            table.remove(deals, i)
+            had = true
+        else
+            i = i + 1
+        end
+    end
+    if deal ~= nil then
+        deals[#deals + 1] = deal
+        ns.SortDeals(deals)
+        return true
+    end
+    if had then
+        ns.SortDeals(deals)
+        return true
+    end
+    return false
 end
 
 local function HistoryRow(priceHistory, itemID)
