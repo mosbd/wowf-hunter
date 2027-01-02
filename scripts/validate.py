@@ -607,7 +607,7 @@ def check_goblin_flip_contract(errors: list[str], root: str | None = None) -> No
         except OSError as exc:
             errors.append(f"[GOBLIN-FLIP] cannot read {rel}: {exc}")
     toc = texts.get("GoblinFlip/GoblinFlip.toc", "")
-    for needle in ("## Interface: 16001", "## Version: 0.4.6", "## SavedVariables: GoblinFlipDB"):
+    for needle in ("## Interface: 16001", "## Version: 0.4.7", "## SavedVariables: GoblinFlipDB"):
         if needle not in toc:
             errors.append(f"[GOBLIN-FLIP] GoblinFlip.toc missing {needle}")
     toc_files = [line.strip() for line in toc.splitlines() if line.strip() and not line.strip().startswith("#")]
