@@ -30,10 +30,18 @@ local _, ns = ...
 -- 浏览盘口只有最低价，tiers = { { price = minPrice, qty = totalQty } }，
 -- source = "browse"。qty 实际是全价层总量，禁止据此出 [卖店]/[拆魔]；
 -- 单层盘口也不会误报 [抄底]/[断层]。LookupItemMetaCached 补 name/quality/vendorSellPrice/classID/
--- subClassID/itemLevel/maxStack；meta.itemLevel 为空时回退 itemKey.itemLevel。
+-- subClassID/itemLevel/maxStack/bindType；meta.itemLevel 为空时回退 itemKey.itemLevel。
+-- /reload 后 C_Item.GetItemInfo 缓存是冷的。真实结果写入 GoblinFlipDB.itemMeta[itemID]
+-- = { n, q, l, s, v, c, sc, b }。GetItemInfo 为 nil 时仍 RequestLoadItemDataByID，
+-- 并立刻回退 itemMeta（pending=false）或 lastSnapshot 中非 "物品XXXX" 的旧记录
+-- （pending=true）。禁止在 pending 时用占位名 / 0 / nil 覆盖已保存的真实元数据。
+-- 全新物品若 GetItemInfo 仍空，IngestBrowseResult 再读 GetItemKeyInfo 的 itemName/quality，
+-- 避免 quality=0 被当成灰色垃圾。
 -- 收尾仍按 FINALIZE_CHUNK_SIZE 分帧，避免 5000+ 物品卡顿。
 -- CompleteScan 在 source=="browse" 且精确询价接口可用、拍卖行仍打开时，
 -- 调用 CollectBrowseVerifyCandidates 挑出最多 80 件候选，立即 StartCandidateVerifyScan。
+-- 若收尾时仍有 pending 物品，ReevaluatePendingItems 解析后再补跑一次精准复核；
+-- verifiedCandidates 去重，browseVerifyRetryPasses 上限 2，禁止循环重入。
 -- 复核用真实一口价层覆盖浏览桶，并把 source 写成 "verify"；0 条一口价则删除该物品。
 -- 超时未复核的浏览桶继续保留，但 EvaluateScan 不会从中发出 [卖店]/[拆魔]。
 -- 拍卖行已关、接口缺失或候选为空时，仍按原路径立即提示扫描完成，禁止空等。
@@ -122,6 +130,9 @@ local scanState = {
     browseIngestedCount = 0,
     browseKindCount = 0,
     itemInfoDebouncePending = false,
+    verifiedCandidates = {},
+    browseVerifyRetryPasses = 0,
+    hadPendingAtComplete = false,
 }
 
 ns.scanState = scanState
@@ -266,38 +277,185 @@ function ns.FormatCooldown(seconds)
     return string.format("%d:%02d", mins, secs)
 end
 
+local function ItemMetaDB()
+    local db = ns.db or _G.GoblinFlipDB
+    if type(db) ~= "table" then
+        return nil
+    end
+    return db
+end
+
+local function PlaceholderItemName(itemID)
+    return "物品" .. tostring(itemID)
+end
+
+local function IsPlaceholderItemName(name, itemID)
+    if name == nil or ns.IsSecret(name) or type(name) ~= "string" or name == "" then
+        return true
+    end
+    return name == PlaceholderItemName(itemID)
+end
+
+local function RequestLoadItemData(itemID)
+    if _G.C_Item and _G.C_Item.RequestLoadItemDataByID then
+        pcall(_G.C_Item.RequestLoadItemDataByID, itemID)
+    end
+end
+
+local function LiveMetaFromCompact(row)
+    if type(row) ~= "table" or ns.IsSecret(row) then
+        return nil
+    end
+    local name = row.n or row.itemName or row.name
+    if name == nil or ns.IsSecret(name) or type(name) ~= "string" or name == "" then
+        return nil
+    end
+    return {
+        itemName = name,
+        itemQuality = SafeNumber(row.q or row.itemQuality or row.quality) or 0,
+        itemLevel = SafeNumber(row.l or row.itemLevel) or 0,
+        maxStack = SafeNumber(row.s or row.maxStack),
+        vendorSellPrice = SafeNumber(row.v or row.vendorSellPrice) or 0,
+        classID = SafeNumber(row.c or row.classID),
+        subClassID = SafeNumber(row.sc or row.subClassID),
+        bindType = SafeNumber(row.b or row.bindType),
+    }
+end
+
+function ns.PersistItemMeta(itemID, meta)
+    itemID = SafeNumber(itemID)
+    if not itemID or itemID <= 0 or type(meta) ~= "table" then
+        return
+    end
+    if IsPlaceholderItemName(meta.itemName, itemID) then
+        return
+    end
+    local db = ItemMetaDB()
+    if not db then
+        return
+    end
+    db.itemMeta = db.itemMeta or {}
+    local prev = db.itemMeta[itemID] or db.itemMeta[tostring(itemID)]
+    local row = {
+        n = meta.itemName,
+        q = meta.itemQuality,
+        l = meta.itemLevel,
+        s = meta.maxStack,
+        v = meta.vendorSellPrice,
+        c = meta.classID,
+        sc = meta.subClassID,
+        b = meta.bindType,
+    }
+    if type(prev) == "table" then
+        if row.s == nil then
+            row.s = prev.s
+        end
+        if row.c == nil then
+            row.c = prev.c
+        end
+        if row.sc == nil then
+            row.sc = prev.sc
+        end
+        if row.b == nil then
+            row.b = prev.b
+        end
+        if row.l == nil then
+            row.l = prev.l
+        end
+    end
+    db.itemMeta[itemID] = row
+end
+
+local function LookupStoredItemMeta(itemID)
+    local db = ItemMetaDB()
+    if not db then
+        return nil, false
+    end
+    if type(db.itemMeta) == "table" then
+        local row = db.itemMeta[itemID] or db.itemMeta[tostring(itemID)]
+        local meta = LiveMetaFromCompact(row)
+        if meta and not IsPlaceholderItemName(meta.itemName, itemID) then
+            return meta, false
+        end
+    end
+    if type(db.lastSnapshot) == "table" then
+        local snap = db.lastSnapshot[itemID] or db.lastSnapshot[tostring(itemID)]
+        if type(snap) == "table" and not ns.IsSecret(snap) and not IsPlaceholderItemName(snap.name, itemID) then
+            if snap.vendorSellPrice ~= nil or snap.quality ~= nil then
+                return {
+                    itemName = snap.name,
+                    itemQuality = SafeNumber(snap.quality) or 0,
+                    itemLevel = SafeNumber(snap.itemLevel) or 0,
+                    maxStack = SafeNumber(snap.maxStack),
+                    vendorSellPrice = SafeNumber(snap.vendorSellPrice) or 0,
+                    classID = SafeNumber(snap.classID),
+                    subClassID = SafeNumber(snap.subClassID),
+                    bindType = SafeNumber(snap.bindType),
+                }, true
+            end
+        end
+    end
+    return nil, false
+end
+
+function ns.LookupBrowseItemKeyInfo(itemKey)
+    if itemKey == nil or ns.IsSecret(itemKey) or type(itemKey) ~= "table" then
+        return nil
+    end
+    local api = _G.C_AuctionHouse
+    if not api or not api.GetItemKeyInfo then
+        return nil
+    end
+    local ok, info = pcall(api.GetItemKeyInfo, itemKey)
+    if not ok or info == nil or ns.IsSecret(info) or type(info) ~= "table" then
+        return nil
+    end
+    local itemName = SafeString(info.itemName)
+    local quality = SafeNumber(info.quality)
+    if (not itemName or itemName == "") and quality == nil then
+        return nil
+    end
+    return {
+        itemName = itemName,
+        itemQuality = quality,
+    }
+end
+
 function ns.LookupItemMeta(itemID)
     itemID = SafeNumber(itemID)
     if not itemID or itemID <= 0 then
         return nil, false
     end
     local getter = (_G.C_Item and _G.C_Item.GetItemInfo) or _G.GetItemInfo
-    if not getter then
-        return nil, false
-    end
-    local ok, itemName, _, itemQuality, itemLevel, _, _, _, itemStackCount, _, _, sellPrice, classID, subClassID, bindType = pcall(getter, itemID)
-    if not ok then
-        return nil, false
-    end
-    if ns.IsSecret(itemName) or ns.IsSecret(itemQuality) or ns.IsSecret(itemLevel) or ns.IsSecret(itemStackCount) or ns.IsSecret(sellPrice) or ns.IsSecret(classID) or ns.IsSecret(subClassID) or ns.IsSecret(bindType) then
-        return nil, false
-    end
-    if not itemName then
-        if _G.C_Item and _G.C_Item.RequestLoadItemDataByID then
-            pcall(_G.C_Item.RequestLoadItemDataByID, itemID)
+    local itemName, itemQuality, itemLevel, itemStackCount, sellPrice, classID, subClassID, bindType
+    local liveOK = false
+    if getter then
+        local ok
+        ok, itemName, _, itemQuality, itemLevel, _, _, _, itemStackCount, _, _, sellPrice, classID, subClassID, bindType = pcall(getter, itemID)
+        if ok and not (ns.IsSecret(itemName) or ns.IsSecret(itemQuality) or ns.IsSecret(itemLevel) or ns.IsSecret(itemStackCount) or ns.IsSecret(sellPrice) or ns.IsSecret(classID) or ns.IsSecret(subClassID) or ns.IsSecret(bindType)) then
+            liveOK = true
         end
-        return nil, true
     end
-    return {
-        itemName = itemName,
-        itemQuality = SafeNumber(itemQuality) or 0,
-        itemLevel = SafeNumber(itemLevel) or 0,
-        maxStack = SafeNumber(itemStackCount),
-        vendorSellPrice = SafeNumber(sellPrice) or 0,
-        classID = SafeNumber(classID),
-        subClassID = SafeNumber(subClassID),
-        bindType = SafeNumber(bindType),
-    }, false
+    if liveOK and itemName then
+        local meta = {
+            itemName = itemName,
+            itemQuality = SafeNumber(itemQuality) or 0,
+            itemLevel = SafeNumber(itemLevel) or 0,
+            maxStack = SafeNumber(itemStackCount),
+            vendorSellPrice = SafeNumber(sellPrice) or 0,
+            classID = SafeNumber(classID),
+            subClassID = SafeNumber(subClassID),
+            bindType = SafeNumber(bindType),
+        }
+        ns.PersistItemMeta(itemID, meta)
+        return meta, false
+    end
+    RequestLoadItemData(itemID)
+    local stored, pending = LookupStoredItemMeta(itemID)
+    if stored then
+        return stored, pending
+    end
+    return nil, true
 end
 
 function ns.ResetItemMetaCache()
@@ -427,6 +585,9 @@ function ns.BeginAggregation()
     scanState.finalizeNow = 0
     scanState.browseIngestedCount = 0
     scanState.browseKindCount = 0
+    scanState.verifiedCandidates = {}
+    scanState.browseVerifyRetryPasses = 0
+    scanState.hadPendingAtComplete = false
     return scanState.aggregates
 end
 
@@ -494,6 +655,7 @@ function ns.IngestListing(listing, aggregates)
             itemLevel = listing.itemLevel or 0,
             maxStack = listing.maxStack,
             bindType = listing.bindType,
+            pendingItem = false,
             hasRandomSuffix = false,
         }
         aggregates[itemID] = bucket
@@ -527,6 +689,7 @@ function ns.IngestListing(listing, aggregates)
         bucket.bindType = listing.bindType
     end
     if listing.pendingItem then
+        bucket.pendingItem = true
         scanState.pendingItems[itemID] = true
     end
 end
@@ -606,6 +769,11 @@ function ns.MergeLastSnapshot(db, aggregates, scanAt, source)
     scanAt = scanAt or ((time and time()) or 0)
     for itemID, bucket in pairs(aggregates or {}) do
         if type(bucket) == "table" then
+            local pending = bucket.pendingItem == true
+            if not pending and type(bucket.cheapestListing) == "table" then
+                pending = bucket.cheapestListing.pendingItem == true
+            end
+            local prev = db.lastSnapshot[itemID] or db.lastSnapshot[tostring(itemID)]
             local snap = {
                 itemID = bucket.itemID or itemID,
                 name = bucket.name,
@@ -616,6 +784,7 @@ function ns.MergeLastSnapshot(db, aggregates, scanAt, source)
                 vendorSellPrice = bucket.vendorSellPrice,
                 quality = bucket.quality,
                 classID = bucket.classID,
+                subClassID = bucket.subClassID,
                 itemLevel = bucket.itemLevel,
                 maxStack = bucket.maxStack,
                 bindType = bucket.bindType,
@@ -623,6 +792,32 @@ function ns.MergeLastSnapshot(db, aggregates, scanAt, source)
                 scannedAt = scanAt,
                 source = source or "scan",
             }
+            if pending and type(prev) == "table" then
+                if IsPlaceholderItemName(snap.name, itemID) and not IsPlaceholderItemName(prev.name, itemID) then
+                    snap.name = prev.name
+                end
+                if (snap.vendorSellPrice == nil or snap.vendorSellPrice == 0) and tonumber(prev.vendorSellPrice) and tonumber(prev.vendorSellPrice) > 0 then
+                    snap.vendorSellPrice = prev.vendorSellPrice
+                end
+                if (snap.quality == nil or snap.quality == 0) and tonumber(prev.quality) and tonumber(prev.quality) > 0 then
+                    snap.quality = prev.quality
+                end
+                if snap.classID == nil and prev.classID ~= nil then
+                    snap.classID = prev.classID
+                end
+                if snap.subClassID == nil and prev.subClassID ~= nil then
+                    snap.subClassID = prev.subClassID
+                end
+                if snap.maxStack == nil and prev.maxStack ~= nil then
+                    snap.maxStack = prev.maxStack
+                end
+                if snap.bindType == nil and prev.bindType ~= nil then
+                    snap.bindType = prev.bindType
+                end
+                if (snap.itemLevel == nil or snap.itemLevel == 0) and tonumber(prev.itemLevel) and tonumber(prev.itemLevel) > 0 then
+                    snap.itemLevel = prev.itemLevel
+                end
+            end
             db.lastSnapshot[itemID] = snap
             db.history[itemID] = {
                 minUnit = snap.minUnit,
@@ -691,9 +886,10 @@ function ns.ReevaluatePendingItems()
         end
         local meta, pending = ns.LookupItemMeta(itemID)
         local bucket = aggregates[itemID]
-        if pending or not meta then
+        if (pending or not meta) and not (meta and bucket) then
             stillPending = true
-        elseif bucket then
+        end
+        if meta and bucket then
             bucket.name = meta.itemName or bucket.name
             bucket.classID = meta.classID or bucket.classID
             bucket.subClassID = meta.subClassID or bucket.subClassID
@@ -717,7 +913,7 @@ function ns.ReevaluatePendingItems()
                 if meta.bindType ~= nil then
                     listing.bindType = meta.bindType
                 end
-                listing.pendingItem = false
+                listing.pendingItem = pending and true or false
             end
             if type(bucket.cheapestListing) == "table" then
                 local listing = bucket.cheapestListing
@@ -731,7 +927,7 @@ function ns.ReevaluatePendingItems()
                 if meta.bindType ~= nil then
                     listing.bindType = meta.bindType
                 end
-                listing.pendingItem = false
+                listing.pendingItem = pending and true or false
             end
             local live = ns.lastAggregates and ns.lastAggregates[itemID]
             if type(live) == "table" and live ~= bucket then
@@ -746,8 +942,16 @@ function ns.ReevaluatePendingItems()
                     live.bindType = meta.bindType
                 end
             end
-            scanState.pendingItems[itemID] = nil
+            if pending then
+                stillPending = true
+            else
+                bucket.pendingItem = false
+                scanState.pendingItems[itemID] = nil
+            end
         end
+    end
+    if ns.db then
+        ns.MergeLastSnapshot(ns.db, aggregates, scanState.finalizeNow or ((time and time()) or 0), scanState.source or "scan")
     end
     return not stillPending
 end
@@ -845,11 +1049,55 @@ local function MaybeStartBrowseVerify()
     if type(candidates) ~= "table" or #candidates <= 0 then
         return false
     end
-    ns:Print("全服扫描完成，开始精准复核 " .. tostring(#candidates) .. " 件候选...")
-    if ns.SetScanStatus then
-        ns:SetScanStatus("精准复核中 1/" .. tostring(#candidates) .. "...")
+    scanState.verifiedCandidates = scanState.verifiedCandidates or {}
+    local fresh = {}
+    for i = 1, #candidates do
+        local itemID = tonumber(candidates[i])
+        if itemID and not scanState.verifiedCandidates[itemID] then
+            fresh[#fresh + 1] = itemID
+        end
     end
-    return ns.StartCandidateVerifyScan(candidates) and true or false
+    if #fresh <= 0 then
+        return false
+    end
+    ns:Print("全服扫描完成，开始精准复核 " .. tostring(#fresh) .. " 件候选...")
+    if ns.SetScanStatus then
+        ns:SetScanStatus("精准复核中 1/" .. tostring(#fresh) .. "...")
+    end
+    local started = ns.StartCandidateVerifyScan(fresh) and true or false
+    if started then
+        for i = 1, #fresh do
+            scanState.verifiedCandidates[fresh[i]] = true
+        end
+    end
+    return started
+end
+
+local function MaybeRetryBrowseVerifyAfterReeval()
+    if scanState.source ~= "browse" then
+        return false
+    end
+    if PreciseScanRunning() then
+        return false
+    end
+    if not scanState.hadPendingAtComplete then
+        return false
+    end
+    local passes = tonumber(scanState.browseVerifyRetryPasses) or 0
+    if passes >= 2 then
+        return false
+    end
+    scanState.browseVerifyRetryPasses = passes + 1
+    return MaybeStartBrowseVerify()
+end
+
+local function AfterPendingItemsResolved()
+    ns.ReevaluatePendingItems()
+    if not PreciseScanRunning() then
+        PublishDeals()
+    end
+    scanState.reeval = false
+    MaybeRetryBrowseVerifyAfterReeval()
 end
 
 local function CompleteScan()
@@ -860,27 +1108,20 @@ local function CompleteScan()
     if ns.db then
         ns.db.lastScanAt = scanState.finalizeNow or ((time and time()) or 0)
     end
-    if next(scanState.pendingItems) ~= nil then
+    scanState.hadPendingAtComplete = next(scanState.pendingItems) ~= nil
+    if scanState.hadPendingAtComplete then
         scanState.reeval = true
         if _G.C_Timer and _G.C_Timer.After then
             _G.C_Timer.After(0.6, function()
                 if scanState.reeval then
-                    ns.ReevaluatePendingItems()
-                    if not PreciseScanRunning() then
-                        PublishDeals()
-                    end
-                    scanState.reeval = false
+                    AfterPendingItemsResolved()
                 end
             end)
         else
-            ns.ReevaluatePendingItems()
-            if not PreciseScanRunning() then
-                PublishDeals()
-            end
-            scanState.reeval = false
+            AfterPendingItemsResolved()
         end
     end
-    if MaybeStartBrowseVerify() then
+    if PreciseScanRunning() or MaybeStartBrowseVerify() then
         return
     end
     local dealCount = ns.lastDeals and #ns.lastDeals or 0
@@ -1151,6 +1392,10 @@ function ns.IngestBrowseResult(row, aggregates)
     minPrice = math.floor(minPrice)
     totalQty = math.floor(totalQty)
     local meta, pending = ns.LookupItemMetaCached(itemID)
+    local keyInfo = nil
+    if not meta then
+        keyInfo = ns.LookupBrowseItemKeyInfo(itemKey)
+    end
     local itemLevel = meta and meta.itemLevel or nil
     if itemLevel == nil or itemLevel <= 0 then
         itemLevel = keyItemLevel
@@ -1159,7 +1404,7 @@ function ns.IngestBrowseResult(row, aggregates)
     if not bucket then
         bucket = {
             itemID = itemID,
-            name = (meta and meta.itemName) or ("物品" .. tostring(itemID)),
+            name = (meta and meta.itemName) or (keyInfo and keyInfo.itemName) or ("物品" .. tostring(itemID)),
             listingCount = 0,
             totalQty = 0,
             minUnit = nil,
@@ -1173,10 +1418,11 @@ function ns.IngestBrowseResult(row, aggregates)
             classID = meta and meta.classID or nil,
             subClassID = meta and meta.subClassID or nil,
             vendorSellPrice = meta and meta.vendorSellPrice or 0,
-            quality = meta and meta.itemQuality or 0,
+            quality = (meta and meta.itemQuality) or (keyInfo and keyInfo.itemQuality) or 0,
             itemLevel = itemLevel or 0,
             maxStack = meta and meta.maxStack or nil,
             bindType = meta and meta.bindType or nil,
+            pendingItem = false,
             hasRandomSuffix = false,
             source = "browse",
         }
@@ -1211,10 +1457,21 @@ function ns.IngestBrowseResult(row, aggregates)
         if meta.bindType ~= nil then
             bucket.bindType = meta.bindType
         end
-    elseif (not bucket.itemLevel or bucket.itemLevel <= 0) and itemLevel and itemLevel > 0 then
-        bucket.itemLevel = itemLevel
+    else
+        if keyInfo then
+            if keyInfo.itemName and keyInfo.itemName ~= "" then
+                bucket.name = keyInfo.itemName
+            end
+            if keyInfo.itemQuality ~= nil then
+                bucket.quality = keyInfo.itemQuality
+            end
+        end
+        if (not bucket.itemLevel or bucket.itemLevel <= 0) and itemLevel and itemLevel > 0 then
+            bucket.itemLevel = itemLevel
+        end
     end
     if pending then
+        bucket.pendingItem = true
         scanState.pendingItems[itemID] = true
     end
     local listing = {
@@ -1497,17 +1754,12 @@ function ns.ScheduleItemInfoReeval()
                 return
             end
             if scanState.reeval or next(scanState.pendingItems) ~= nil then
-                ns.ReevaluatePendingItems()
-                PublishDeals()
-                scanState.reeval = false
+                AfterPendingItemsResolved()
             end
         end)
         return
     end
-    ns.ReevaluatePendingItems()
-    if not scanState.processing then
-        PublishDeals()
-    end
+    AfterPendingItemsResolved()
 end
 
 local function StartBrowseScan()
@@ -1522,6 +1774,9 @@ local function StartBrowseScan()
     scanState.browseToken = (scanState.browseToken or 0) + 1
     scanState.browseIngestedCount = 0
     scanState.browseKindCount = 0
+    scanState.verifiedCandidates = {}
+    scanState.browseVerifyRetryPasses = 0
+    scanState.hadPendingAtComplete = false
     ns.BeginAggregation()
     scanState.source = "browse"
     if ns.SetScanStatus then
@@ -1609,8 +1864,7 @@ function ns.OnReplicateItemListUpdate()
         return
     end
     if scanState.reeval then
-        ns.ReevaluatePendingItems()
-        PublishDeals()
+        AfterPendingItemsResolved()
     end
 end
 
