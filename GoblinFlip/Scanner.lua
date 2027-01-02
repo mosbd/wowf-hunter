@@ -32,6 +32,10 @@ local _, ns = ...
 -- [抄底]/[断层]。LookupItemMetaCached 补 name/quality/vendorSellPrice/classID/
 -- subClassID/itemLevel/maxStack；meta.itemLevel 为空时回退 itemKey.itemLevel。
 -- 收尾仍按 FINALIZE_CHUNK_SIZE 分帧，避免 5000+ 物品卡顿。
+-- CompleteScan 在 source=="browse" 且精确询价接口可用、拍卖行仍打开时，
+-- 调用 CollectBrowseVerifyCandidates 挑出最多 40 件候选，立即 StartCandidateVerifyScan。
+-- 复核用真实一口价层覆盖浏览桶；0 条一口价则删除该物品，避免纯竞标假 [卖店]。
+-- 拍卖行已关、接口缺失或候选为空时，仍按原路径立即提示扫描完成，禁止空等。
 --
 -- 仅当 SendBrowseQuery 不可用时，回退 C_AuctionHouse.ReplicateItems。
 -- QueryAuctionItems 不存在。GetReplicateItemInfo(i) 返回顺序：
@@ -711,6 +715,16 @@ function ns.ReevaluatePendingItems()
                 listing.maxStack = meta.maxStack or listing.maxStack
                 listing.pendingItem = false
             end
+            local live = ns.lastAggregates and ns.lastAggregates[itemID]
+            if type(live) == "table" and live ~= bucket then
+                live.name = meta.itemName or live.name
+                live.classID = meta.classID or live.classID
+                live.subClassID = meta.subClassID or live.subClassID
+                live.vendorSellPrice = meta.vendorSellPrice or live.vendorSellPrice
+                live.quality = meta.itemQuality or live.quality
+                live.itemLevel = meta.itemLevel or live.itemLevel
+                live.maxStack = meta.maxStack or live.maxStack
+            end
             scanState.pendingItems[itemID] = nil
         end
     end
@@ -749,8 +763,15 @@ function ns.RecomputeDeals()
     return ns.lastDeals
 end
 
+local function PreciseScanRunning()
+    return ns.IsWatchlistScanRunning and ns.IsWatchlistScanRunning()
+end
+
 local function PublishDeals()
-    ns.lastAggregates = scanState.aggregates
+    -- 精准复核进行中时 lastAggregates 已被真实盘口改写，禁止用浏览桶整表覆盖。
+    if not PreciseScanRunning() then
+        ns.lastAggregates = scanState.aggregates
+    end
     ns.RecomputeDeals()
     if ns.RefreshFlipPanel then
         ns:RefreshFlipPanel()
@@ -779,6 +800,37 @@ local function PersistScanSlice(ids, startIndex, lastIndex, scanAt)
     ns.MergeLastSnapshot(ns.db, slice, scanAt, scanState.source or "replicate")
 end
 
+local function MaybeStartBrowseVerify()
+    if scanState.source ~= "browse" then
+        return false
+    end
+    if not (ns.HasPreciseSearchAPI and ns.HasPreciseSearchAPI()) then
+        return false
+    end
+    if not (ns.IsAuctionHouseShown and ns.IsAuctionHouseShown()) then
+        return false
+    end
+    if not ns.CollectBrowseVerifyCandidates or not ns.StartCandidateVerifyScan then
+        return false
+    end
+    local settings = nil
+    if ns.GetArbitrageSettings then
+        settings = ns.GetArbitrageSettings()
+    elseif ns.BuildArbitrageSettings then
+        settings = ns.BuildArbitrageSettings(ns.db)
+    end
+    local history = ns.evalPriceHistory or (ns.db and ns.db.priceHistory)
+    local candidates = ns.CollectBrowseVerifyCandidates(scanState.aggregates, history, settings)
+    if type(candidates) ~= "table" or #candidates <= 0 then
+        return false
+    end
+    ns:Print("全服扫描完成，开始精准复核 " .. tostring(#candidates) .. " 件候选...")
+    if ns.SetScanStatus then
+        ns:SetScanStatus("精准复核中 1/" .. tostring(#candidates) .. "...")
+    end
+    return ns.StartCandidateVerifyScan(candidates) and true or false
+end
+
 local function CompleteScan()
     scanState.processing = false
     scanState.waiting = false
@@ -793,15 +845,22 @@ local function CompleteScan()
             _G.C_Timer.After(0.6, function()
                 if scanState.reeval then
                     ns.ReevaluatePendingItems()
-                    PublishDeals()
+                    if not PreciseScanRunning() then
+                        PublishDeals()
+                    end
                     scanState.reeval = false
                 end
             end)
         else
             ns.ReevaluatePendingItems()
-            PublishDeals()
+            if not PreciseScanRunning() then
+                PublishDeals()
+            end
             scanState.reeval = false
         end
+    end
+    if MaybeStartBrowseVerify() then
+        return
     end
     local dealCount = ns.lastDeals and #ns.lastDeals or 0
     ns:Print("扫描完成，发现 " .. tostring(dealCount) .. " 条可捡漏挂单。")
@@ -1395,7 +1454,7 @@ function ns.OnBrowseResultsPoll()
 end
 
 function ns.ScheduleItemInfoReeval()
-    if scanState.waiting or scanState.processing or scanState.finalizing then
+    if scanState.waiting or scanState.processing or scanState.finalizing or PreciseScanRunning() then
         return
     end
     if not (scanState.reeval or next(scanState.pendingItems) ~= nil) then
@@ -1408,7 +1467,7 @@ function ns.ScheduleItemInfoReeval()
         scanState.itemInfoDebouncePending = true
         _G.C_Timer.After(ITEM_INFO_DEBOUNCE_SEC, function()
             scanState.itemInfoDebouncePending = false
-            if scanState.waiting or scanState.processing or scanState.finalizing then
+            if scanState.waiting or scanState.processing or scanState.finalizing or PreciseScanRunning() then
                 return
             end
             if scanState.reeval or next(scanState.pendingItems) ~= nil then
@@ -1464,7 +1523,11 @@ function ns.StartFullScan()
         return false
     end
     if ns.IsWatchlistScanRunning and ns.IsWatchlistScanRunning() then
-        ns:Print("正在扫硬通货，请先停止或等它完成。")
+        if ns.watchState and ns.watchState.mode == "verify" then
+            ns:Print("正在精准复核，请先停止或等它完成。")
+        else
+            ns:Print("正在扫硬通货，请先停止或等它完成。")
+        end
         return false
     end
     if not ns.IsAuctionHouseShown() then
@@ -1566,7 +1629,7 @@ function ns:InitScanner()
                 ns:HideFlipPanel()
             end
         elseif event == "GET_ITEM_INFO_RECEIVED" then
-            if scanState.waiting or scanState.processing or scanState.finalizing then
+            if scanState.waiting or scanState.processing or scanState.finalizing or PreciseScanRunning() then
                 return
             end
             ns.ScheduleItemInfoReeval()

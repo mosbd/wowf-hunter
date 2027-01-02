@@ -40,6 +40,17 @@ local _, ns = ...
 --   2) DISENCHANT 按 netProfit 降序
 --   3) GAP 按 netProfit 降序
 --   4) SNIPE 按 netProfit 降序
+--
+-- CollectBrowseVerifyCandidates：全服浏览盘口只有 1 层（minPrice + totalQuantity），
+-- 收尾后挑出最多 MAX_VERIFY_CANDIDATES=40 件候选，交给 SendSearchQuery 精准复核。
+-- 优先级 VENDOR > DISENCHANT > SNIPE，组内按估计利润降序，itemID 去重。
+-- VENDOR：卖店价与最低单价差至少 1 银，且按可负担数量估计总利润 >= minProfit；
+--   非堆叠还要求单件利润 >= minUnitProfit。浏览桶已通过 EvaluateVendorSweep 的也收录。
+-- DISENCHANT：浏览桶已通过 EvaluateDisenchantDeal。
+-- SNIPE：可转卖（非灰色垃圾、无随机后缀、非绿装护甲/武器），priceHistory 至少 3 个样本，
+--   refUnit = ComputeConservativeRefUnit(samples) > 0，
+--   minUnit <= floor(refUnit * snipeRefRatio)，且 (refUnit - minUnit) >= minUnitProfit
+--   或可堆叠估计总利润 >= minProfit。
 -- ============================================================================
 
 local function Num(value, fallback)
@@ -96,6 +107,12 @@ function ns.BuildArbitrageSettings(db)
         snipeRefRatio = 0.65,
     }
 end
+
+function ns.GetArbitrageSettings()
+    return ns.BuildArbitrageSettings(ns.db)
+end
+
+ns.MAX_VERIFY_CANDIDATES = 40
 
 function ns.PassesDealProfitGates(deal, itemAgg, settings)
     settings = settings or ns.BuildArbitrageSettings()
@@ -507,4 +524,182 @@ function ns.EvaluateScan(aggregates, priceHistory, settings)
         end
     end
     return ns.SortDeals(deals)
+end
+
+local function HistoryRow(priceHistory, itemID)
+    if type(priceHistory) ~= "table" then
+        return nil
+    end
+    local row = priceHistory[itemID] or priceHistory[tostring(itemID)]
+    if type(row) == "table" then
+        return row
+    end
+    return nil
+end
+
+local function BucketMinUnit(itemAgg)
+    local minUnit = math.floor(Num(itemAgg and (itemAgg.minUnit or itemAgg.minUnitBuyout), 0))
+    if minUnit <= 0 and itemAgg and itemAgg.tiers and itemAgg.tiers[1] then
+        minUnit = math.floor(Num(itemAgg.tiers[1].price, 0))
+    end
+    return minUnit
+end
+
+local function AffordableQty(minUnit, totalQty, settings)
+    totalQty = math.max(0, math.floor(Num(totalQty, 0)))
+    minUnit = math.floor(Num(minUnit, 0))
+    if minUnit <= 0 or totalQty <= 0 then
+        return 0
+    end
+    local maxBuy = math.floor(Num(settings.maxSingleBuy, Num(settings.maxSingleCopper, 0)))
+    local maxAffordable = math.floor(maxBuy / minUnit)
+    if maxAffordable < 0 then
+        maxAffordable = 0
+    end
+    return math.min(totalQty, maxAffordable)
+end
+
+local function RememberCandidate(best, itemID, group, profit)
+    itemID = math.floor(Num(itemID, 0))
+    if itemID <= 0 then
+        return
+    end
+    profit = math.floor(Num(profit, 0))
+    local prev = best[itemID]
+    if not prev or group < prev.group or (group == prev.group and profit > prev.profit) then
+        best[itemID] = {
+            itemID = itemID,
+            group = group,
+            profit = profit,
+        }
+    end
+end
+
+local function VendorCandidateProfit(itemAgg, settings)
+    local vendor = math.floor(Num(itemAgg.vendorSellPrice, 0))
+    local minUnit = BucketMinUnit(itemAgg)
+    if vendor <= 0 or minUnit <= 0 then
+        return nil
+    end
+    local unitProfit = vendor - minUnit
+    if unitProfit < 100 then
+        return nil
+    end
+    local qty = AffordableQty(minUnit, itemAgg.totalQty, settings)
+    if qty <= 0 then
+        return nil
+    end
+    local totalProfit = unitProfit * qty
+    local minProfit = math.floor(Num(settings.minProfit, Num(settings.minProfitCopper, 5000)))
+    if ns.IsNonStackable(itemAgg) then
+        local minUnitProfit = math.floor(Num(settings.minUnitProfit, 2000))
+        if unitProfit < minUnitProfit or totalProfit < minProfit then
+            return nil
+        end
+    elseif totalProfit < minProfit then
+        return nil
+    end
+    return totalProfit
+end
+
+local function SnipeCandidateProfit(itemAgg, history, settings)
+    if type(itemAgg) ~= "table" then
+        return nil
+    end
+    if itemAgg.hasRandomSuffix then
+        return nil
+    end
+    if ns.IsGreenGearResaleBlocked(itemAgg) then
+        return nil
+    end
+    local quality = math.floor(Num(itemAgg.quality, 0))
+    if quality < 1 then
+        return nil
+    end
+    local samples = history and history.samples
+    if type(samples) ~= "table" or #samples < 3 then
+        return nil
+    end
+    local refUnit = 0
+    if ns.ComputeConservativeRefUnit then
+        refUnit = math.floor(Num(ns.ComputeConservativeRefUnit(samples), 0))
+    end
+    if refUnit <= 0 then
+        return nil
+    end
+    local minUnit = BucketMinUnit(itemAgg)
+    if minUnit <= 0 then
+        return nil
+    end
+    local ratio = Num(settings.snipeRefRatio, 0.65)
+    if minUnit > math.floor(refUnit * ratio) then
+        return nil
+    end
+    local unitProfit = refUnit - minUnit
+    local minUnitProfit = math.floor(Num(settings.minUnitProfit, 2000))
+    local minProfit = math.floor(Num(settings.minProfit, Num(settings.minProfitCopper, 5000)))
+    local qty = AffordableQty(minUnit, itemAgg.totalQty, settings)
+    if qty <= 0 then
+        qty = 1
+    end
+    local totalProfit = unitProfit * qty
+    if unitProfit >= minUnitProfit then
+        return totalProfit
+    end
+    if not ns.IsNonStackable(itemAgg) and totalProfit >= minProfit then
+        return totalProfit
+    end
+    return nil
+end
+
+function ns.CollectBrowseVerifyCandidates(aggregates, priceHistory, settings)
+    settings = settings or ns.GetArbitrageSettings()
+    priceHistory = priceHistory or {}
+    local best = {}
+    if type(aggregates) ~= "table" then
+        return {}
+    end
+    for itemID, itemAgg in pairs(aggregates) do
+        if type(itemAgg) == "table" then
+            itemAgg.itemID = itemAgg.itemID or itemID
+            local history = HistoryRow(priceHistory, itemAgg.itemID)
+            local vendorProfit = VendorCandidateProfit(itemAgg, settings)
+            local vendorDeal = ns.EvaluateVendorSweep(itemAgg, settings)
+            if vendorDeal and ns.PassesDealProfitGates(vendorDeal, itemAgg, settings) then
+                vendorProfit = math.max(vendorProfit or 0, math.floor(Num(vendorDeal.netProfit, 0)))
+            end
+            if vendorProfit then
+                RememberCandidate(best, itemAgg.itemID, 1, vendorProfit)
+            end
+            if ns.EvaluateDisenchantDeal then
+                local deDeal = ns.EvaluateDisenchantDeal(itemAgg, settings, aggregates)
+                if deDeal and ns.PassesDealProfitGates(deDeal, itemAgg, settings) then
+                    RememberCandidate(best, itemAgg.itemID, 2, deDeal.netProfit)
+                end
+            end
+            local snipeProfit = SnipeCandidateProfit(itemAgg, history, settings)
+            if snipeProfit then
+                RememberCandidate(best, itemAgg.itemID, 3, snipeProfit)
+            end
+        end
+    end
+    local rows = {}
+    for _, row in pairs(best) do
+        rows[#rows + 1] = row
+    end
+    table.sort(rows, function(a, b)
+        if a.group ~= b.group then
+            return a.group < b.group
+        end
+        if a.profit ~= b.profit then
+            return a.profit > b.profit
+        end
+        return a.itemID < b.itemID
+    end)
+    local cap = math.max(1, math.floor(Num(ns.MAX_VERIFY_CANDIDATES, 40)))
+    local out = {}
+    for i = 1, math.min(#rows, cap) do
+        out[i] = rows[i].itemID
+    end
+    return out
 end
