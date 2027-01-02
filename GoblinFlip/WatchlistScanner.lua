@@ -22,6 +22,10 @@ local _, ns = ...
 -- 全服快照 GetReplicateItemInfo：可堆叠商品仍按 buyoutPrice / count 取单价；
 -- maxStack==1 的分组非商品把 buyoutPrice 直接当作单件一口价。
 -- 聚合结果写入与全服快照相同的 tiers = { { price, qty }, ... }，再交给 Arbitrage.lua。
+-- ReadCommoditySearchAggregate / ReadItemSearchAggregate 返回的 bucket.source
+-- 必须写成 watchState.mode（"verify" 或 "watchlist"）；被动询价写成 "passive"。
+-- 禁止把精扫/复核结果标成 "browse"，否则 EvaluateVendorSweep / EvaluateDisenchantDeal
+-- 会把已核实多层盘口当成未复核浏览桶丢掉。
 -- 玩家在原生拍卖行手动搜索时，同样监听上述结果事件，被动写入 history /
 -- lastSnapshot，不额外发查询。
 -- 全服浏览扫描收尾后，StartCandidateVerifyScan 复用同一套 SendSearchQuery 队列
@@ -174,6 +178,21 @@ local function CopyItemIDQueue(itemIDs, cap)
     return queue
 end
 
+local function SearchBucketSource()
+    if watchState.running and (watchState.mode == "verify" or watchState.mode == "watchlist") then
+        return watchState.mode
+    end
+    return "passive"
+end
+
+local function TagSearchBucketSource(bucket)
+    if type(bucket) ~= "table" then
+        return bucket
+    end
+    bucket.source = SearchBucketSource()
+    return bucket
+end
+
 function ns.ReadCommoditySearchAggregate(itemID)
     itemID = SafeNumber(itemID)
     local api = _G.C_AuctionHouse
@@ -211,7 +230,7 @@ function ns.ReadCommoditySearchAggregate(itemID)
         end
     end
     ns.FinalizeAggregates(aggregates)
-    return aggregates[itemID]
+    return TagSearchBucketSource(aggregates[itemID])
 end
 
 function ns.ReadItemSearchAggregate(itemID, itemKey)
@@ -276,7 +295,7 @@ function ns.ReadItemSearchAggregate(itemID, itemKey)
         end
     end
     ns.FinalizeAggregates(aggregates)
-    return aggregates[itemID]
+    return TagSearchBucketSource(aggregates[itemID])
 end
 
 function ns.ReadSearchAggregate(itemID, itemKey)
@@ -562,7 +581,7 @@ function ns.StartCandidateVerifyScan(itemIDs, opts)
     if not ns.HasPreciseSearchAPI() then
         return false
     end
-    local cap = ns.MAX_VERIFY_CANDIDATES or 40
+    local cap = ns.MAX_VERIFY_CANDIDATES or 80
     local queue = CopyItemIDQueue(itemIDs, cap)
     if #queue == 0 then
         return false

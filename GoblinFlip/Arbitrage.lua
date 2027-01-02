@@ -43,13 +43,19 @@ local _, ns = ...
 --   3) GAP 按 netProfit 降序
 --   4) SNIPE 按 netProfit 降序
 --
+-- 浏览桶 source=="browse" 只有 minPrice + totalQuantity，禁止把 totalQty 当成
+--   最低价层数量去出 [卖店]/[拆魔]。EvaluateVendorSweep / EvaluateDisenchantDeal
+--   对 source=="browse" 一律返回 nil。已核实多层盘口 source 为
+--   "verify" / "watchlist" / "passive" / "replicate"，或单测合成桶 source==nil。
 -- CollectBrowseVerifyCandidates：全服浏览盘口只有 1 层（minPrice + totalQuantity），
--- 收尾后挑出最多 MAX_VERIFY_CANDIDATES=40 件候选，交给 SendSearchQuery 精准复核。
+-- 收尾后挑出最多 MAX_VERIFY_CANDIDATES=80 件候选，交给 SendSearchQuery 精准复核。
 -- 优先级 VENDOR > DISENCHANT > SNIPE，组内按估计利润降序，itemID 去重。
+-- 候选估计必须继续检查 source=="browse" 桶：对浏览桶做浅拷贝并去掉 source，
+--   再调用 EvaluateVendorSweep / EvaluateDisenchantDeal，禁止依赖它们对浏览桶返回成交。
 -- VENDOR：卖店价与最低单价差至少 1 银，且按可负担数量估计总利润 >= minProfit；
---   非堆叠还要求单件利润 >= minUnitProfit。浏览桶已通过 EvaluateVendorSweep 的也收录。
+--   非堆叠还要求单件利润 >= minUnitProfit。浏览估计已通过 EvaluateVendorSweep 的也收录。
 --   不可卖店物品（内置 5530 致盲粉、用户黑名单、拾取绑定）整件跳过，不占用复核名额。
--- DISENCHANT：浏览桶已通过 EvaluateDisenchantDeal。
+-- DISENCHANT：浏览估计已通过 EvaluateDisenchantDeal。
 -- SNIPE：可转卖（非灰色垃圾、无随机后缀、非绿装护甲/武器），priceHistory 至少 3 个样本，
 --   refUnit = ComputeConservativeRefUnit(samples) > 0，
 --   minUnit <= floor(refUnit * snipeRefRatio)，且 (refUnit - minUnit) >= minUnitProfit
@@ -135,7 +141,23 @@ function ns.GetArbitrageSettings()
     return ns.BuildArbitrageSettings(ns.db)
 end
 
-ns.MAX_VERIFY_CANDIDATES = 40
+ns.MAX_VERIFY_CANDIDATES = 80
+
+function ns.IsUnverifiedBrowseBucket(itemAgg)
+    return type(itemAgg) == "table" and itemAgg.source == "browse"
+end
+
+local function BrowseEstimateCopy(itemAgg)
+    if type(itemAgg) ~= "table" or itemAgg.source ~= "browse" then
+        return itemAgg
+    end
+    local copy = {}
+    for key, value in pairs(itemAgg) do
+        copy[key] = value
+    end
+    copy.source = nil
+    return copy
+end
 
 function ns.PassesDealProfitGates(deal, itemAgg, settings)
     settings = settings or ns.BuildArbitrageSettings()
@@ -198,6 +220,10 @@ end
 function ns.EvaluateVendorSweep(itemAgg, settings)
     settings = settings or ns.BuildArbitrageSettings()
     if type(itemAgg) ~= "table" or type(itemAgg.tiers) ~= "table" then
+        return nil
+    end
+    -- 浏览盘口把 totalQuantity 误写成最低价层数量，未复核前禁止出 [卖店]。
+    if ns.IsUnverifiedBrowseBucket(itemAgg) then
         return nil
     end
     if ns.IsNonVendorItem(itemAgg.itemID, ns.db, itemAgg) then
@@ -691,17 +717,19 @@ function ns.CollectBrowseVerifyCandidates(aggregates, priceHistory, settings)
             -- 不可卖店物品不进入精准复核，避免浪费 SendSearchQuery 名额。
             if not ns.IsNonVendorItem(itemAgg.itemID, ns.db, itemAgg) then
                 local history = HistoryRow(priceHistory, itemAgg.itemID)
-                local vendorProfit = VendorCandidateProfit(itemAgg, settings)
-                local vendorDeal = ns.EvaluateVendorSweep(itemAgg, settings)
-                if vendorDeal and ns.PassesDealProfitGates(vendorDeal, itemAgg, settings) then
+                -- 浏览桶仍要估计候选；成交评估本身会拒绝 source=="browse"。
+                local estimateAgg = BrowseEstimateCopy(itemAgg)
+                local vendorProfit = VendorCandidateProfit(estimateAgg, settings)
+                local vendorDeal = ns.EvaluateVendorSweep(estimateAgg, settings)
+                if vendorDeal and ns.PassesDealProfitGates(vendorDeal, estimateAgg, settings) then
                     vendorProfit = math.max(vendorProfit or 0, math.floor(Num(vendorDeal.netProfit, 0)))
                 end
                 if vendorProfit then
                     RememberCandidate(best, itemAgg.itemID, 1, vendorProfit)
                 end
                 if ns.EvaluateDisenchantDeal then
-                    local deDeal = ns.EvaluateDisenchantDeal(itemAgg, settings, aggregates)
-                    if deDeal and ns.PassesDealProfitGates(deDeal, itemAgg, settings) then
+                    local deDeal = ns.EvaluateDisenchantDeal(estimateAgg, settings, aggregates)
+                    if deDeal and ns.PassesDealProfitGates(deDeal, estimateAgg, settings) then
                         RememberCandidate(best, itemAgg.itemID, 2, deDeal.netProfit)
                     end
                 end
@@ -725,7 +753,7 @@ function ns.CollectBrowseVerifyCandidates(aggregates, priceHistory, settings)
         end
         return a.itemID < b.itemID
     end)
-    local cap = math.max(1, math.floor(Num(ns.MAX_VERIFY_CANDIDATES, 40)))
+    local cap = math.max(1, math.floor(Num(ns.MAX_VERIFY_CANDIDATES, 80)))
     local out = {}
     for i = 1, math.min(#rows, cap) do
         out[i] = rows[i].itemID

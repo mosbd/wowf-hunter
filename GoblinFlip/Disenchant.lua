@@ -28,6 +28,8 @@ local _, ns = ...
 -- 触发 kind=DISENCHANT [拆魔]：tier1.price > 0、不超过单笔上限、
 --   netProfit >= minProfit（默认 50 银）且 roi >= 0.25。
 --   绿色护甲/武器 maxStack 为 1，EvaluateItemDeals 还会要求单件净利 >= minUnitProfit。
+-- source=="browse" 的浏览桶只有 minPrice + totalQuantity，可能把纯竞标或 1 件薄货
+--   伪装成可买数量；EvaluateDisenchantDeal 对未复核浏览桶一律返回 nil。
 -- ============================================================================
 
 local DISENCHANT_MIN_ROI = 0.25
@@ -178,6 +180,10 @@ end
 function ns.EvaluateDisenchantDeal(itemAgg, settings, aggregates)
     settings = settings or (ns.BuildArbitrageSettings and ns.BuildArbitrageSettings()) or {}
     if type(itemAgg) ~= "table" or type(itemAgg.tiers) ~= "table" or not itemAgg.tiers[1] then
+        return nil
+    end
+    -- 浏览盘口未给出真实一口价层，未复核前禁止出 [拆魔]。
+    if itemAgg.source == "browse" then
         return nil
     end
     local expectedGross, bracket = ns.ComputeDisenchantExpectedGross(itemAgg, aggregates)
