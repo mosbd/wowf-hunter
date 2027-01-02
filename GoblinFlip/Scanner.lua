@@ -28,13 +28,14 @@ local _, ns = ...
 -- minPrice、totalQuantity。按 itemID 聚合：保留最便宜 minPrice，累加 totalQty，
 -- listingCount 为浏览行数；itemSuffix ~= 0 记 hasRandomSuffix。
 -- 浏览盘口只有最低价，tiers = { { price = minPrice, qty = totalQty } }，
--- source = "browse"。因此浏览结果可触发 [卖店]/[拆魔]，不会凭单层盘口误报
--- [抄底]/[断层]。LookupItemMetaCached 补 name/quality/vendorSellPrice/classID/
+-- source = "browse"。qty 实际是全价层总量，禁止据此出 [卖店]/[拆魔]；
+-- 单层盘口也不会误报 [抄底]/[断层]。LookupItemMetaCached 补 name/quality/vendorSellPrice/classID/
 -- subClassID/itemLevel/maxStack；meta.itemLevel 为空时回退 itemKey.itemLevel。
 -- 收尾仍按 FINALIZE_CHUNK_SIZE 分帧，避免 5000+ 物品卡顿。
 -- CompleteScan 在 source=="browse" 且精确询价接口可用、拍卖行仍打开时，
--- 调用 CollectBrowseVerifyCandidates 挑出最多 40 件候选，立即 StartCandidateVerifyScan。
--- 复核用真实一口价层覆盖浏览桶；0 条一口价则删除该物品，避免纯竞标假 [卖店]。
+-- 调用 CollectBrowseVerifyCandidates 挑出最多 80 件候选，立即 StartCandidateVerifyScan。
+-- 复核用真实一口价层覆盖浏览桶，并把 source 写成 "verify"；0 条一口价则删除该物品。
+-- 超时未复核的浏览桶继续保留，但 EvaluateScan 不会从中发出 [卖店]/[拆魔]。
 -- 拍卖行已关、接口缺失或候选为空时，仍按原路径立即提示扫描完成，禁止空等。
 --
 -- 仅当 SendBrowseQuery 不可用时，回退 C_AuctionHouse.ReplicateItems。
