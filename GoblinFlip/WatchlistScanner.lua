@@ -7,11 +7,13 @@ local _, ns = ...
 -- MakeItemKey(itemID) 生成。接口缺失时只提示，不改走 QueryAuctionItems。
 -- 队列一次只查 1 个 itemID；等 COMMODITY_SEARCH_RESULTS_UPDATED 或
 -- ITEM_SEARCH_RESULTS_UPDATED。IsThrottledMessageSystemReady() 为假时进入等待，
--- 刷新状态「硬通货 n/N 等待限流」，并以 THROTTLE_RETRY_SEC（0.5s）轮询重试；
+-- 刷新状态「硬通货 n/N 等待限流」，并以 THROTTLE_RETRY_SEC（0.2s）轮询重试；
 -- 同时保留 AUCTION_HOUSE_THROTTLED_SYSTEM_READY 作为即时唤醒（该事件在 1.60.1
 -- 可能漏发或早于检查触发）。throttleTimerPending 防止叠加重试定时器。
--- 每件间隔 WATCH_PACE_SEC（0.5s），单件超时 WATCH_ITEM_TIMEOUT_SEC（3s）后跳过，
--- 避免 0 挂单或 SendSearchQuery 被限流静默丢弃后卡死队列。
+-- 每件间隔 WATCH_PACE_SEC（0.05s），单件超时 WATCH_ITEM_TIMEOUT_SEC（1.5s）后跳过，
+-- 避免 0 挂单或 SendSearchQuery 被限流静默丢弃后卡死队列。真正节奏交给
+-- IsThrottledMessageSystemReady() 与 AUCTION_HOUSE_THROTTLED_SYSTEM_READY。
+-- 扫描进行中每件只更新 SetScanStatus；开始、结束、停止与被动询价才 RefreshFlipPanel。
 -- AUCTION_HOUSE_CLOSED 或点【停止扫描】立即收束。
 -- 商品价层读 GetNumCommoditySearchResults / GetCommoditySearchResultInfo
 -- （unitPrice + quantity）。非商品回退 GetNumItemSearchResults /
@@ -31,9 +33,9 @@ local _, ns = ...
 -- 并按已复核结果重算成交。UpdatePriceHistory 按小时去重，复核不会重复累加样本。
 -- ============================================================================
 
-local WATCH_PACE_SEC = 0.5
-local WATCH_ITEM_TIMEOUT_SEC = 3
-local THROTTLE_RETRY_SEC = 0.5
+local WATCH_PACE_SEC = 0.05
+local WATCH_ITEM_TIMEOUT_SEC = 1.5
+local THROTTLE_RETRY_SEC = 0.2
 local PASSIVE_DEDUPE_SEC = 2
 
 ns.WATCH_PACE_SEC = WATCH_PACE_SEC
@@ -426,9 +428,6 @@ local function SendCurrentQuery(token)
         if ok and ready == false then
             watchState.waitingThrottle = true
             SetPreciseProgressStatus(true)
-            if ns.RefreshFlipPanel then
-                ns:RefreshFlipPanel()
-            end
             if not watchState.throttleTimerPending then
                 watchState.throttleTimerPending = true
                 After(THROTTLE_RETRY_SEC, function()
@@ -454,9 +453,6 @@ local function SendCurrentQuery(token)
     local sorts = {}
     pcall(api.SendSearchQuery, itemKey, sorts, false)
     SetPreciseProgressStatus(false)
-    if ns.RefreshFlipPanel then
-        ns:RefreshFlipPanel()
-    end
     After(WATCH_ITEM_TIMEOUT_SEC, function()
         if watchState.running and token == watchState.token and watchState.waitingResult and watchState.currentItemID == itemID then
             AdvanceWatchlist(token)
@@ -491,10 +487,8 @@ function ns.OnWatchlistSearchResult(itemID, itemKey)
             if ns.RecomputeDeals then
                 ns.RecomputeDeals()
             end
-            if ns.RefreshFlipPanel then
-                ns:RefreshFlipPanel()
-            end
         end
+        SetPreciseProgressStatus(false)
         AdvanceWatchlist(watchState.token)
         return
     end
@@ -523,6 +517,9 @@ local function BeginPreciseQueue(queue, mode)
         ns.evalPriceHistory = SnapshotHistory()
     end
     SendCurrentQuery(watchState.token)
+    if ns.RefreshFlipPanel then
+        ns:RefreshFlipPanel()
+    end
     return true
 end
 

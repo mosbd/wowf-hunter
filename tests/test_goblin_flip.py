@@ -1420,6 +1420,9 @@ class GoblinFlipWatchlistScanTests(unittest.TestCase):
             """
         )
         _hide_builtin_watchlist(lua, keep=(2776, 4338))
+        self.assertEqual(float(ns.WATCH_PACE_SEC), 0.05)
+        self.assertEqual(float(ns.WATCH_ITEM_TIMEOUT_SEC), 1.5)
+        self.assertEqual(float(ns.THROTTLE_RETRY_SEC), 0.2)
         ns.StartWatchlistScan()
         queries = [int(x) for x in lua.globals().search_queries.values()]
         self.assertEqual(queries, [2776])
@@ -1427,6 +1430,9 @@ class GoblinFlipWatchlistScanTests(unittest.TestCase):
         lua.execute("flush_timers(5)")
         queries = [int(x) for x in lua.globals().search_queries.values()]
         self.assertEqual(queries, [2776, 4338])
+        delays = [float(x) for x in lua.globals().timer_delays.values()]
+        self.assertIn(0.05, delays)
+        self.assertIn(1.5, delays)
         lua.execute("flush_timers(5)")
         self.assertFalse(bool(ns.IsWatchlistScanRunning()))
         self.assertEqual(int(ns.lastAggregates[2776].minUnit), 1000)
@@ -1444,12 +1450,17 @@ class GoblinFlipWatchlistScanTests(unittest.TestCase):
                 { unitPrice = 40, quantity = 10 },
                 { unitPrice = 80, quantity = 10 },
             }
+            refresh_count = 0
+            ns.RefreshFlipPanel = function()
+                refresh_count = (refresh_count or 0) + 1
+            end
             """
         )
         ns.InitWatchlistScanner()
         frame = ns.watchlistScannerFrame
         frame.scripts["OnEvent"](frame, "COMMODITY_SEARCH_RESULTS_UPDATED", 2589)
         self.assertEqual(len(list(lua.globals().search_queries.values())), 0)
+        self.assertGreater(int(lua.globals().refresh_count), 0)
         self.assertEqual(int(ns.db.history[2589].minUnit), 40)
         self.assertEqual(int(ns.db.lastSnapshot[2589].tiers[1].price), 40)
         self.assertEqual(int(ns.db.priceHistory[2589].seenScans), 1)
@@ -1473,6 +1484,8 @@ class GoblinFlipWatchlistScanTests(unittest.TestCase):
         self.assertTrue(ns.StartWatchlistScan())
         queries = [int(x) for x in lua.globals().search_queries.values()]
         self.assertEqual(queries, [2841])
+        refresh_after_start = int(lua.globals().refresh_count)
+        self.assertGreater(refresh_after_start, 0)
 
         def fire_pending_once():
             lua.execute(
@@ -1503,10 +1516,14 @@ class GoblinFlipWatchlistScanTests(unittest.TestCase):
         self.assertTrue(bool(ns.IsWatchlistScanRunning()))
         self.assertTrue(bool(ns.watchState.waitingThrottle))
         self.assertEqual(lua.globals().scan_status, "硬通货 5/5 等待限流")
-        self.assertGreater(int(lua.globals().refresh_count), 0)
+        self.assertEqual(int(lua.globals().refresh_count), refresh_after_start)
         delays = [float(x) for x in lua.globals().timer_delays.values()]
-        self.assertIn(0.5, delays)
-        self.assertEqual(float(ns.THROTTLE_RETRY_SEC), 0.5)
+        self.assertIn(0.05, delays)
+        self.assertIn(0.2, delays)
+        self.assertIn(1.5, delays)
+        self.assertEqual(float(ns.WATCH_PACE_SEC), 0.05)
+        self.assertEqual(float(ns.THROTTLE_RETRY_SEC), 0.2)
+        self.assertEqual(float(ns.WATCH_ITEM_TIMEOUT_SEC), 1.5)
 
         # AUCTION_HOUSE_THROTTLED_SYSTEM_READY never fires; retry must keep polling.
         lua.execute("flush_timers(3)")
@@ -1524,6 +1541,7 @@ class GoblinFlipWatchlistScanTests(unittest.TestCase):
         ns.OnWatchlistSearchResult(4338, None)
         lua.execute("flush_timers(10)")
         self.assertFalse(bool(ns.IsWatchlistScanRunning()))
+        self.assertGreater(int(lua.globals().refresh_count), refresh_after_start)
         printed = [str(msg) for msg in lua.globals().printed.values()]
         self.assertTrue(any("硬通货扫描完成" in msg for msg in printed), printed)
 
@@ -1709,12 +1727,12 @@ class GoblinFlipPanelContractTests(unittest.TestCase):
         self.assertNotIn("AuctionHouseFrame,", panel)
         self.assertNotIn('SetScript("OnShow"', panel)
         toc = (REPO_ROOT / "GoblinFlip" / "GoblinFlip.toc").read_text(encoding="utf-8")
-        self.assertIn("## Version: 0.4.3", toc)
+        self.assertIn("## Version: 0.4.4", toc)
         self.assertIn("Watchlist.lua", toc)
         self.assertIn("Disenchant.lua", toc)
         self.assertIn("WatchlistScanner.lua", toc)
         core = (REPO_ROOT / "GoblinFlip" / "Core.lua").read_text(encoding="utf-8")
-        self.assertIn('ADDON_VER = "0.4.3"', core)
+        self.assertIn('ADDON_VER = "0.4.4"', core)
 
 
 def _use_v031_defaults(lua):
@@ -2339,7 +2357,7 @@ class GoblinFlipV040BrowseAndGuardTests(unittest.TestCase):
             """
         )
         lua.execute("ns:InitFlipPanel(); ns:ShowFlipPanel(); ns:RefreshFlipPanel()")
-        self.assertEqual(str(ns.ADDON_VER), "0.4.3")
+        self.assertEqual(str(ns.ADDON_VER), "0.4.4")
         self.assertTrue(bool(ns.flipPanel.shown))
         self.assertIn("全服扫描", str(ns.flipPanel.scanBtn.label.text))
         rows = []
@@ -2352,7 +2370,7 @@ class GoblinFlipV040BrowseAndGuardTests(unittest.TestCase):
         self.assertTrue(any("[卖店]" in text and "亚麻布" in text for text in line1), line1)
         self.assertTrue(any("[拆魔]" in text and "精制秘银胸甲" in text for text in line1), line1)
         toc = (REPO_ROOT / "GoblinFlip" / "GoblinFlip.toc").read_text(encoding="utf-8")
-        self.assertIn("## Version: 0.4.3", toc)
+        self.assertIn("## Version: 0.4.4", toc)
 
 
 def _enable_incremental_browse_api(lua):
