@@ -607,7 +607,7 @@ def check_goblin_flip_contract(errors: list[str], root: str | None = None) -> No
         except OSError as exc:
             errors.append(f"[GOBLIN-FLIP] cannot read {rel}: {exc}")
     toc = texts.get("GoblinFlip/GoblinFlip.toc", "")
-    for needle in ("## Interface: 16001", "## Version: 0.4.8", "## SavedVariables: GoblinFlipDB"):
+    for needle in ("## Interface: 16001", "## Version: 0.5.0", "## SavedVariables: GoblinFlipDB"):
         if needle not in toc:
             errors.append(f"[GOBLIN-FLIP] GoblinFlip.toc missing {needle}")
     toc_files = [line.strip() for line in toc.splitlines() if line.strip() and not line.strip().startswith("#")]
@@ -637,6 +637,11 @@ def check_goblin_flip_contract(errors: list[str], root: str | None = None) -> No
         "watchlistExtra",
         "watchlistHidden",
         "nonVendorItems",
+        "heatmapSamples",
+        "heatmapAuto",
+        'cmd == "heatmap"',
+        "function ns.NoteUserActivity",
+        "function ns.SetHeatmapAuto",
     ):
         if needle not in core:
             errors.append(f"[GOBLIN-FLIP] Core.lua missing required guard: {needle}")
@@ -773,6 +778,14 @@ def check_goblin_flip_contract(errors: list[str], root: str | None = None) -> No
         "CollectBrowseVerifyCandidates",
         "StartCandidateVerifyScan",
         "精准复核",
+        "HEATMAP_SLOT_SEC",
+        "HEATMAP_MAX_SLOTS",
+        "heatmapSamples",
+        "heatmapOnly",
+        "RecordHeatmapSample",
+        "AbortHeatmapScan",
+        "HeatmapAutoTick",
+        "math.floor(now / HEATMAP_SLOT_SEC) * HEATMAP_SLOT_SEC",
     ):
         if needle not in scanner:
             errors.append(f"[GOBLIN-FLIP] Scanner.lua missing required guard: {needle}")
@@ -841,6 +854,10 @@ def check_goblin_flip_contract(errors: list[str], root: str | None = None) -> No
         "OnEditFocusLost",
         "HasFocus",
         "GoblinFlip v",
+        "15分采:关",
+        "15分采:开",
+        "AbortHeatmapScan",
+        "SetHeatmapAuto",
     ):
         if needle not in panel:
             errors.append(f"[GOBLIN-FLIP] FlipPanel.lua missing required guard: {needle}")

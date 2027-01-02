@@ -20,7 +20,7 @@ local _, ns = ...
 -- 开始、结束、停止与被动询价仍 RefreshFlipPanel。收尾 FinishWatchlistScan 再跑
 -- 一遍 PublishWatchDeals + PersistMarket 做最终一致性。
 -- 扫描中左键成交行必须先 StopWatchlistScan，保留已核实 lastDeals，再打开拍卖行搜索，
--- 避免手动 SendSearchQuery 与后台队列撞车。
+-- 避免手动 SendSearchQuery 与后台队列撞车。若后台 15 分钟热力采样正在跑，先 AbortHeatmapScan。
 -- AUCTION_HOUSE_CLOSED 或点【停止扫描】立即收束。
 -- 商品价层读 GetNumCommoditySearchResults / GetCommoditySearchResultInfo
 -- （unitPrice + quantity）。非商品回退 GetNumItemSearchResults /
@@ -351,6 +351,12 @@ local function RecordObservation(itemID, bucket, source)
 end
 
 function ns.RecordPassiveSearch(itemID, itemKey)
+    if ns.NoteUserActivity then
+        ns.NoteUserActivity()
+    end
+    if ns.scanState and ns.scanState.heatmapOnly and ns.AbortHeatmapScan then
+        ns.AbortHeatmapScan()
+    end
     if watchState.running and watchState.currentItemID == itemID then
         return false
     end
@@ -567,6 +573,12 @@ local function BeginPreciseQueue(queue, mode)
 end
 
 function ns.StartWatchlistScan()
+    if ns.NoteUserActivity then
+        ns.NoteUserActivity()
+    end
+    if ns.scanState and ns.scanState.heatmapOnly and ns.AbortHeatmapScan then
+        ns.AbortHeatmapScan()
+    end
     if watchState.running then
         return ns.StopWatchlistScan()
     end

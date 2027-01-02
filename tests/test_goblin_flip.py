@@ -274,7 +274,10 @@ def _load_goblin():
         ns.db.watchlistExtra = ns.db.watchlistExtra or {}
         ns.db.watchlistHidden = ns.db.watchlistHidden or {}
         ns.db.nonVendorItems = ns.db.nonVendorItems or {}
+        ns.db.heatmapSamples = ns.db.heatmapSamples or {}
+        ns.db.heatmapAuto = ns.db.heatmapAuto == true
         ns.db.lastScanAt = 0
+        ns.lastUserActionAt = 0
         """
     )
     return lua, lua.globals().ns
@@ -1744,12 +1747,12 @@ class GoblinFlipPanelContractTests(unittest.TestCase):
         self.assertNotIn("AuctionHouseFrame,", panel)
         self.assertNotIn('SetScript("OnShow"', panel)
         toc = (REPO_ROOT / "GoblinFlip" / "GoblinFlip.toc").read_text(encoding="utf-8")
-        self.assertIn("## Version: 0.4.8", toc)
+        self.assertIn("## Version: 0.5.0", toc)
         self.assertIn("Watchlist.lua", toc)
         self.assertIn("Disenchant.lua", toc)
         self.assertIn("WatchlistScanner.lua", toc)
         core = (REPO_ROOT / "GoblinFlip" / "Core.lua").read_text(encoding="utf-8")
-        self.assertIn('ADDON_VER = "0.4.8"', core)
+        self.assertIn('ADDON_VER = "0.5.0"', core)
 
 
 def _use_v031_defaults(lua):
@@ -2375,7 +2378,7 @@ class GoblinFlipV040BrowseAndGuardTests(unittest.TestCase):
             """
         )
         lua.execute("ns:InitFlipPanel(); ns:ShowFlipPanel(); ns:RefreshFlipPanel()")
-        self.assertEqual(str(ns.ADDON_VER), "0.4.8")
+        self.assertEqual(str(ns.ADDON_VER), "0.5.0")
         self.assertTrue(bool(ns.flipPanel.shown))
         self.assertIn("全服扫描", str(ns.flipPanel.scanBtn.label.text))
         rows = []
@@ -2388,7 +2391,7 @@ class GoblinFlipV040BrowseAndGuardTests(unittest.TestCase):
         self.assertTrue(any("[卖店]" in text and "亚麻布" in text for text in line1), line1)
         self.assertTrue(any("[拆魔]" in text and "精制秘银胸甲" in text for text in line1), line1)
         toc = (REPO_ROOT / "GoblinFlip" / "GoblinFlip.toc").read_text(encoding="utf-8")
-        self.assertIn("## Version: 0.4.8", toc)
+        self.assertIn("## Version: 0.5.0", toc)
 
 
 def _enable_incremental_browse_api(lua):
@@ -3483,10 +3486,10 @@ class GoblinFlipV048PanelThresholdTests(unittest.TestCase):
 
     def test_panel_header_shows_loaded_version(self):
         lua, ns = self._ready_panel()
-        self.assertEqual(str(ns.VERSION), "0.4.8")
-        self.assertEqual(str(ns.ADDON_VER), "0.4.8")
-        self.assertIn("v0.4.8", str(ns.flipPanel.title.text))
-        self.assertIn("GoblinFlip v0.4.8", str(ns.flipPanel.title.text))
+        self.assertEqual(str(ns.VERSION), "0.5.0")
+        self.assertEqual(str(ns.ADDON_VER), "0.5.0")
+        self.assertIn("v0.5.0", str(ns.flipPanel.title.text))
+        self.assertIn("GoblinFlip v0.5.0", str(ns.flipPanel.title.text))
 
     def test_panel_shows_initial_minprofit_and_minunit_in_silver(self):
         lua, ns = self._ready_panel()
@@ -3606,6 +3609,273 @@ class GoblinFlipV048PanelThresholdTests(unittest.TestCase):
         profit_box.focused = False
         ns.RefreshFlipPanel()
         self.assertEqual(str(profit_box.text), "12")
+
+
+def _count_heatmap_slots(lua, ns):
+    lua.execute(
+        """
+        heatmap_slot_count = 0
+        for _ in pairs(ns.db.heatmapSamples or {}) do
+            heatmap_slot_count = heatmap_slot_count + 1
+        end
+        """
+    )
+    return int(lua.globals().heatmap_slot_count)
+
+
+def _complete_browse_scan(lua, ns, item_id=2776, min_price=1000, qty=20, sell=1500):
+    _enable_browse_api(lua)
+    lua.execute(
+        f"""
+        register_item({item_id}, "金矿石", 1, {sell}, 7, 7, 1, 20)
+        browse_results = {{
+            {{ itemKey = {{ itemID = {item_id}, itemLevel = 0, itemSuffix = 0 }}, minPrice = {min_price}, totalQuantity = {qty} }},
+        }}
+        browse_full = true
+        C_AuctionHouse.SendSearchQuery = nil
+        """
+    )
+    started = ns.StartFullScan()
+    lua.execute("flush_timers(20)")
+    return started
+
+
+class GoblinFlipHeatmapTests(unittest.TestCase):
+    def test_slot_alignment_and_one_frame_per_slot(self):
+        lua, ns = _load_goblin()
+        lua.execute("now_ts = 1000")
+        self.assertEqual(int(ns.HeatmapSlot()), 900)
+        lua.execute("now_ts = 1799")
+        self.assertEqual(int(ns.HeatmapSlot()), 900)
+        lua.execute("now_ts = 1800")
+        self.assertEqual(int(ns.HeatmapSlot()), 1800)
+        lua.execute("now_ts = 2699")
+        self.assertEqual(int(ns.HeatmapSlot()), 1800)
+        lua.execute("now_ts = 2700")
+        self.assertEqual(int(ns.HeatmapSlot()), 2700)
+
+        lua.execute("now_ts = 1000")
+        self.assertTrue(_complete_browse_scan(lua, ns, min_price=1000, qty=20))
+        slot = 900
+        first = ns.db.heatmapSamples[slot]
+        self.assertIsNotNone(first)
+        self.assertEqual(int(first.s), 900)
+        self.assertEqual(str(first.src), "manual")
+        self.assertEqual(int(first.kinds), 1)
+        self.assertEqual(int(first.qty), 20)
+        self.assertEqual(int(first.w[2776].m), 1000)
+
+        lua.execute("now_ts = 1200")
+        self.assertTrue(_complete_browse_scan(lua, ns, min_price=400, qty=8))
+        second = ns.db.heatmapSamples[slot]
+        self.assertEqual(int(second.t), int(first.t))
+        self.assertEqual(int(second.qty), 20)
+        self.assertEqual(int(second.w[2776].m), 1000)
+        self.assertEqual(_count_heatmap_slots(lua, ns), 1)
+
+    def test_manual_full_scan_fills_empty_slot_from_aggregates(self):
+        lua, ns = _load_goblin()
+        lua.execute("now_ts = 2700")
+        self.assertTrue(_complete_browse_scan(lua, ns, min_price=80, qty=12, sell=1500))
+        frame = ns.db.heatmapSamples[2700]
+        self.assertIsNotNone(frame)
+        self.assertEqual(str(frame.src), "manual")
+        self.assertEqual(int(frame.belowVendor), 1)
+        self.assertEqual(int(frame.w[2776].q), 12)
+        self.assertEqual(int(lua.globals().browse_query_called), 1)
+
+        lua, ns = _load_goblin()
+        lua.execute(
+            """
+            now_ts = 3600
+            register_item(2776, "金矿石", 1, 80, 7, 7)
+            replicate_items = {
+                { name = "金矿石", count = 10, quality = 1, buyout = 400, itemID = 2776 },
+            }
+            """
+        )
+        self.assertTrue(ns.StartFullScan())
+        ns.OnReplicateItemListUpdate()
+        lua.execute("flush_timers(20)")
+        frame = ns.db.heatmapSamples[3600]
+        self.assertIsNotNone(frame)
+        self.assertEqual(str(frame.src), "manual")
+        self.assertEqual(int(frame.qty), 10)
+
+    def test_auto_sampler_guards_and_idle_window(self):
+        lua, ns = _load_goblin()
+        _enable_browse_api(lua)
+        lua.execute(
+            """
+            now_ts = 4500
+            browse_results = {
+                { itemKey = { itemID = 2776, itemLevel = 0, itemSuffix = 0 }, minPrice = 900, totalQuantity = 6 },
+            }
+            browse_full = true
+            register_item(2776, "金矿石", 1, 80, 7, 7)
+            """
+        )
+        ns.db.heatmapAuto = False
+        ns.lastUserActionAt = 0
+        self.assertFalse(bool(ns.HeatmapAutoTick()))
+        self.assertEqual(int(lua.globals().browse_query_called), 0)
+
+        ns.SetHeatmapAuto(True)
+        lua.globals().AuctionHouseFrame.shown = False
+        ns.lastUserActionAt = 0
+        self.assertFalse(bool(ns.HeatmapAutoTick()))
+
+        lua.globals().AuctionHouseFrame.shown = True
+        ns.lastUserActionAt = 4490
+        lua.execute("now_ts = 4500")
+        self.assertFalse(bool(ns.HeatmapAutoTick()))
+        self.assertEqual(int(lua.globals().browse_query_called), 0)
+
+        ns.lastUserActionAt = 4460
+        self.assertTrue(bool(ns.HeatmapAutoTick()))
+        lua.execute("flush_timers(20)")
+        frame = ns.db.heatmapSamples[4500]
+        self.assertIsNotNone(frame)
+        self.assertEqual(str(frame.src), "auto")
+        self.assertFalse(bool(ns.scanState.heatmapOnly))
+
+        ns.scanState.waiting = True
+        ns.lastUserActionAt = 0
+        self.assertFalse(bool(ns.HeatmapAutoTick()))
+        ns.scanState.waiting = False
+
+    def test_user_actions_abort_background_heatmap_scan(self):
+        lua, ns = _load_goblin_with_panel()
+        _enable_browse_api(lua)
+        lua.execute(
+            """
+            now_ts = 5400
+            browse_full = false
+            browse_results = {
+                { itemKey = { itemID = 2776, itemLevel = 0, itemSuffix = 0 }, minPrice = 900, totalQuantity = 6 },
+            }
+            register_item(2776, "金矿石", 1, 80, 7, 7)
+            ns.lastDeals = {
+                {
+                    kind = "VENDOR", tag = "[卖店]", itemID = 2776, name = "金矿石",
+                    buyQty = 6, count = 6, totalCost = 5400, buyoutPrice = 5400,
+                    unitBuyout = 900, vendorSellPrice = 1500, netProfit = 3600, refUnit = 1500,
+                },
+            }
+            """
+        )
+        ns.SetHeatmapAuto(True)
+        ns.lastUserActionAt = 0
+        self.assertTrue(bool(ns.StartHeatmapScan()))
+        self.assertTrue(bool(ns.scanState.heatmapOnly))
+        self.assertTrue(bool(ns.scanState.waiting))
+
+        lua.execute("ns:InitFlipPanel(); ns:ShowFlipPanel(); ns:RefreshFlipPanel()")
+        rows = []
+        frames = lua.globals().created_frames
+        for i in range(1, len(frames) + 1):
+            frame = frames[i]
+            if frame.deal is not None and bool(frame.shown):
+                rows.append(frame)
+        self.assertGreaterEqual(len(rows), 1)
+        rows[0].scripts["OnClick"](rows[0], "LeftButton")
+        self.assertFalse(bool(ns.scanState.heatmapOnly))
+        self.assertFalse(bool(ns.scanState.waiting))
+        self.assertGreater(int(ns.lastUserActionAt), 0)
+
+        ns.lastUserActionAt = 0
+        lua.execute("browse_full = false")
+        self.assertTrue(bool(ns.StartHeatmapScan()))
+        self.assertTrue(bool(ns.StartFullScan()))
+        self.assertFalse(bool(ns.scanState.heatmapOnly))
+        lua.execute("flush_timers(20)")
+
+        lua.execute("browse_full = false")
+        ns.lastUserActionAt = 0
+        ns.scanState.waiting = False
+        ns.scanState.processing = False
+        ns.scanState.finalizing = False
+        self.assertTrue(bool(ns.StartHeatmapScan()))
+        self.assertTrue(bool(ns.StartWatchlistScan()))
+        self.assertFalse(bool(ns.scanState.heatmapOnly))
+        ns.StopWatchlistScan()
+
+    def test_heatmap_only_scan_does_not_overwrite_deals_or_verify(self):
+        lua, ns = _load_goblin()
+        _enable_browse_api(lua)
+        lua.execute(
+            """
+            now_ts = 6300
+            browse_full = true
+            browse_results = {
+                { itemKey = { itemID = 2776, itemLevel = 0, itemSuffix = 0 }, minPrice = 10, totalQuantity = 20 },
+            }
+            register_item(2776, "金矿石", 1, 1500, 7, 7, 1, 20)
+            ns.lastDeals = {
+                {
+                    kind = "GAP", tag = "[断层]", itemID = 2776, name = "金矿石",
+                    buyQty = 8, count = 8, totalCost = 8000, buyoutPrice = 8000,
+                    unitBuyout = 1000, nextWallPrice = 1800, sellPrice = 1799, netProfit = 2000,
+                },
+            }
+            verify_started = 0
+            ns.StartCandidateVerifyScan = function()
+                verify_started = (verify_started or 0) + 1
+                return true
+            end
+            """
+        )
+        before_kind = str(ns.lastDeals[1].kind)
+        before_item = int(ns.lastDeals[1].itemID)
+        self.assertTrue(bool(ns.StartHeatmapScan()))
+        lua.execute("flush_timers(20)")
+        self.assertEqual(str(ns.lastDeals[1].kind), before_kind)
+        self.assertEqual(int(ns.lastDeals[1].itemID), before_item)
+        self.assertEqual(int(lua.globals().verify_started), 0)
+        self.assertFalse(bool(ns.IsWatchlistScanRunning()))
+        frame = ns.db.heatmapSamples[6300]
+        self.assertIsNotNone(frame)
+        self.assertEqual(str(frame.src), "auto")
+        printed = [str(msg) for msg in lua.globals().printed.values()]
+        self.assertFalse(any("精准复核" in msg for msg in printed), printed)
+
+    def test_rolling_cap_prunes_oldest_slots(self):
+        lua, ns = _load_goblin()
+        ns.HEATMAP_MAX_SLOTS = 2
+        lua.execute(
+            """
+            ns.db.heatmapSamples = {}
+            ns.RecordHeatmapSample({}, "manual", 900)
+            ns.RecordHeatmapSample({}, "manual", 1800)
+            ns.RecordHeatmapSample({}, "auto", 2700)
+            """
+        )
+        self.assertEqual(_count_heatmap_slots(lua, ns), 2)
+        self.assertIsNone(ns.db.heatmapSamples[900])
+        self.assertIsNotNone(ns.db.heatmapSamples[1800])
+        self.assertIsNotNone(ns.db.heatmapSamples[2700])
+
+    def test_panel_toggle_stays_synced_with_slash(self):
+        lua, ns = _load_goblin_with_panel()
+        lua.execute("ns:InitFlipPanel(); ns:ShowFlipPanel(); ns:RefreshFlipPanel()")
+        self.assertEqual(str(ns.flipPanel.heatmapBtn.label.text), "15分采:关")
+        self.assertFalse(bool(ns.db.heatmapAuto))
+        ns.flipPanel.heatmapBtn.scripts["OnClick"](ns.flipPanel.heatmapBtn)
+        self.assertTrue(bool(ns.db.heatmapAuto))
+        self.assertEqual(str(ns.flipPanel.heatmapBtn.label.text), "15分采:开")
+
+        handler = lua.globals().SlashCmdList["GOBLINFLIP"]
+        handler("heatmap off")
+        ns.RefreshFlipPanel()
+        self.assertFalse(bool(ns.db.heatmapAuto))
+        self.assertEqual(str(ns.flipPanel.heatmapBtn.label.text), "15分采:关")
+        handler("heatmap on")
+        ns.RefreshFlipPanel()
+        self.assertTrue(bool(ns.db.heatmapAuto))
+        self.assertEqual(str(ns.flipPanel.heatmapBtn.label.text), "15分采:开")
+        handler("heatmap status")
+        printed = [str(msg) for msg in lua.globals().printed.values()]
+        self.assertTrue(any("15分采:开" in msg for msg in printed), printed)
 
 
 if __name__ == "__main__":

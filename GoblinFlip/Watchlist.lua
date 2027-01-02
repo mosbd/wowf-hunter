@@ -152,6 +152,8 @@ function ns.GetWatchlistCount(db)
     return #ns.GetWatchlist(db)
 end
 
+ns.GetWatchlistIDs = ns.GetWatchlist
+
 function ns.IsWatchlistItem(itemID, db)
     itemID = tonumber(itemID)
     if not itemID then

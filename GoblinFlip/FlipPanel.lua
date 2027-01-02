@@ -262,6 +262,19 @@ local function RefreshTitle()
     panel.title:SetText("GoblinFlip v" .. tostring(ver))
 end
 
+local function RefreshHeatmapButton()
+    if not panel or not panel.heatmapBtn then
+        return
+    end
+    if ns.db and ns.db.heatmapAuto then
+        panel.heatmapBtn.label:SetText("15分采:开")
+        panel.heatmapBtn.bg:SetColorTexture(0.22, 0.32, 0.16, 0.95)
+    else
+        panel.heatmapBtn.label:SetText("15分采:关")
+        panel.heatmapBtn.bg:SetColorTexture(0.16, 0.13, 0.08, 0.95)
+    end
+end
+
 local function RefreshProfitBoxes()
     if not panel then
         return
@@ -341,7 +354,7 @@ local function RefreshScanButton()
         end
     end
     local state = ns.scanState
-    if state and (state.processing or state.waiting or state.finalizing) then
+    if state and (state.processing or state.waiting or state.finalizing) and not state.heatmapOnly then
         panel.scanBtn.label:SetText("全服扫描中")
         return
     end
@@ -412,6 +425,7 @@ local function RefreshRows()
     RefreshFilterButtons()
     RefreshProfitBoxes()
     RefreshTitle()
+    RefreshHeatmapButton()
 end
 
 function ns:SetScanStatus(text)
@@ -554,6 +568,12 @@ local function CreateRow(parent, slot)
             return
         end
         -- 扫描中左键先停后台询价队列，已核实成交留在 lastDeals，再打开该物品。
+        if ns.NoteUserActivity then
+            ns.NoteUserActivity()
+        end
+        if ns.AbortHeatmapScan then
+            ns.AbortHeatmapScan()
+        end
         if ns.IsWatchlistScanRunning and ns.IsWatchlistScanRunning() and ns.StopWatchlistScan then
             ns.StopWatchlistScan()
         end
@@ -608,6 +628,17 @@ function ns:InitFlipPanel()
     closeBtn:SetScript("OnClick", function()
         ns:HideFlipPanel()
     end)
+
+    local heatmapBtn = MakeButton(panel, 78, 18, "15分采:关")
+    heatmapBtn:SetPoint("RIGHT", closeBtn, "LEFT", -6, 0)
+    heatmapBtn:SetScript("OnClick", function()
+        local enabled = not (ns.db and ns.db.heatmapAuto)
+        if ns.SetHeatmapAuto then
+            ns.SetHeatmapAuto(enabled)
+        end
+        RefreshHeatmapButton()
+    end)
+    panel.heatmapBtn = heatmapBtn
 
     local capitalLine = MakeFont(panel, 12)
     capitalLine:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -6)
