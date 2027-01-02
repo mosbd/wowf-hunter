@@ -212,6 +212,10 @@ local function RefreshScanButton()
         panel.scanBtn.label:SetText("全服扫描中")
         return
     end
+    if ns.IsWatchlistScanRunning and ns.IsWatchlistScanRunning() and ns.watchState and ns.watchState.mode == "verify" then
+        panel.scanBtn.label:SetText("全服扫描中")
+        return
+    end
     local remain = ns.GetScanCooldownRemaining and ns.GetScanCooldownRemaining() or 0
     if remain > 0 then
         panel.scanBtn.label:SetText("冷却 " .. ns.FormatCooldown(remain))

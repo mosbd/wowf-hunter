@@ -607,7 +607,7 @@ def check_goblin_flip_contract(errors: list[str], root: str | None = None) -> No
         except OSError as exc:
             errors.append(f"[GOBLIN-FLIP] cannot read {rel}: {exc}")
     toc = texts.get("GoblinFlip/GoblinFlip.toc", "")
-    for needle in ("## Interface: 16001", "## Version: 0.4.1", "## SavedVariables: GoblinFlipDB"):
+    for needle in ("## Interface: 16001", "## Version: 0.4.2", "## SavedVariables: GoblinFlipDB"):
         if needle not in toc:
             errors.append(f"[GOBLIN-FLIP] GoblinFlip.toc missing {needle}")
     toc_files = [line.strip() for line in toc.splitlines() if line.strip() and not line.strip().startswith("#")]
@@ -687,6 +687,9 @@ def check_goblin_flip_contract(errors: list[str], root: str | None = None) -> No
         "buyoutAmount",
         "math.floor(buyoutAmount)",
         "14512",
+        "StartCandidateVerifyScan",
+        "精准复核中",
+        "全服复核完成",
     ):
         if needle not in watch_scanner:
             errors.append(f"[GOBLIN-FLIP] WatchlistScanner.lua missing required guard: {needle}")
@@ -755,6 +758,9 @@ def check_goblin_flip_contract(errors: list[str], root: str | None = None) -> No
         "整理盘口",
         "BeginChunkedFinishScan",
         "全服实时扫描中",
+        "CollectBrowseVerifyCandidates",
+        "StartCandidateVerifyScan",
+        "精准复核",
     ):
         if needle not in scanner:
             errors.append(f"[GOBLIN-FLIP] Scanner.lua missing required guard: {needle}")
@@ -787,6 +793,9 @@ def check_goblin_flip_contract(errors: list[str], root: str | None = None) -> No
         "PassesDealProfitGates",
         "minUnitProfit",
         "minProfit",
+        "CollectBrowseVerifyCandidates",
+        "MAX_VERIFY_CANDIDATES",
+        "GetArbitrageSettings",
     ):
         if needle not in arbitrage:
             errors.append(f"[GOBLIN-FLIP] Arbitrage.lua missing required guard: {needle}")

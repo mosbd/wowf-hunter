@@ -22,6 +22,13 @@ local _, ns = ...
 -- 聚合结果写入与全服快照相同的 tiers = { { price, qty }, ... }，再交给 Arbitrage.lua。
 -- 玩家在原生拍卖行手动搜索时，同样监听上述结果事件，被动写入 history /
 -- lastSnapshot，不额外发查询。
+-- 全服浏览扫描收尾后，StartCandidateVerifyScan 复用同一套 SendSearchQuery 队列
+-- （同一事件框、同一 WATCH_PACE_SEC / THROTTLE_RETRY_SEC / WATCH_ITEM_TIMEOUT_SEC），
+-- watchState.mode = "verify"。复核中状态为「精准复核中 n/N...」，限流时
+-- 「精准复核 n/N 等待限流」。结果事件到达后：有一口价层则覆盖 lastAggregates[itemID]；
+-- ReadSearchAggregate 返回 nil（纯竞标或已售罄）则删除 lastAggregates[itemID]。
+-- 单件超时只跳过，不删浏览桶。点【停止扫描】或 AUCTION_HOUSE_CLOSED 立即收束，
+-- 并按已复核结果重算成交。UpdatePriceHistory 按小时去重，复核不会重复累加样本。
 -- ============================================================================
 
 local WATCH_PACE_SEC = 0.5
@@ -44,6 +51,7 @@ local watchState = {
     queue = {},
     token = 0,
     aggregates = {},
+    mode = nil,
 }
 
 ns.watchState = watchState
@@ -117,6 +125,51 @@ local function PersistMarket(aggregates, scanAt, source)
     if ns.UpdatePriceHistory then
         ns.UpdatePriceHistory(ns.db, aggregates, scanAt)
     end
+end
+
+local function IsVerifyMode()
+    return watchState.mode == "verify"
+end
+
+local function SetPreciseProgressStatus(throttled)
+    if not ns.SetScanStatus then
+        return
+    end
+    local idx = tostring(watchState.index)
+    local total = tostring(watchState.total)
+    if IsVerifyMode() then
+        if throttled then
+            ns:SetScanStatus("精准复核 " .. idx .. "/" .. total .. " 等待限流")
+        else
+            ns:SetScanStatus("精准复核中 " .. idx .. "/" .. total .. "...")
+        end
+        return
+    end
+    if throttled then
+        ns:SetScanStatus("硬通货 " .. idx .. "/" .. total .. " 等待限流")
+    else
+        ns:SetScanStatus("硬通货 " .. idx .. "/" .. total)
+    end
+end
+
+local function CopyItemIDQueue(itemIDs, cap)
+    local queue = {}
+    local seen = {}
+    if type(itemIDs) ~= "table" then
+        return queue
+    end
+    cap = math.floor(tonumber(cap) or 0)
+    for i = 1, #itemIDs do
+        local itemID = SafeNumber(itemIDs[i])
+        if itemID and itemID > 0 and not seen[itemID] then
+            seen[itemID] = true
+            queue[#queue + 1] = itemID
+            if cap > 0 and #queue >= cap then
+                break
+            end
+        end
+    end
+    return queue
 end
 
 function ns.ReadCommoditySearchAggregate(itemID)
@@ -279,17 +332,36 @@ function ns.RecordPassiveSearch(itemID, itemKey)
 end
 
 local function FinishWatchlistScan(stopped)
+    local verifyMode = IsVerifyMode()
     watchState.running = false
     watchState.waitingResult = false
     watchState.waitingThrottle = false
     watchState.throttleTimerPending = false
     watchState.currentItemID = nil
     local nowStamp = (_G.time and time()) or 0
-    ns.evalPriceHistory = SnapshotHistory()
+    -- 复核沿用浏览扫描前快照的历史估价，避免当次低价改写参考中位。
+    if not verifyMode or not ns.evalPriceHistory then
+        ns.evalPriceHistory = SnapshotHistory()
+    end
     PublishWatchDeals()
-    PersistMarket(watchState.aggregates, nowStamp, "watchlist")
+    PersistMarket(watchState.aggregates, nowStamp, verifyMode and "verify" or "watchlist")
+    if ns.RecomputeDeals then
+        ns.RecomputeDeals()
+    end
     local dealCount = ns.lastDeals and #ns.lastDeals or 0
-    if stopped then
+    if verifyMode then
+        if stopped then
+            ns:Print("已停止精准复核。")
+            if ns.SetScanStatus then
+                ns:SetScanStatus("精准复核已停止")
+            end
+        else
+            ns:Print("全服复核完成，发现 " .. tostring(dealCount) .. " 条可捡漏挂单。")
+            if ns.SetScanStatus then
+                ns:SetScanStatus("全服复核完成 " .. tostring(dealCount) .. " 条")
+            end
+        end
+    elseif stopped then
         ns:Print("已停止硬通货扫描。")
         if ns.SetScanStatus then
             ns:SetScanStatus("硬通货扫描已停止")
@@ -300,8 +372,12 @@ local function FinishWatchlistScan(stopped)
             ns:SetScanStatus("硬通货完成 " .. tostring(dealCount) .. " 条")
         end
     end
+    watchState.mode = nil
     if ns.RefreshFlipPanel then
         ns:RefreshFlipPanel()
+    end
+    if ns.ScheduleItemInfoReeval then
+        ns.ScheduleItemInfoReeval()
     end
 end
 
@@ -347,9 +423,7 @@ local function SendCurrentQuery(token)
         local ok, ready = pcall(api.IsThrottledMessageSystemReady)
         if ok and ready == false then
             watchState.waitingThrottle = true
-            if ns.SetScanStatus then
-                ns:SetScanStatus("硬通货 " .. tostring(watchState.index) .. "/" .. tostring(watchState.total) .. " 等待限流")
-            end
+            SetPreciseProgressStatus(true)
             if ns.RefreshFlipPanel then
                 ns:RefreshFlipPanel()
             end
@@ -377,9 +451,7 @@ local function SendCurrentQuery(token)
     end
     local sorts = {}
     pcall(api.SendSearchQuery, itemKey, sorts, false)
-    if ns.SetScanStatus then
-        ns:SetScanStatus("硬通货 " .. tostring(watchState.index) .. "/" .. tostring(watchState.total))
-    end
+    SetPreciseProgressStatus(false)
     if ns.RefreshFlipPanel then
         ns:RefreshFlipPanel()
     end
@@ -404,11 +476,19 @@ function ns.OnWatchlistSearchResult(itemID, itemKey)
     end
     if watchState.running and watchState.waitingResult and watchState.currentItemID == itemID then
         local bucket = ns.ReadSearchAggregate(itemID, itemKey)
+        ns.lastAggregates = ns.lastAggregates or {}
         if bucket then
             watchState.aggregates[itemID] = bucket
-            ns.lastAggregates = ns.lastAggregates or {}
             ns.lastAggregates[itemID] = bucket
-            ns.RecomputeDeals()
+        elseif IsVerifyMode() then
+            -- 0 条一口价：浏览盘口里的纯竞标或已售假 [卖店]/[拆魔] 必须拿掉。
+            watchState.aggregates[itemID] = nil
+            ns.lastAggregates[itemID] = nil
+        end
+        if bucket or IsVerifyMode() then
+            if ns.RecomputeDeals then
+                ns.RecomputeDeals()
+            end
             if ns.RefreshFlipPanel then
                 ns:RefreshFlipPanel()
             end
@@ -423,6 +503,25 @@ function ns.OnAuctionHouseThrottleReady()
     if watchState.running and watchState.waitingThrottle then
         SendCurrentQuery(watchState.token)
     end
+end
+
+local function BeginPreciseQueue(queue, mode)
+    watchState.token = watchState.token + 1
+    watchState.running = true
+    watchState.waitingResult = false
+    watchState.waitingThrottle = false
+    watchState.throttleTimerPending = false
+    watchState.queue = queue
+    watchState.total = #queue
+    watchState.index = 1
+    watchState.currentItemID = nil
+    watchState.aggregates = {}
+    watchState.mode = mode
+    if mode ~= "verify" or not ns.evalPriceHistory then
+        ns.evalPriceHistory = SnapshotHistory()
+    end
+    SendCurrentQuery(watchState.token)
+    return true
 end
 
 function ns.StartWatchlistScan()
@@ -446,20 +545,30 @@ function ns.StartWatchlistScan()
         ns:Print("观察名单是空的，先用 /gf add 加入物品。")
         return false
     end
-    watchState.token = watchState.token + 1
-    watchState.running = true
-    watchState.waitingResult = false
-    watchState.waitingThrottle = false
-    watchState.throttleTimerPending = false
-    watchState.queue = queue
-    watchState.total = #queue
-    watchState.index = 1
-    watchState.currentItemID = nil
-    watchState.aggregates = {}
-    ns.evalPriceHistory = SnapshotHistory()
-    ns:Print("开始扫硬通货，共 " .. tostring(watchState.total) .. " 条，无全服快照冷却。")
-    SendCurrentQuery(watchState.token)
-    return true
+    ns:Print("开始扫硬通货，共 " .. tostring(#queue) .. " 条，无全服快照冷却。")
+    return BeginPreciseQueue(queue, "watchlist")
+end
+
+function ns.StartCandidateVerifyScan(itemIDs, opts)
+    opts = opts or {}
+    if watchState.running then
+        return false
+    end
+    if ns.scanState and (ns.scanState.processing or ns.scanState.waiting or ns.scanState.finalizing) then
+        return false
+    end
+    if not ns.IsAuctionHouseShown or not ns.IsAuctionHouseShown() then
+        return false
+    end
+    if not ns.HasPreciseSearchAPI() then
+        return false
+    end
+    local cap = ns.MAX_VERIFY_CANDIDATES or 40
+    local queue = CopyItemIDQueue(itemIDs, cap)
+    if #queue == 0 then
+        return false
+    end
+    return BeginPreciseQueue(queue, "verify")
 end
 
 function ns:InitWatchlistScanner()

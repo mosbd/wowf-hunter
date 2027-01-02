@@ -3,7 +3,7 @@ local addonName, ns = ...
 -- GoblinFlip 核心：SavedVariables 默认值、秘密值守卫、货币格式化与斜杠指令。
 -- 本插件独立于 RareHunter / HunterCoop，不写入 WowfHunterFrame 四页签顶栏。
 
-local ADDON_VER = "0.4.1"
+local ADDON_VER = "0.4.2"
 ns.ADDON_VER = ADDON_VER
 
 local issecretvalue = _G.issecretvalue
