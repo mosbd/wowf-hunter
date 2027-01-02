@@ -10,13 +10,16 @@ local _, ns = ...
 -- 可卖格子必须同时满足：itemID 在未过期队列中、not ns.IsNonVendorItem、
 --   未锁定、not hasNoValue、单位卖店价 > 0。
 -- 卖店只调用 C_Container.UseContainerItem（或 UseContainerItem 回退），
---   每批最多 12 格，C_Timer.After(0.25) 续卖；MERCHANT_CLOSED 立即中止。
+--   每批最多 6 格，C_Timer.After(0.35) 续卖；MERCHANT_CLOSED 立即中止。
+--   连续 3 次格子数不下降则停止，避免商人限流后空转。
 -- 浮窗挂 UIParent，只锚到 MerchantFrame 外侧，禁止改 MerchantFrame 内部。
+-- isLocked / hasNoValue 为 nil 视为未锁定、有卖店价；仅秘密值丢弃该格。
 -- ============================================================================
 
 local QUEUE_TTL_SEC = 86400
-local SELL_BATCH = 12
-local SELL_PACE_SEC = 0.25
+local SELL_BATCH = 6
+local SELL_PACE_SEC = 0.35
+local SELL_STALL_LIMIT = 3
 
 local helperFrame
 local eventFrame
@@ -26,6 +29,9 @@ local sellSoldSlots = 0
 local sellCopper = 0
 local sellGeneration = 0
 local pendingShow = false
+local lastRemainingSlots = nil
+local stallTicks = 0
+local pendingSoldRows = nil
 
 local function Now()
     if _G.time then
@@ -42,7 +48,7 @@ local function SafeNumber(value)
 end
 
 local function SafeBool(value)
-    if value == nil or ns.IsSecret(value) then
+    if ns.IsSecret(value) then
         return nil
     end
     return value == true
@@ -484,24 +490,53 @@ local function PrintSellSummary()
     end
 end
 
+local function ResetSellProgress()
+    lastRemainingSlots = nil
+    stallTicks = 0
+    pendingSoldRows = nil
+end
+
+local function SlotStillHolds(bag, slot, itemID)
+    local info = ReadBagSlot(bag, slot)
+    return info ~= nil and info.itemID == itemID
+end
+
+local function CreditPendingSoldRows()
+    if type(pendingSoldRows) ~= "table" then
+        return
+    end
+    for i = 1, #pendingSoldRows do
+        local row = pendingSoldRows[i]
+        if row and not SlotStillHolds(row.bag, row.slot, row.itemID) then
+            sellSoldSlots = sellSoldSlots + 1
+            sellCopper = sellCopper + (row.copper or 0)
+        end
+    end
+    pendingSoldRows = nil
+end
+
 local function FinishSell()
+    CreditPendingSoldRows()
     sellActive = false
     ns.CleanupSoldVendorQueue()
     PrintSellSummary()
     sellSoldSlots = 0
     sellCopper = 0
+    ResetSellProgress()
     RefreshHelper()
 end
 
 local function AbortSell()
     sellGeneration = sellGeneration + 1
     if sellActive then
+        CreditPendingSoldRows()
         sellActive = false
         ns.CleanupSoldVendorQueue()
         PrintSellSummary()
     end
     sellSoldSlots = 0
     sellCopper = 0
+    ResetSellProgress()
     HideHelper()
 end
 
@@ -525,23 +560,34 @@ SellNextBatch = function(generation)
         AbortSell()
         return
     end
+    CreditPendingSoldRows()
     local slots = ns.CollectEligibleVendorSlots()
-    if #slots < 1 then
+    local remaining = #slots
+    if lastRemainingSlots ~= nil then
+        if remaining >= lastRemainingSlots then
+            stallTicks = stallTicks + 1
+        else
+            stallTicks = 0
+        end
+        if stallTicks >= SELL_STALL_LIMIT then
+            FinishSell()
+            return
+        end
+    end
+    if remaining < 1 then
         FinishSell()
         return
     end
-    local limit = math.min(SELL_BATCH, #slots)
+    lastRemainingSlots = remaining
+    local limit = math.min(SELL_BATCH, remaining)
+    local attempted = {}
     for i = 1, limit do
         local row = slots[i]
         if UseBagSlot(row.bag, row.slot) then
-            sellSoldSlots = sellSoldSlots + 1
-            sellCopper = sellCopper + (row.copper or 0)
+            attempted[#attempted + 1] = row
         end
     end
-    if limit < #slots then
-        ScheduleNextBatch(generation)
-        return
-    end
+    pendingSoldRows = attempted
     ScheduleNextBatch(generation)
 end
 
@@ -566,6 +612,7 @@ function ns.SellQueuedVendorItems()
     sellActive = true
     sellSoldSlots = 0
     sellCopper = 0
+    ResetSellProgress()
     sellGeneration = sellGeneration + 1
     SellNextBatch(sellGeneration)
     return true

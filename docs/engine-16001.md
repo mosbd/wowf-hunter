@@ -42,7 +42,7 @@
     * 限流：`IsThrottledMessageSystemReady()` 为假时用 `C_Timer` 轮询重试（精扫 `0.2s`，浏览补漏 `0.25s`），并同时监听 `AUCTION_HOUSE_THROTTLED_SYSTEM_READY`（该事件可能漏发或早到）。精扫件间隔 `0.05s`、单件超时 `1.5s`，真正节奏交给限流接口。返回值先 `pcall` 再 `ns.IsSecret`。
     * `Blizzard_AuctionHouseUI` 按需加载，仅在 `AUCTION_HOUSE_SHOW` 后惰性 `HookScript`。侧栏 `CreateFrame(..., UIParent)`，禁止 Parent / `SetScript` / 写字段到 `AuctionHouseFrame`。实现细节见 `GoblinFlip/*.lua` 顶部契约。
     * 热力采样按 `time()` 对齐 900 秒刻度。手动全服扫描复用当次 `aggregates` 填空档；后台采样只走已有浏览接口，且不得改 `lastDeals` 或启动精准复核。
-    * 卖店：背包读 `C_Container.GetContainerNumSlots` / `GetContainerItemInfo`（`itemID` / `stackCount` / `isLocked` / `hasNoValue`），出售走 `C_Container.UseContainerItem`。GoblinFlip 只卖 `vendorQueue` 里未过期的 `itemID`，浮窗挂 `UIParent` 并锚到 `MerchantFrame` 外侧，禁止改商人框内部，也禁止在 `MERCHANT_SHOW` 时自动卖出。
+    * 卖店：背包读 `C_Container.GetContainerNumSlots` / `GetContainerItemInfo`（`itemID` / `stackCount` / `isLocked` / `hasNoValue`），出售走 `C_Container.UseContainerItem`。`1.60.1` 上正常可卖格子的 `isLocked` / `hasNoValue` / `stackCount` 可能为 `nil`：`nil` 视为未锁定、有卖店价、数量 1；仅 `ns.IsSecret` 为真时丢弃该格。商人出售约 8 件/突发，GoblinFlip 每批 6 格、间隔 0.35 秒；连续 3 次合格格子数不下降则停止。只卖 `vendorQueue` 里未过期的 `itemID`，浮窗挂 `UIParent` 并锚到 `MerchantFrame` 外侧，禁止改商人框内部，也禁止在 `MERCHANT_SHOW` 时自动卖出。
 13. **WorldMapFrame 污染**：禁止 `AddDataProvider`、`AddCanvasClickHandler`、对地图框 `SetScript`、向 `WorldMapFrame` / `ScrollContainer` / `GetCanvas()` 写字段，以及不安全代码调用 `ToggleWorldMap` / `ShowUIPanel(WorldMapFrame)`。覆盖层挂 `GetCanvas()`，监视帧挂 `UIParent`。打开任务详情只 `SetSelectedQuest` 并提示按 `L`；副本地图未开时提示按 `M`。
 
 ## 4. UI 布局与模板实测经验
