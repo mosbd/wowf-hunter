@@ -4,7 +4,7 @@ local _, ns = ...
 -- 严禁把本面板或任何子框体 Parent 到 AuctionHouseFrame，严禁 SetScript 替换暴雪脚本。
 
 local FRAME_W = 332
-local FRAME_H = 508
+local FRAME_H = 534
 local ROW_H = 40
 local VISIBLE_ROWS = 8
 
@@ -29,6 +29,76 @@ local function MakeFont(parent, size)
     fs:SetFont((fs.GetFont and select(1, fs:GetFont())) or "Fonts\\FRIZQT__.TTF", size or 12, "")
     ApplyShadow(fs)
     return fs
+end
+
+local function CurrentMinProfitCopper()
+    local db = ns.db or ns.DEFAULTS or {}
+    if db.minProfit ~= nil then
+        return math.max(0, math.floor(tonumber(db.minProfit) or 0))
+    end
+    if db.minProfitCopper ~= nil then
+        return math.max(0, math.floor(tonumber(db.minProfitCopper) or 0))
+    end
+    return 5000
+end
+
+local function CurrentMinUnitCopper()
+    local db = ns.db or ns.DEFAULTS or {}
+    if db.minUnitProfit ~= nil then
+        return math.max(0, math.floor(tonumber(db.minUnitProfit) or 0))
+    end
+    return 2000
+end
+
+local function FormatSilverBox(copper)
+    if ns.FormatSilverInput then
+        return ns.FormatSilverInput(copper)
+    end
+    copper = math.floor(tonumber(copper) or 0)
+    if copper % 100 == 0 then
+        return tostring(math.floor(copper / 100))
+    end
+    return tostring(copper / 100)
+end
+
+local function BoxHasFocus(box)
+    if not box or not box.HasFocus then
+        return false
+    end
+    local focused = box:HasFocus()
+    if ns.IsSecret(focused) then
+        return true
+    end
+    return focused == true
+end
+
+local function ReadSilverBox(box)
+    if not box or not box.GetText then
+        return nil
+    end
+    local text = box:GetText()
+    if ns.IsSecret(text) then
+        return nil
+    end
+    if strtrim then
+        text = strtrim(tostring(text or ""))
+    else
+        text = tostring(text or "")
+    end
+    if text == "" then
+        return nil
+    end
+    local silver = tonumber(text)
+    if silver == nil or silver < 0 then
+        return nil
+    end
+    return silver
+end
+
+local function RestoreProfitBox(box, copper)
+    if box and box.SetText then
+        box:SetText(FormatSilverBox(copper))
+    end
 end
 
 local function MakeButton(parent, w, h, text)
@@ -184,6 +254,69 @@ local function ShowDealTooltip(row, deal)
     tip:Show()
 end
 
+local function RefreshTitle()
+    if not panel or not panel.title then
+        return
+    end
+    local ver = ns.VERSION or ns.ADDON_VER or ""
+    panel.title:SetText("GoblinFlip v" .. tostring(ver))
+end
+
+local function RefreshProfitBoxes()
+    if not panel then
+        return
+    end
+    if panel.minProfitBox and not BoxHasFocus(panel.minProfitBox) then
+        RestoreProfitBox(panel.minProfitBox, CurrentMinProfitCopper())
+    end
+    if panel.minUnitBox and not BoxHasFocus(panel.minUnitBox) then
+        RestoreProfitBox(panel.minUnitBox, CurrentMinUnitCopper())
+    end
+end
+
+local function CommitProfitBox(box, currentCopper, setter)
+    local silver = ReadSilverBox(box)
+    if silver == nil then
+        RestoreProfitBox(box, currentCopper)
+        return
+    end
+    local copper = math.floor(silver * 100 + 0.5)
+    if setter then
+        setter(copper)
+    end
+    if box == panel.minProfitBox then
+        RestoreProfitBox(box, CurrentMinProfitCopper())
+    else
+        RestoreProfitBox(box, CurrentMinUnitCopper())
+    end
+end
+
+local function MakeEditBox(parent, w, h)
+    local editBox = CreateFrame("EditBox", nil, parent)
+    editBox:SetSize(w, h)
+    if editBox.SetAutoFocus then
+        editBox:SetAutoFocus(false)
+    end
+    editBox:EnableMouse(true)
+    if editBox.SetFont then
+        editBox:SetFont("Fonts\\FRIZQT__.TTF", 12, "")
+    end
+    if editBox.SetTextInsets then
+        editBox:SetTextInsets(4, 4, 0, 0)
+    end
+    if editBox.SetMaxLetters then
+        editBox:SetMaxLetters(8)
+    end
+    if editBox.SetJustifyH then
+        editBox:SetJustifyH("CENTER")
+    end
+    local bg = editBox:CreateTexture(nil, "BACKGROUND")
+    bg:SetAllPoints(editBox)
+    bg:SetColorTexture(0.12, 0.10, 0.06, 0.95)
+    editBox.bg = bg
+    return editBox
+end
+
 local function RefreshCapitalLine()
     if not panel then
         return
@@ -277,6 +410,8 @@ local function RefreshRows()
     RefreshScanButton()
     RefreshCapitalLine()
     RefreshFilterButtons()
+    RefreshProfitBoxes()
+    RefreshTitle()
 end
 
 function ns:SetScanStatus(text)
@@ -465,7 +600,7 @@ function ns:InitFlipPanel()
 
     local title = MakeFont(panel, 14)
     title:SetPoint("TOPLEFT", panel, "TOPLEFT", 12, -10)
-    title:SetText("GoblinFlip · 30金捡漏")
+    title:SetText("GoblinFlip v" .. tostring(ns.VERSION or ns.ADDON_VER or ""))
     panel.title = title
 
     local closeBtn = MakeButton(panel, 22, 18, "X")
@@ -508,8 +643,56 @@ function ns:InitFlipPanel()
         prev = btn
     end
 
+    local minProfitLabel = MakeFont(panel, 11)
+    minProfitLabel:SetPoint("TOPLEFT", minusBtn, "BOTTOMLEFT", 0, -8)
+    minProfitLabel:SetText("总利(银)")
+    panel.minProfitLabel = minProfitLabel
+
+    local minProfitBox = MakeEditBox(panel, 44, 18)
+    minProfitBox:SetPoint("LEFT", minProfitLabel, "RIGHT", 4, 0)
+    minProfitBox:SetScript("OnEnterPressed", function(self)
+        CommitProfitBox(self, CurrentMinProfitCopper(), ns.SetMinProfitCopper)
+        if self.ClearFocus then
+            self:ClearFocus()
+        end
+    end)
+    minProfitBox:SetScript("OnEditFocusLost", function(self)
+        CommitProfitBox(self, CurrentMinProfitCopper(), ns.SetMinProfitCopper)
+    end)
+    minProfitBox:SetScript("OnEscapePressed", function(self)
+        RestoreProfitBox(self, CurrentMinProfitCopper())
+        if self.ClearFocus then
+            self:ClearFocus()
+        end
+    end)
+    panel.minProfitBox = minProfitBox
+
+    local minUnitLabel = MakeFont(panel, 11)
+    minUnitLabel:SetPoint("LEFT", minProfitBox, "RIGHT", 10, 0)
+    minUnitLabel:SetText("单次(银)")
+    panel.minUnitLabel = minUnitLabel
+
+    local minUnitBox = MakeEditBox(panel, 44, 18)
+    minUnitBox:SetPoint("LEFT", minUnitLabel, "RIGHT", 4, 0)
+    minUnitBox:SetScript("OnEnterPressed", function(self)
+        CommitProfitBox(self, CurrentMinUnitCopper(), ns.SetMinUnitProfitCopper)
+        if self.ClearFocus then
+            self:ClearFocus()
+        end
+    end)
+    minUnitBox:SetScript("OnEditFocusLost", function(self)
+        CommitProfitBox(self, CurrentMinUnitCopper(), ns.SetMinUnitProfitCopper)
+    end)
+    minUnitBox:SetScript("OnEscapePressed", function(self)
+        RestoreProfitBox(self, CurrentMinUnitCopper())
+        if self.ClearFocus then
+            self:ClearFocus()
+        end
+    end)
+    panel.minUnitBox = minUnitBox
+
     local watchBtn = MakeButton(panel, 148, 22, "扫硬通货")
-    watchBtn:SetPoint("TOPLEFT", minusBtn, "BOTTOMLEFT", 0, -8)
+    watchBtn:SetPoint("TOPLEFT", minProfitLabel, "BOTTOMLEFT", 0, -8)
     watchBtn.bg:SetColorTexture(0.28, 0.22, 0.08, 0.95)
     watchBtn:SetScript("OnClick", function()
         dismissed = {}
@@ -566,13 +749,13 @@ function ns:InitFlipPanel()
     panel.filterTabs = filterTabs
 
     local list = CreateFrame("Frame", nil, panel)
-    list:SetPoint("TOPLEFT", panel, "TOPLEFT", 8, -176)
+    list:SetPoint("TOPLEFT", panel, "TOPLEFT", 8, -202)
     list:SetPoint("BOTTOMRIGHT", panel, "BOTTOMRIGHT", -8, 12)
     panel.list = list
 
     local emptyText = MakeFont(list, 12)
     emptyText:SetPoint("CENTER", list, "CENTER", 0, 0)
-    emptyText:SetText("暂无捡漏结果。可先扫硬通货，或输入 /gf minprofit 调整门槛")
+    emptyText:SetText("暂无捡漏结果。可先扫硬通货，或改总利/单次，也可用 /gf minprofit")
     panel.emptyText = emptyText
 
     for slot = 1, VISIBLE_ROWS do
