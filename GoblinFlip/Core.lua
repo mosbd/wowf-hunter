@@ -33,6 +33,7 @@ local DEFAULTS = {
     priceHistory = {},
     history = {},
     lastSnapshot = {},
+    itemMeta = {},
     watchlistExtra = {},
     watchlistHidden = {},
     nonVendorItems = {},
@@ -108,6 +109,10 @@ function ns.SanitizeDB(db)
     end
     if type(db.lastSnapshot) ~= "table" then
         db.lastSnapshot = {}
+    end
+    db.itemMeta = db.itemMeta or {}
+    if type(db.itemMeta) ~= "table" then
+        db.itemMeta = {}
     end
     local maxSavedTiers = math.max(1, math.floor(tonumber(ns.MAX_SAVED_TIERS) or 5))
     for _, snap in pairs(db.lastSnapshot) do
