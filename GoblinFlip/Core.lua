@@ -3,7 +3,7 @@ local addonName, ns = ...
 -- GoblinFlip 核心：SavedVariables 默认值、秘密值守卫、货币格式化与斜杠指令。
 -- 本插件独立于 RareHunter / HunterCoop，不写入 WowfHunterFrame 四页签顶栏。
 
-local ADDON_VER = "0.3.2"
+local ADDON_VER = "0.4.0"
 ns.ADDON_VER = ADDON_VER
 
 local issecretvalue = _G.issecretvalue
@@ -289,7 +289,7 @@ local function HandleSlash(msg)
         ns:Print("非堆叠单件利润已设为 " .. ns.FormatMoney(ns.db.minUnitProfit))
         return
     end
-    ns:Print("指令：|cffffd100/gf|r 面板 | |cffffd100/gf watch|r 扫硬通货 | |cffffd100/gf scan|r 全服快照 | |cffffd100/gf add/del/list|r 观察名单 | |cffffd100/gf minprofit/minunit|r 利润门槛")
+    ns:Print("指令：|cffffd100/gf|r 面板 | |cffffd100/gf watch|r 扫硬通货 | |cffffd100/gf scan|r 全服扫描 | |cffffd100/gf add/del/list|r 观察名单 | |cffffd100/gf minprofit/minunit|r 利润门槛")
 end
 
 _G.SLASH_GOBLINFLIP1 = "/gf"
@@ -316,6 +316,6 @@ coreFrame:SetScript("OnEvent", function(_, event, arg1)
         if ns.InitWatchlistScanner then
             ns:InitWatchlistScanner()
         end
-        ns:Print("已加载 v" .. ADDON_VER .. "。打开拍卖行后点【扫硬通货】或【全服快照】，或输入 /gf。")
+        ns:Print("已加载 v" .. ADDON_VER .. "。打开拍卖行后点【扫硬通货】或【全服扫描】，或输入 /gf。")
     end
 end)

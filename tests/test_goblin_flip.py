@@ -455,7 +455,7 @@ class GoblinFlipGapTests(unittest.TestCase):
             lua,
             itemID=2772,
             name="金矿石",
-            listingCount=3,
+            listingCount=4,
             totalQty=12,
             medianUnit=1800,
             tiers=[(1000, 8), (1800, 4)],
@@ -491,7 +491,7 @@ class GoblinFlipGapTests(unittest.TestCase):
         settings = _settings(lua)
         item_agg = _agg(
             lua,
-            listingCount=3,
+            listingCount=4,
             totalQty=11,
             medianUnit=1000,
             tiers=[(1000, 10), (5000, 1)],
@@ -505,7 +505,7 @@ class GoblinFlipGapTests(unittest.TestCase):
         self.assertEqual(int(deal.nextWallPrice), 5000)
         bait = _agg(
             lua,
-            listingCount=3,
+            listingCount=4,
             totalQty=11,
             medianUnit=1000,
             tiers=[(1000, 10), (50000, 1)],
@@ -537,17 +537,18 @@ class GoblinFlipSnipeTests(unittest.TestCase):
             itemID=4306,
             name="图样",
             quality=2,
-            listingCount=1,
-            totalQty=1,
+            listingCount=2,
+            totalQty=2,
             medianUnit=10000,
             classID=9,
-            tiers=[(4000, 1)],
+            tiers=[(4000, 1), (9000, 1)],
         )
         history = lua.table_from({"seenScans": 3, "medianUnit": 10000})
         deal = ns.EvaluateSnipeDeal(item_agg, history, settings)
         self.assertIsNotNone(deal)
         self.assertEqual(deal.kind, "SNIPE")
         self.assertEqual(int(deal.refUnit), 10000)
+        self.assertEqual(int(deal.sellPrice), 8999)
         self.assertLessEqual(int(deal.unitBuyout), int(10000 * 0.65))
         self.assertGreaterEqual(float(deal.roiPct), 30)
         self.assertEqual(int(deal.buyQty), 1)
@@ -555,10 +556,11 @@ class GoblinFlipSnipeTests(unittest.TestCase):
         expensive = _agg(
             lua,
             quality=2,
-            listingCount=1,
-            totalQty=1,
+            listingCount=2,
+            totalQty=2,
             medianUnit=10000,
-            tiers=[(90001, 1)],
+            classID=9,
+            tiers=[(90001, 1), (91000, 1)],
         )
         self.assertIsNone(ns.EvaluateSnipeDeal(expensive, history, settings))
 
@@ -615,7 +617,7 @@ class GoblinFlipSortTests(unittest.TestCase):
                     lua,
                     itemID=102,
                     name="金矿石",
-                    listingCount=3,
+                    listingCount=4,
                     totalQty=12,
                     medianUnit=1800,
                     tiers=[(1000, 8), (1800, 4)],
@@ -625,11 +627,11 @@ class GoblinFlipSortTests(unittest.TestCase):
                     itemID=103,
                     name="设计图",
                     quality=3,
-                    listingCount=1,
-                    totalQty=1,
+                    listingCount=2,
+                    totalQty=2,
                     medianUnit=10000,
                     classID=9,
-                    tiers=[(3000, 1)],
+                    tiers=[(3000, 1), (9000, 1)],
                 ),
             }
         )
@@ -678,7 +680,7 @@ class GoblinFlipSortTests(unittest.TestCase):
                     lua,
                     itemID=102,
                     name="金矿石",
-                    listingCount=3,
+                    listingCount=4,
                     totalQty=12,
                     medianUnit=1800,
                     tiers=[(1000, 8), (1800, 4)],
@@ -688,11 +690,11 @@ class GoblinFlipSortTests(unittest.TestCase):
                     itemID=103,
                     name="设计图",
                     quality=3,
-                    listingCount=1,
-                    totalQty=1,
+                    listingCount=2,
+                    totalQty=2,
                     medianUnit=10000,
                     classID=9,
-                    tiers=[(3000, 1)],
+                    tiers=[(3000, 1), (9000, 1)],
                 ),
             }
         )
@@ -1023,15 +1025,16 @@ class GoblinFlipHistoryTests(unittest.TestCase):
             """
             ns.db.priceHistory[2589].samples = {40, 50, 70}
             ns.db.priceHistory[2589].seenScans = 3
+            ns.db.priceHistory[2589].lastHourBucket = 0
             """
         )
         linen.minUnit = 60
         linen.minUnitBuyout = 60
-        ns.UpdatePriceHistory(db, aggregates, 2000)
+        ns.UpdatePriceHistory(db, aggregates, 4000)
         hist = db.priceHistory[2589]
         self.assertEqual(int(hist.seenScans), 4)
-        self.assertEqual(int(hist.medianUnit), 55)
-        self.assertEqual(int(hist.lastScanAt), 2000)
+        self.assertEqual(int(hist.medianUnit), 40)
+        self.assertEqual(int(hist.lastScanAt), 4000)
 
         lua.execute(
             """
@@ -1039,11 +1042,12 @@ class GoblinFlipHistoryTests(unittest.TestCase):
             for i = 1, 14 do samples[i] = i * 10 end
             ns.db.priceHistory[2589].samples = samples
             ns.db.priceHistory[2589].seenScans = 14
+            ns.db.priceHistory[2589].lastHourBucket = 1
             """
         )
         linen.minUnit = 999
         linen.minUnitBuyout = 999
-        ns.UpdatePriceHistory(db, aggregates, 3000)
+        ns.UpdatePriceHistory(db, aggregates, 8000)
         hist = db.priceHistory[2589]
         samples = [int(hist.samples[i]) for i in range(1, len(hist.samples) + 1)]
         self.assertEqual(len(samples), 14)
@@ -1076,9 +1080,10 @@ class GoblinFlipHistoryOrderTests(unittest.TestCase):
         lua.execute(
             """
             register_item(4306, "图样", 2, 100, 9, 0)
-            ns.db.priceHistory[4306] = { samples = {10000, 10000}, medianUnit = 10000, seenScans = 2, lastScanAt = 1 }
+            ns.db.priceHistory[4306] = { samples = {10000, 10000, 10000}, medianUnit = 10000, seenScans = 3, lastScanAt = 1 }
             replicate_items = {
                 { name = "图样", count = 1, quality = 2, buyout = 4000, itemID = 4306 },
+                { name = "图样", count = 1, quality = 2, buyout = 9000, itemID = 4306 },
             }
             """
         )
@@ -1088,7 +1093,7 @@ class GoblinFlipHistoryOrderTests(unittest.TestCase):
         self.assertGreaterEqual(len(deals), 1)
         self.assertEqual(deals[1].kind, "SNIPE")
         self.assertEqual(int(deals[1].refUnit), 10000)
-        self.assertEqual(int(ns.db.priceHistory[4306].seenScans), 3)
+        self.assertEqual(int(ns.db.priceHistory[4306].seenScans), 4)
 
 
 class GoblinFlipMegaserverScanTests(unittest.TestCase):
@@ -1359,7 +1364,7 @@ class GoblinFlipWatchlistScanTests(unittest.TestCase):
             register_item(2589, "亚麻布", 1, 50, 7, 5)
             commodity_results[2776] = {
                 { unitPrice = 1000, quantity = 8 },
-                { unitPrice = 1800, quantity = 4 },
+                { unitPrice = 1800, quantity = 5 },
             }
             commodity_results[2589] = {
                 { unitPrice = 40, quantity = 20 },
@@ -1371,6 +1376,7 @@ class GoblinFlipWatchlistScanTests(unittest.TestCase):
         self.assertEqual(int(gold.tiers[1].price), 1000)
         self.assertEqual(int(gold.tiers[1].qty), 8)
         self.assertEqual(int(gold.tiers[2].price), 1800)
+        self.assertEqual(int(gold.tiers[2].qty), 5)
         self.assertEqual(int(gold.minUnit), 1000)
         settings = _settings(lua)
         gap = ns.EvaluateGapDeal(gold, None, settings)
@@ -1406,7 +1412,7 @@ class GoblinFlipWatchlistScanTests(unittest.TestCase):
             register_item(4338, "魔纹布", 1, 25, 7, 5)
             commodity_results[2776] = {
                 { unitPrice = 1000, quantity = 8 },
-                { unitPrice = 1800, quantity = 4 },
+                { unitPrice = 1800, quantity = 5 },
             }
             """
         )
@@ -1693,19 +1699,19 @@ class GoblinFlipPanelContractTests(unittest.TestCase):
         panel = (REPO_ROOT / "GoblinFlip" / "FlipPanel.lua").read_text(encoding="utf-8")
         self.assertIn('CreateFrame("Frame", "GoblinFlipFrame", _G.UIParent)', panel)
         self.assertIn("扫硬通货", panel)
-        self.assertIn("全服快照", panel)
+        self.assertIn("全服扫描", panel)
         self.assertIn("停止扫描", panel)
         self.assertIn("硬通货", panel)
         self.assertIn("拆魔", panel)
         self.assertNotIn("AuctionHouseFrame,", panel)
         self.assertNotIn('SetScript("OnShow"', panel)
         toc = (REPO_ROOT / "GoblinFlip" / "GoblinFlip.toc").read_text(encoding="utf-8")
-        self.assertIn("## Version: 0.3.2", toc)
+        self.assertIn("## Version: 0.4.0", toc)
         self.assertIn("Watchlist.lua", toc)
         self.assertIn("Disenchant.lua", toc)
         self.assertIn("WatchlistScanner.lua", toc)
         core = (REPO_ROOT / "GoblinFlip" / "Core.lua").read_text(encoding="utf-8")
-        self.assertIn('ADDON_VER = "0.3.2"', core)
+        self.assertIn('ADDON_VER = "0.4.0"', core)
 
 
 def _use_v031_defaults(lua):
@@ -2062,6 +2068,286 @@ class GoblinFlipPanelV031RuntimeTests(unittest.TestCase):
         self.assertTrue(bool(ns.flipPanel.emptyText.shown))
         self.assertIn("/gf minprofit", str(ns.flipPanel.emptyText.text))
         self.assertEqual(len(visible_rows()), 0)
+
+
+def _enable_browse_api(lua):
+    lua.execute(
+        """
+        browse_query_called = 0
+        browse_more_called = 0
+        browse_full = false
+        browse_results = {}
+        C_AuctionHouse.SendBrowseQuery = function(query)
+            browse_query_called = (browse_query_called or 0) + 1
+            browse_last_query = query
+        end
+        C_AuctionHouse.GetBrowseResults = function()
+            return browse_results
+        end
+        C_AuctionHouse.HasFullBrowseResults = function()
+            return browse_full == true
+        end
+        C_AuctionHouse.RequestMoreBrowseResults = function()
+            browse_more_called = (browse_more_called or 0) + 1
+            if browse_page2 ~= nil then
+                browse_results = browse_page2
+                browse_full = true
+            end
+        end
+        """
+    )
+
+
+class GoblinFlipV040BrowseAndGuardTests(unittest.TestCase):
+    def test_browse_multipage_scan_uses_live_minprice_and_qty(self):
+        lua, ns = _load_goblin()
+        _enable_browse_api(lua)
+        lua.execute(
+            """
+            register_item(11176, "梦境之尘", 1, 0, 7, 5, 1, 20)
+            register_item(11175, "强效虚空精华", 2, 0, 7, 5, 1, 20)
+            register_item(11178, "大块强光碎片", 3, 0, 7, 5, 1, 20)
+            register_item(2589, "亚麻布", 1, 25, 7, 5, 1, 20)
+            register_item(7935, "精制秘银胸甲", 2, 800, 4, 4, 48, 1)
+            browse_page1 = {
+                { itemKey = { itemID = 11176, itemLevel = 0, itemSuffix = 0 }, minPrice = 3174, totalQuantity = 5000 },
+                { itemKey = { itemID = 2589, itemLevel = 0, itemSuffix = 0 }, minPrice = 10, totalQuantity = 40 },
+            }
+            browse_page2 = {
+                { itemKey = { itemID = 11176, itemLevel = 0, itemSuffix = 0 }, minPrice = 3174, totalQuantity = 10252 },
+                { itemKey = { itemID = 2589, itemLevel = 0, itemSuffix = 0 }, minPrice = 10, totalQuantity = 40 },
+                { itemKey = { itemID = 11175, itemLevel = 0, itemSuffix = 0 }, minPrice = 5000, totalQuantity = 12 },
+                { itemKey = { itemID = 11178, itemLevel = 0, itemSuffix = 0 }, minPrice = 20000, totalQuantity = 8 },
+                { itemKey = { itemID = 7935, itemLevel = 48, itemSuffix = 0 }, minPrice = 2000, totalQuantity = 1 },
+            }
+            browse_results = browse_page1
+            browse_full = false
+            """
+        )
+        self.assertTrue(bool(ns.HasBrowseScanAPI()))
+        self.assertEqual(int(ns.GetScanCooldownRemaining()), 0)
+        self.assertTrue(ns.StartFullScan())
+        self.assertEqual(int(lua.globals().browse_query_called), 1)
+        self.assertGreaterEqual(int(lua.globals().browse_more_called), 1)
+        lua.execute("flush_timers(40)")
+        dust = ns.lastAggregates[11176]
+        self.assertEqual(int(dust.minUnit), 3174)
+        self.assertEqual(int(dust.totalQty), 10252)
+        self.assertEqual(str(dust.source), "browse")
+        self.assertEqual(int(dust.tiers[1].price), 3174)
+        self.assertEqual(int(dust.tiers[1].qty), 10252)
+        self.assertIsNone(dust.tiers[2])
+        kinds = [ns.lastDeals[i].kind for i in range(1, len(ns.lastDeals) + 1)]
+        self.assertIn("VENDOR", kinds)
+        self.assertIn("DISENCHANT", kinds)
+        self.assertNotIn("SNIPE", kinds)
+        self.assertNotIn("GAP", kinds)
+        self.assertEqual(str(ns.db.lastSnapshot[11176].source), "browse")
+        self.assertFalse(bool(ns.scanState.waiting))
+        self.assertTrue(ns.StartFullScan())
+
+    def test_hourly_price_history_dedupes_same_hour(self):
+        lua, ns = _load_goblin()
+        lua.execute(
+            """
+            register_item(2589, "亚麻布", 1, 25, 7, 5)
+            """
+        )
+        ns.BeginAggregation()
+        ns.IngestListing(
+            lua.table_from(
+                {
+                    "itemID": 2589,
+                    "name": "亚麻布",
+                    "count": 10,
+                    "quality": 1,
+                    "buyoutPrice": 400,
+                    "unitBuyout": 40,
+                    "vendorSellPrice": 25,
+                    "classID": 7,
+                }
+            )
+        )
+        aggregates = ns.FinalizeAggregates()
+        for scan_at in (1000, 1100, 1200, 1300):
+            ns.UpdatePriceHistory(ns.db, aggregates, scan_at)
+        hist = ns.db.priceHistory[2589]
+        samples = [int(hist.samples[i]) for i in range(1, len(hist.samples) + 1)]
+        self.assertEqual(samples, [40])
+        self.assertEqual(int(hist.seenScans), 1)
+        self.assertEqual(int(hist.lastHourBucket), 0)
+
+    def test_outlier_bait_wall_does_not_inflate_ref_unit(self):
+        lua, ns = _load_goblin()
+        samples = lua.table_from([70048, 64, 65, 66])
+        ref = int(ns.ComputeConservativeRefUnit(samples))
+        self.assertEqual(ref, 65)
+        self.assertLess(ref, 1000)
+
+    def test_snipe_rejects_single_sample_missing_tier2_and_tight_wall(self):
+        lua, ns = _load_goblin()
+        settings = _settings(lua)
+        book = _agg(
+            lua,
+            itemID=3661,
+            name="被毁坏的书籍",
+            quality=1,
+            classID=15,
+            listingCount=2,
+            totalQty=2,
+            medianUnit=7410000,
+            tiers=[(5, 1), (7410000, 1)],
+        )
+        single = lua.table_from({"seenScans": 1, "medianUnit": 7410000})
+        self.assertIsNone(ns.EvaluateSnipeDeal(book, single, settings))
+        snapshot_only = _agg(
+            lua,
+            itemID=3661,
+            name="被毁坏的书籍",
+            quality=1,
+            classID=15,
+            listingCount=1,
+            totalQty=1,
+            medianUnit=7410000,
+            tiers=[(5, 1)],
+        )
+        self.assertIsNone(ns.EvaluateSnipeDeal(snapshot_only, None, settings))
+
+        liferoot = _agg(
+            lua,
+            itemID=3357,
+            name="丧命草",
+            quality=1,
+            classID=7,
+            listingCount=1,
+            totalQty=20,
+            medianUnit=2000,
+            tiers=[(400, 20)],
+        )
+        history = lua.table_from({"seenScans": 3, "medianUnit": 2000})
+        self.assertIsNone(ns.EvaluateSnipeDeal(liferoot, history, settings))
+
+        mageweave = _agg(
+            lua,
+            itemID=4339,
+            name="魔纹布卷",
+            quality=1,
+            classID=7,
+            listingCount=2,
+            totalQty=20,
+            medianUnit=132000,
+            maxStack=10,
+            tiers=[(2148, 10), (2150, 10)],
+        )
+        wall_hist = lua.table_from({"seenScans": 3, "medianUnit": 132000})
+        self.assertIsNone(ns.EvaluateSnipeDeal(mageweave, wall_hist, settings))
+
+        genuine = _agg(
+            lua,
+            itemID=14001,
+            name="真抄底配方",
+            quality=2,
+            classID=9,
+            listingCount=2,
+            totalQty=2,
+            maxStack=1,
+            medianUnit=10000,
+            tiers=[(4000, 1), (9000, 1)],
+        )
+        deal = ns.EvaluateSnipeDeal(genuine, lua.table_from({"seenScans": 3, "medianUnit": 10000}), settings)
+        self.assertIsNotNone(deal)
+        self.assertEqual(deal.kind, "SNIPE")
+        self.assertEqual(int(deal.sellPrice), 8999)
+
+    def test_gap_and_snipe_exclude_green_armor_and_weapons(self):
+        lua, ns = _load_goblin()
+        settings = _settings(lua)
+        gun = _agg(
+            lua,
+            itemID=15325,
+            name="震击猎枪",
+            quality=2,
+            classID=2,
+            maxStack=1,
+            listingCount=6,
+            totalQty=12,
+            medianUnit=20000,
+            tiers=[(2000, 6), (8000, 6)],
+        )
+        robe = _agg(
+            lua,
+            itemID=3069,
+            name="优美长袍",
+            quality=2,
+            classID=4,
+            maxStack=1,
+            listingCount=6,
+            totalQty=12,
+            medianUnit=20000,
+            tiers=[(2000, 6), (8000, 6)],
+        )
+        history = lua.table_from({"seenScans": 3, "medianUnit": 20000})
+        self.assertFalse(bool(gun.hasRandomSuffix))
+        self.assertFalse(bool(robe.hasRandomSuffix))
+        self.assertIsNone(ns.EvaluateGapDeal(gun, history, settings))
+        self.assertIsNone(ns.EvaluateSnipeDeal(gun, history, settings))
+        self.assertIsNone(ns.EvaluateGapDeal(robe, history, settings))
+        self.assertIsNone(ns.EvaluateSnipeDeal(robe, history, settings))
+
+    def test_gap_history_caps_lone_overpriced_tier2(self):
+        lua, ns = _load_goblin()
+        settings = _settings(lua)
+        item_agg = _agg(
+            lua,
+            itemID=2776,
+            name="金矿石",
+            listingCount=4,
+            totalQty=12,
+            medianUnit=1800,
+            maxStack=20,
+            classID=7,
+            tiers=[(1000, 8), (5000, 4)],
+        )
+        history = lua.table_from({"seenScans": 2, "medianUnit": 1200})
+        deal = ns.EvaluateGapDeal(item_agg, history, settings)
+        self.assertIsNotNone(deal)
+        self.assertLessEqual(int(deal.sellPrice), int(1200 * 1.5))
+        self.assertLess(int(deal.sellPrice), 5000)
+
+    def test_flip_panel_runtime_renders_v040(self):
+        lua, ns = _load_goblin_with_panel()
+        lua.execute(
+            """
+            ns.lastDeals = {
+                {
+                    kind = "VENDOR", tag = "[卖店]", itemID = 2589, name = "亚麻布",
+                    buyQty = 20, count = 20, totalCost = 200, buyoutPrice = 200,
+                    unitBuyout = 10, vendorSellPrice = 25, netProfit = 300, refUnit = 25,
+                },
+                {
+                    kind = "DISENCHANT", tag = "[拆魔]", itemID = 7935, name = "精制秘银胸甲",
+                    buyQty = 1, count = 1, totalCost = 2000, buyoutPrice = 2000,
+                    unitBuyout = 2000, itemLevel = 48, gearLabel = "绿甲",
+                    expectedNet = 9000, netProfit = 7000, roiPct = 350, refUnit = 9000,
+                },
+            }
+            """
+        )
+        lua.execute("ns:InitFlipPanel(); ns:ShowFlipPanel(); ns:RefreshFlipPanel()")
+        self.assertEqual(str(ns.ADDON_VER), "0.4.0")
+        self.assertTrue(bool(ns.flipPanel.shown))
+        self.assertIn("全服扫描", str(ns.flipPanel.scanBtn.label.text))
+        rows = []
+        frames = lua.globals().created_frames
+        for i in range(1, len(frames) + 1):
+            frame = frames[i]
+            if frame.deal is not None and bool(frame.shown):
+                rows.append(frame)
+        line1 = [str(row.line1.text) for row in rows]
+        self.assertTrue(any("[卖店]" in text and "亚麻布" in text for text in line1), line1)
+        self.assertTrue(any("[拆魔]" in text and "精制秘银胸甲" in text for text in line1), line1)
+        toc = (REPO_ROOT / "GoblinFlip" / "GoblinFlip.toc").read_text(encoding="utf-8")
+        self.assertIn("## Version: 0.4.0", toc)
 
 
 if __name__ == "__main__":

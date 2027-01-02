@@ -4,7 +4,7 @@ local _, ns = ...
 -- GoblinFlip 拆魔期望值契约（纯函数，可供 Lua 5.1 单测直接调用）
 --
 -- 仅评估 quality == 2 的绿色护甲（classID 4）与武器（classID 2）。
--- 随机后缀装备（suffixID ~= 0）仍可拆魔；转卖 [抄底]/[断层] 才排除随机后缀。
+-- 随机后缀装备（suffixID ~= 0）仍可拆魔；绿色护甲/武器一律不走 [抄底]/[断层] 转卖。
 -- itemLevel 取 GetItemInfo 第 4 返回值，并写入聚合 bucket 与 lastSnapshot。
 --
 -- 材料编号已对照 ItemSparse.db2（build 1.60.1.71346，locale zhCN）：

@@ -607,7 +607,7 @@ def check_goblin_flip_contract(errors: list[str], root: str | None = None) -> No
         except OSError as exc:
             errors.append(f"[GOBLIN-FLIP] cannot read {rel}: {exc}")
     toc = texts.get("GoblinFlip/GoblinFlip.toc", "")
-    for needle in ("## Interface: 16001", "## Version: 0.3.2", "## SavedVariables: GoblinFlipDB"):
+    for needle in ("## Interface: 16001", "## Version: 0.4.0", "## SavedVariables: GoblinFlipDB"):
         if needle not in toc:
             errors.append(f"[GOBLIN-FLIP] GoblinFlip.toc missing {needle}")
     toc_files = [line.strip() for line in toc.splitlines() if line.strip() and not line.strip().startswith("#")]
@@ -714,6 +714,17 @@ def check_goblin_flip_contract(errors: list[str], root: str | None = None) -> No
         "GetNumReplicateItems",
         "GetReplicateItemInfo",
         "REPLICATE_ITEM_LIST_UPDATE",
+        "C_AuctionHouse.SendBrowseQuery",
+        "GetBrowseResults",
+        "HasFullBrowseResults",
+        "RequestMoreBrowseResults",
+        "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED",
+        "AUCTION_HOUSE_BROWSE_RESULTS_ADDED",
+        "AUCTION_HOUSE_THROTTLED_SYSTEM_READY",
+        "BROWSE_POLL_SEC",
+        "BROWSE_STALL_SEC",
+        "ComputeConservativeRefUnit",
+        "lastHourBucket",
         "secondUnitBuyout",
         "priceHistory",
         "lastSnapshot",
@@ -739,6 +750,7 @@ def check_goblin_flip_contract(errors: list[str], root: str | None = None) -> No
         "cheapestListing",
         "整理盘口",
         "BeginChunkedFinishScan",
+        "全服实时扫描中",
     ):
         if needle not in scanner:
             errors.append(f"[GOBLIN-FLIP] Scanner.lua missing required guard: {needle}")
@@ -761,8 +773,12 @@ def check_goblin_flip_contract(errors: list[str], root: str | None = None) -> No
         "EvaluateGapDeal",
         "EvaluateVendorSweep",
         "EvaluateDisenchantDeal",
+        "EvaluateSnipeDeal",
+        "IsGreenGearResaleBlocked",
         "t1Price * 6",
         "listingCount < 4",
+        "seen < 3",
+        "t2Price - 1",
         "IsNonStackable",
         "PassesDealProfitGates",
         "minUnitProfit",
@@ -776,7 +792,7 @@ def check_goblin_flip_contract(errors: list[str], root: str | None = None) -> No
         'HookScript("OnShow"',
         'HookScript("OnHide"',
         "扫硬通货",
-        "全服快照",
+        "全服扫描",
         "停止扫描",
         "卖店",
         "拆魔",
