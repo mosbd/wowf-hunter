@@ -16,7 +16,7 @@
       "path": "docs/engine-16001.md",
       "owner": "engine",
       "last_verified": "2027-01-02",
-      "content_sha256": "7db99692115c7c043529b2a545c98d2ac52c325fa5ee65790526b495c601f81f",
+      "content_sha256": "a547090115fe2bbc5cba69326461dd8cbc73e54838d68e98e473db9afa2db3b2",
       "source_build": "1.60.1.71346",
       "applies_to": [
         "HunterCoop",
@@ -47,7 +47,7 @@
       "path": "docs/roadmap.md",
       "owner": "planning",
       "last_verified": "2027-01-02",
-      "content_sha256": "fe00611b0abc1e805057a998f414b6dd56498a51498b824da0528d6c6bfffa54",
+      "content_sha256": "6054bd0ec63033d2ec188f94ec950a8424340ab86c1d89b73c2bbc6707843606",
       "source_build": "1.60.1.71346",
       "sources": [
         "https://wago.tools/db2/Map/csv?build=1.60.1.71346",

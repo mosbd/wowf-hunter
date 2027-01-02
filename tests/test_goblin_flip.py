@@ -49,7 +49,7 @@ function flush_timers(limit)
 end
 
 item_db = {}
-function register_item(id, name, quality, sell, classID, subClassID, itemLevel, maxStack)
+function register_item(id, name, quality, sell, classID, subClassID, itemLevel, maxStack, bindType)
     local stack = maxStack
     if stack == nil then
         if classID == 2 or classID == 4 or classID == 9 then
@@ -66,6 +66,7 @@ function register_item(id, name, quality, sell, classID, subClassID, itemLevel, 
         subClassID = subClassID,
         itemLevel = itemLevel or 1,
         maxStack = stack,
+        bindType = bindType or 0,
     }
 end
 getiteminfo_calls = 0
@@ -75,7 +76,7 @@ GetItemInfo = function(id)
     if not it then
         return nil
     end
-    return it.name, "item:" .. id, it.quality, it.itemLevel or 1, 1, "x", "y", it.maxStack or 20, "", 1, it.sell, it.classID, it.subClassID
+    return it.name, "item:" .. id, it.quality, it.itemLevel or 1, 1, "x", "y", it.maxStack or 20, "", 1, it.sell, it.classID, it.subClassID, it.bindType or 0
 end
 C_Item = {
     GetItemInfo = GetItemInfo,
@@ -256,6 +257,7 @@ def _load_goblin():
         ns.db.lastSnapshot = ns.db.lastSnapshot or {}
         ns.db.watchlistExtra = ns.db.watchlistExtra or {}
         ns.db.watchlistHidden = ns.db.watchlistHidden or {}
+        ns.db.nonVendorItems = ns.db.nonVendorItems or {}
         ns.db.lastScanAt = 0
         """
     )
@@ -290,6 +292,7 @@ def _agg(lua, **kwargs):
         "classID": kwargs.get("classID", 7),
         "itemLevel": kwargs.get("itemLevel", 1),
         "maxStack": kwargs.get("maxStack"),
+        "bindType": kwargs.get("bindType"),
         "hasRandomSuffix": kwargs.get("hasRandomSuffix", False),
         "minUnit": tiers[0][0],
         "minUnitBuyout": tiers[0][0],
@@ -1706,12 +1709,12 @@ class GoblinFlipPanelContractTests(unittest.TestCase):
         self.assertNotIn("AuctionHouseFrame,", panel)
         self.assertNotIn('SetScript("OnShow"', panel)
         toc = (REPO_ROOT / "GoblinFlip" / "GoblinFlip.toc").read_text(encoding="utf-8")
-        self.assertIn("## Version: 0.4.2", toc)
+        self.assertIn("## Version: 0.4.3", toc)
         self.assertIn("Watchlist.lua", toc)
         self.assertIn("Disenchant.lua", toc)
         self.assertIn("WatchlistScanner.lua", toc)
         core = (REPO_ROOT / "GoblinFlip" / "Core.lua").read_text(encoding="utf-8")
-        self.assertIn('ADDON_VER = "0.4.2"', core)
+        self.assertIn('ADDON_VER = "0.4.3"', core)
 
 
 def _use_v031_defaults(lua):
@@ -2336,7 +2339,7 @@ class GoblinFlipV040BrowseAndGuardTests(unittest.TestCase):
             """
         )
         lua.execute("ns:InitFlipPanel(); ns:ShowFlipPanel(); ns:RefreshFlipPanel()")
-        self.assertEqual(str(ns.ADDON_VER), "0.4.2")
+        self.assertEqual(str(ns.ADDON_VER), "0.4.3")
         self.assertTrue(bool(ns.flipPanel.shown))
         self.assertIn("全服扫描", str(ns.flipPanel.scanBtn.label.text))
         rows = []
@@ -2349,7 +2352,7 @@ class GoblinFlipV040BrowseAndGuardTests(unittest.TestCase):
         self.assertTrue(any("[卖店]" in text and "亚麻布" in text for text in line1), line1)
         self.assertTrue(any("[拆魔]" in text and "精制秘银胸甲" in text for text in line1), line1)
         toc = (REPO_ROOT / "GoblinFlip" / "GoblinFlip.toc").read_text(encoding="utf-8")
-        self.assertIn("## Version: 0.4.2", toc)
+        self.assertIn("## Version: 0.4.3", toc)
 
 
 def _enable_incremental_browse_api(lua):
@@ -2864,6 +2867,104 @@ class GoblinFlipV042BrowseVerifyTests(unittest.TestCase):
         printed = [str(msg) for msg in lua.globals().printed.values()]
         self.assertTrue(any("扫描完成" in msg for msg in printed), printed)
         self.assertFalse(any("精准复核" in msg for msg in printed), printed)
+
+
+class GoblinFlipV043NonVendorTests(unittest.TestCase):
+    def test_blind_powder_is_excluded_from_vendor_and_verify_candidates(self):
+        lua, ns = _load_goblin()
+        settings = _settings(lua)
+        blind = _agg(
+            lua,
+            itemID=5530,
+            name="致盲粉",
+            quality=1,
+            classID=0,
+            maxStack=20,
+            vendorSellPrice=125,
+            listingCount=1,
+            totalQty=20,
+            tiers=[(88, 20)],
+        )
+        linen = _agg(
+            lua,
+            itemID=2589,
+            name="亚麻布",
+            quality=1,
+            classID=7,
+            maxStack=20,
+            vendorSellPrice=125,
+            listingCount=1,
+            totalQty=20,
+            tiers=[(88, 20)],
+        )
+        self.assertTrue(bool(ns.IsNonVendorItem(5530, ns.db, blind)))
+        self.assertIsNone(ns.EvaluateVendorSweep(blind, settings))
+        self.assertIsNotNone(ns.EvaluateVendorSweep(linen, settings))
+        aggregates = lua.table_from({5530: blind, 2589: linen})
+        candidates = ns.CollectBrowseVerifyCandidates(aggregates, lua.table_from({}), settings)
+        ids = _candidate_ids(candidates)
+        self.assertNotIn(5530, ids)
+        self.assertIn(2589, ids)
+
+    def test_bind_on_pickup_is_excluded_from_vendor_deal(self):
+        lua, ns = _load_goblin()
+        settings = _settings(lua)
+        bop = _agg(
+            lua,
+            itemID=19019,
+            name="雷霆之怒",
+            quality=5,
+            classID=2,
+            maxStack=1,
+            bindType=1,
+            vendorSellPrice=125,
+            listingCount=1,
+            totalQty=20,
+            tiers=[(88, 20)],
+        )
+        self.assertTrue(bool(ns.IsNonVendorItem(19019, ns.db, bop)))
+        self.assertIsNone(ns.EvaluateVendorSweep(bop, settings))
+        lua.execute('register_item(19019, "雷霆之怒", 5, 125, 2, 7, 80, 1, 1)')
+        meta, pending = ns.LookupItemMeta(19019)
+        self.assertFalse(bool(pending))
+        self.assertEqual(int(meta.bindType), 1)
+        self.assertEqual(int(meta.vendorSellPrice), 125)
+
+    def test_slash_novendor_persists_and_filters_vendor_deals(self):
+        lua, ns = _load_goblin()
+        handler = lua.globals().SlashCmdList["GOBLINFLIP"]
+        item_agg = _agg(
+            lua,
+            itemID=12345,
+            name="测试卖店货",
+            quality=1,
+            classID=7,
+            maxStack=20,
+            vendorSellPrice=125,
+            listingCount=1,
+            totalQty=20,
+            tiers=[(88, 20)],
+        )
+        ns.lastAggregates = lua.table_from({12345: item_agg})
+        ns.RecomputeDeals()
+        self.assertIn(12345, _deal_item_ids(ns, "VENDOR"))
+        handler("novendor 12345")
+        self.assertTrue(bool(ns.db.nonVendorItems[12345]))
+        self.assertNotIn(12345, _deal_item_ids(ns, "VENDOR"))
+        handler("novendor list")
+        printed = [str(msg) for msg in lua.globals().printed.values()]
+        self.assertTrue(any("5530" in msg for msg in printed), printed)
+        self.assertTrue(any("12345" in msg for msg in printed), printed)
+        handler("novendor del 12345")
+        self.assertFalse(bool(ns.db.nonVendorItems[12345]))
+        self.assertIn(12345, _deal_item_ids(ns, "VENDOR"))
+        handler("help")
+        printed = [str(msg) for msg in lua.globals().printed.values()]
+        self.assertTrue(any("/gf novendor <物品ID>" in msg for msg in printed), printed)
+        handler("novendor del 5530")
+        printed = [str(msg) for msg in lua.globals().printed.values()]
+        self.assertTrue(any("内置不可卖店" in msg for msg in printed), printed)
+        self.assertTrue(bool(ns.IsNonVendorItem(5530, ns.db, None)))
 
 
 if __name__ == "__main__":
