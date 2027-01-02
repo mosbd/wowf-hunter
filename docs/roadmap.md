@@ -9,7 +9,7 @@
 * **SuiteShell**：`WowfHunterFrame` 四页签 + `/wh debug` 隔离调试台。
 * **`RareHunter` v0.9.0**：43 张经典野外图稀有/名宠、100 码雷达、3D 导航。
 * **`HunterCoop` v0.6.0**：任务对齐五视图；13–60 级 30 本全覆盖；战术坞与分装。
-* **`GoblinFlip` v0.4.3**：硬通货精扫 + `SendBrowseQuery` 全服实时扫描（按页增量摄入，`ReplicateItems` 仅回退）+ 浏览收尾后最多 40 件 `SendSearchQuery` 精准复核 + 30 金 `[卖店]` / `[拆魔]` / `[断层]` / `[抄底]`。内置不可卖店名单排除 `致盲粉`（5530）与拾取绑定物品，避免 1.60.1 热修后 `sellPrice` 未清零造成的假 `[卖店]`。
+* **`GoblinFlip` v0.4.4**：硬通货精扫 + `SendBrowseQuery` 全服实时扫描（按页增量摄入，`ReplicateItems` 仅回退）+ 浏览收尾后最多 40 件 `SendSearchQuery` 精准复核 + 30 金 `[卖店]` / `[拆魔]` / `[断层]` / `[抄底]`。内置不可卖店名单排除 `致盲粉`（5530）与拾取绑定物品，避免 1.60.1 热修后 `sellPrice` 未清零造成的假 `[卖店]`。精扫队列以 `0.05s` 间隔推进，限流时 `0.2s` 轮询，单件 `1.5s` 超时跳过，节奏交给 `IsThrottledMessageSystemReady()`。
 
 30 本数据在 `HunterCoop/CoopData.lua`。首领中文名以 `DungeonEncounter.db2`（`1.60.1.71346`）为准。奥卡兹监狱仅 1 张非空切片，`floors = {}`。原创本任务编号未核验，`quests = {}`。
 

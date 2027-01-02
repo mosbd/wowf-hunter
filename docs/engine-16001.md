@@ -38,7 +38,7 @@
     * 多层盘口深度走 `MakeItemKey` + `SendSearchQuery`（约 100 次/分钟，禁止用来扫全服）。商品读 `GetCommoditySearchResultInfo`（`unitPrice` + `quantity`）；非商品读 `GetItemSearchResultInfo`。`1.60.1` 分组非商品的 `buyoutAmount` 已是单件一口价，禁止再除以 `quantity`（例如 `14512` 的 `30016`）。浏览结果只有 `minPrice` / `totalQuantity` 一层，可能把纯竞标或 1 件薄货算进 `[卖店]` / `[拆魔]`，且无法给出 `[抄底]` / `[断层]` 所需的 `tier2`。全服浏览收尾后只对最多 40 件候选逐件 `SendSearchQuery` 复核；0 条一口价则丢弃该浏览桶，超时则保留浏览桶并继续队列。
     * `ReplicateItems` 仅作浏览接口缺失时的回退：商品切片可能截断或过期、服务端约每小时刷新、高峰期限流，且有约 15 分钟冷却。回退时 `GetReplicateItemInfo` 的可堆叠 `buyoutPrice` 是挂单总价，单价 `math.floor(buyoutPrice / count)`；`maxStack==1` 时 `buyoutPrice` 已是单件一口价。`QueryAuctionItems` 不存在。纯一口价，丢弃无 `buyoutPrice` 的挂单，不回退 `minBid`。
     * `C_Item.GetItemInfo` 第 11 返回值仍是 `sellPrice`，第 14 返回值是 `bindType`（`1` = 拾取绑定）。`1.60.1` 热修后 `致盲粉`（`itemID = 5530`）无法卖店，但 `sellPrice` 仍为 `125`，不能只凭卖店价判断可卖。GoblinFlip 用内置/用户不可卖店名单与 `bindType == 1` 排除假 `[卖店]`。
-    * 限流：`IsThrottledMessageSystemReady()` 为假时用 `C_Timer` 以 `0.3s–0.5s` 轮询重试，并同时监听 `AUCTION_HOUSE_THROTTLED_SYSTEM_READY`（该事件可能漏发或早到）。返回值先 `pcall` 再 `ns.IsSecret`。
+    * 限流：`IsThrottledMessageSystemReady()` 为假时用 `C_Timer` 轮询重试（精扫 `0.2s`，浏览补漏 `0.25s`），并同时监听 `AUCTION_HOUSE_THROTTLED_SYSTEM_READY`（该事件可能漏发或早到）。精扫件间隔 `0.05s`、单件超时 `1.5s`，真正节奏交给限流接口。返回值先 `pcall` 再 `ns.IsSecret`。
     * `Blizzard_AuctionHouseUI` 按需加载，仅在 `AUCTION_HOUSE_SHOW` 后惰性 `HookScript`。侧栏 `CreateFrame(..., UIParent)`，禁止 Parent / `SetScript` / 写字段到 `AuctionHouseFrame`。实现细节见 `GoblinFlip/*.lua` 顶部契约。
 13. **WorldMapFrame 污染**：禁止 `AddDataProvider`、`AddCanvasClickHandler`、对地图框 `SetScript`、向 `WorldMapFrame` / `ScrollContainer` / `GetCanvas()` 写字段，以及不安全代码调用 `ToggleWorldMap` / `ShowUIPanel(WorldMapFrame)`。覆盖层挂 `GetCanvas()`，监视帧挂 `UIParent`。打开任务详情只 `SetSelectedQuest` 并提示按 `L`；副本地图未开时提示按 `M`。
 
