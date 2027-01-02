@@ -22,7 +22,8 @@ local _, ns = ...
 --   0 条合格挂单、出价在途。在途锁在 ITEM_SEARCH_RESULTS_UPDATED /
 --   AUCTION_HOUSE_THROTTLED_SYSTEM_READY 或 BUY_INFLIGHT_TIMEOUT_SEC 后释放，
 --   避免永久卡住。
--- 低于卖店价的 PlaceBid 成功发出后，立刻 ns.EnqueueVendorItem 写入 vendorQueue。
+-- 低于卖店价的 PlaceBid 成功发出后，立刻 ns.EnqueueVendorItem 写入 vendorQueue，
+--   并 ns.NoteVendorQueueBought 把 remainingQty +1，供分批取信卖店时保留队列。
 -- 「下一件」只跳到 lastDeals 里下一条 [卖店]，不触发购买。
 -- 浮窗挂 UIParent，锚到 FlipPanel 下方或 AuctionHouseFrame 外侧，
 --   禁止 Parent / SetScript / 写字段到 AuctionHouseFrame。
@@ -536,6 +537,9 @@ function ns.ExecuteSafeBuyClick()
     local ok = pcall(api.PlaceBid, auctionID, buyoutAmount)
     if ns.EnqueueVendorItem and info.vendorSellPrice and buyoutAmount < info.vendorSellPrice then
         ns.EnqueueVendorItem(info.itemID, info.itemName, info.vendorSellPrice)
+    end
+    if ok and ns.NoteVendorQueueBought then
+        ns.NoteVendorQueueBought(info.itemID, 1)
     end
     if ns.NoteUserActivity then
         ns.NoteUserActivity()
