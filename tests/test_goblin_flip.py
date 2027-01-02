@@ -155,7 +155,20 @@ C_AuctionHouse = {
         end
         return rows[i]
     end,
+    PlaceBid = function(auctionID, buyoutAmount)
+        place_bid_calls = place_bid_calls or {}
+        place_bid_calls[#place_bid_calls + 1] = {
+            auctionID = auctionID,
+            buyoutAmount = buyoutAmount,
+        }
+    end,
 }
+
+player_money = 10000000
+GetMoney = function()
+    return player_money
+end
+place_bid_calls = {}
 
 AuctionHouseFrame = {
     shown = true,
@@ -223,6 +236,15 @@ CreateFrame = function(kind, name, parent)
     function frame:RegisterForDrag() end
     function frame:RegisterForClicks() end
     function frame:EnableMouseWheel() end
+    function frame:Enable() self.enabled = true end
+    function frame:Disable() self.enabled = false end
+    function frame:IsEnabled()
+        if self.enabled == nil then
+            return true
+        end
+        return self.enabled
+    end
+    function frame:SetEnabled(flag) self.enabled = flag and true or false end
     function frame:StartMoving() end
     function frame:StopMovingOrSizing() end
     function frame:GetPoint() return "CENTER", UIParent, "CENTER", 0, 0 end
@@ -271,7 +293,7 @@ def _load_goblin():
     lua.execute(GOBLIN_STUBS)
     lua.execute("ns = {}")
     loader = lua.eval("function(path, ns) assert(loadfile(path))(nil, ns) end")
-    for name in ("Core.lua", "Watchlist.lua", "Disenchant.lua", "Arbitrage.lua", "Scanner.lua", "WatchlistScanner.lua", "VendorSeller.lua"):
+    for name in ("Core.lua", "Watchlist.lua", "Disenchant.lua", "Arbitrage.lua", "Scanner.lua", "WatchlistScanner.lua", "VendorSeller.lua", "SafeBuy.lua"):
         loader(str(REPO_ROOT / "GoblinFlip" / name), lua.globals().ns)
     lua.execute(
         """
@@ -1767,13 +1789,14 @@ class GoblinFlipPanelContractTests(unittest.TestCase):
         self.assertNotIn("AuctionHouseFrame,", panel)
         self.assertNotIn('SetScript("OnShow"', panel)
         toc = (REPO_ROOT / "GoblinFlip" / "GoblinFlip.toc").read_text(encoding="utf-8")
-        self.assertIn("## Version: 0.5.3", toc)
+        self.assertIn("## Version: 0.5.4", toc)
         self.assertIn("Watchlist.lua", toc)
         self.assertIn("Disenchant.lua", toc)
         self.assertIn("WatchlistScanner.lua", toc)
         self.assertIn("VendorSeller.lua", toc)
+        self.assertIn("SafeBuy.lua", toc)
         core = (REPO_ROOT / "GoblinFlip" / "Core.lua").read_text(encoding="utf-8")
-        self.assertIn('ADDON_VER = "0.5.3"', core)
+        self.assertIn('ADDON_VER = "0.5.4"', core)
 
 
 def _use_v031_defaults(lua):
@@ -2399,7 +2422,7 @@ class GoblinFlipV040BrowseAndGuardTests(unittest.TestCase):
             """
         )
         lua.execute("ns:InitFlipPanel(); ns:ShowFlipPanel(); ns:RefreshFlipPanel()")
-        self.assertEqual(str(ns.ADDON_VER), "0.5.3")
+        self.assertEqual(str(ns.ADDON_VER), "0.5.4")
         self.assertTrue(bool(ns.flipPanel.shown))
         self.assertIn("全服扫描", str(ns.flipPanel.scanBtn.label.text))
         rows = []
@@ -2412,7 +2435,7 @@ class GoblinFlipV040BrowseAndGuardTests(unittest.TestCase):
         self.assertTrue(any("[卖店]" in text and "亚麻布" in text for text in line1), line1)
         self.assertTrue(any("[拆魔]" in text and "精制秘银胸甲" in text for text in line1), line1)
         toc = (REPO_ROOT / "GoblinFlip" / "GoblinFlip.toc").read_text(encoding="utf-8")
-        self.assertIn("## Version: 0.5.3", toc)
+        self.assertIn("## Version: 0.5.4", toc)
 
 
 def _enable_incremental_browse_api(lua):
@@ -3507,10 +3530,10 @@ class GoblinFlipV048PanelThresholdTests(unittest.TestCase):
 
     def test_panel_header_shows_loaded_version(self):
         lua, ns = self._ready_panel()
-        self.assertEqual(str(ns.VERSION), "0.5.3")
-        self.assertEqual(str(ns.ADDON_VER), "0.5.3")
-        self.assertIn("v0.5.3", str(ns.flipPanel.title.text))
-        self.assertIn("GoblinFlip v0.5.3", str(ns.flipPanel.title.text))
+        self.assertEqual(str(ns.VERSION), "0.5.4")
+        self.assertEqual(str(ns.ADDON_VER), "0.5.4")
+        self.assertIn("v0.5.4", str(ns.flipPanel.title.text))
+        self.assertIn("GoblinFlip v0.5.4", str(ns.flipPanel.title.text))
 
     def test_panel_shows_initial_minprofit_and_minunit_in_silver(self):
         lua, ns = self._ready_panel()
@@ -4270,9 +4293,13 @@ class GoblinFlipHeatmapTests(unittest.TestCase):
 
 VENDOR_BAG_STUBS = r"""
 NUM_BAG_SLOTS = 4
+NUM_TOTAL_EQUIPPED_BAG_SLOTS = 5
+Enum = Enum or {}
+Enum.BagIndex = Enum.BagIndex or { Backpack = 0, Bag_1 = 1, Bag_2 = 2, Bag_3 = 3, Bag_4 = 4, ReagentBag = 5 }
 bags = {}
 sold_slots = {}
-for bag = 0, 4 do
+reagent_bag_slots = 8
+for bag = 0, 5 do
     bags[bag] = {}
 end
 MerchantFrame = {
@@ -4296,6 +4323,9 @@ C_Container = {
     GetContainerNumSlots = function(bag)
         if bag == 0 then
             return 16
+        end
+        if bag == 5 then
+            return reagent_bag_slots
         end
         return 8
     end,
@@ -4719,6 +4749,57 @@ class GoblinFlipVendorSellerTests(unittest.TestCase):
         self.assertGreaterEqual(sold_attempts, 6)
         self.assertLessEqual(sold_attempts, 18)
 
+    def test_reagent_bag_queued_items_are_counted_and_sold(self):
+        lua, ns = _load_goblin_with_vendor()
+        lua.execute(
+            """
+            now_ts = 9000
+            register_item(2589, "亚麻布", 1, 50, 7, 5)
+            register_item(2592, "毛料", 1, 40, 7, 5)
+            ns.EnqueueVendorItem(2589, "亚麻布", 50)
+            ns.EnqueueVendorItem(2592, "毛料", 40)
+            set_bag_slot(0, 1, 2589, 2, false, false)
+            set_bag_slot(5, 1, 2592, 3, false, false)
+            reagent_bag_slots = 8
+            MerchantFrame.shown = true
+            """
+        )
+        slots, copper = ns.CollectEligibleVendorSlots()
+        self.assertEqual(len(slots), 2)
+        bags_seen = sorted(int(slots[i].bag) for i in range(1, len(slots) + 1))
+        self.assertEqual(bags_seen, [0, 5])
+        self.assertEqual(int(copper), 2 * 50 + 3 * 40)
+        _fire_vendor_event(ns, "MERCHANT_SHOW")
+        self.assertTrue(bool(ns.vendorSellerFrame.shown))
+        self.assertIn("卖捡漏货 (2格", str(ns.vendorSellerFrame.sellBtn.label.text))
+        ns.vendorSellerFrame.sellBtn.scripts["OnClick"]()
+        lua.execute("flush_timers(10)")
+        sold = _sold_item_ids(lua)
+        self.assertEqual(sold.count(2589), 1)
+        self.assertEqual(sold.count(2592), 1)
+        self.assertIsNone(lua.globals().bags[5][1])
+
+        lua.execute(
+            """
+            sold_slots = {}
+            bags[5][1] = {
+                itemID = 2592,
+                stackCount = 3,
+                isLocked = false,
+                hasNoValue = false,
+            }
+            reagent_bag_slots = 0
+            ns.EnqueueVendorItem(2592, "毛料", 40)
+            """
+        )
+        slots, copper = ns.CollectEligibleVendorSlots()
+        reagent_slots = [slots[i] for i in range(1, len(slots) + 1) if int(slots[i].bag) == 5]
+        self.assertEqual(reagent_slots, [])
+        ns.SellQueuedVendorItems()
+        lua.execute("flush_timers(10)")
+        self.assertEqual(_sold_item_ids(lua), [])
+        self.assertEqual(int(lua.globals().bags[5][1].itemID), 2592)
+
     def test_slash_vqueue_and_sell(self):
         lua, ns = _load_goblin_with_vendor()
         lua.execute(
@@ -4817,7 +4898,7 @@ class GoblinFlipTextBoundsTests(unittest.TestCase):
         self.assertTrue(_has_layout_point(lua, title, "RIGHT", panel.heatmapBtn, "LEFT", -6, 0))
         self.assertEqual(str(title.justifyH), "LEFT")
         self.assertFalse(bool(title.wordWrap))
-        self.assertIn("GoblinFlip v0.5.3", str(title.text))
+        self.assertIn("GoblinFlip v0.5.4", str(title.text))
 
     def test_vendor_sell_button_clamps_dynamic_label(self):
         lua, ns = _load_goblin_with_vendor()
@@ -4856,6 +4937,335 @@ class GoblinFlipTextBoundsTests(unittest.TestCase):
         self.assertTrue(_has_layout_point(lua, clear_label, "RIGHT", helper.clearBtn, "RIGHT", -4, 0))
         self.assertEqual(str(clear_label.justifyH), "CENTER")
         self.assertFalse(bool(clear_label.wordWrap))
+
+
+def _load_goblin_with_safebuy():
+    lua, ns = _load_goblin_with_panel()
+    lua.execute(
+        """
+        ns:InitFlipPanel()
+        ns:ShowFlipPanel()
+        ns:InitSafeBuy()
+        AuctionHouseFrame.shown = true
+        """
+    )
+    frame = ns.safeBuyEventFrame
+    frame.scripts["OnEvent"](frame, "AUCTION_HOUSE_SHOW")
+    return lua, ns
+
+
+def _place_bid_calls(lua):
+    calls = []
+    raw = lua.globals().place_bid_calls
+    if raw is None:
+        return calls
+    for i in range(1, len(raw) + 1):
+        row = raw[i]
+        calls.append((int(row.auctionID), int(row.buyoutAmount)))
+    return calls
+
+
+def _fire_safebuy(ns, event, arg1=None):
+    frame = ns.safeBuyEventFrame
+    frame.scripts["OnEvent"](frame, event, arg1)
+
+
+class GoblinFlipSafeBuyTests(unittest.TestCase):
+    def _ready_ray(self, extra_lua=""):
+        lua, ns = _load_goblin_with_safebuy()
+        lua.execute(
+            """
+            register_item(4388, "退化射线", 1, 1000, 7, 3, 1, 1, 0)
+            ns.db.minUnitProfit = 0
+            ns.db.minProfit = 0
+            ns.db.minProfitCopper = 0
+            player_money = 100000
+            place_bid_calls = {}
+            item_results[4388] = {
+                { auctionID = 101, buyoutAmount = 993, quantity = 1, containsOwnerItem = false },
+                { auctionID = 102, buyoutAmount = 987, quantity = 1, containsOwnerItem = false },
+                { auctionID = 103, buyoutAmount = 990, quantity = 1, containsOwnerItem = false },
+                { auctionID = 104, buyoutAmount = 0, quantity = 1, containsOwnerItem = false, minBid = 900 },
+                { auctionID = 105, buyoutAmount = 988, quantity = 1, containsOwnerItem = true },
+            }
+            """
+            + extra_lua
+        )
+        ns.SetSafeBuyItemID(4388, "退化射线")
+        _fire_safebuy(
+            ns,
+            "ITEM_SEARCH_RESULTS_UPDATED",
+            lua.table_from({"itemID": 4388, "itemLevel": 0, "itemSuffix": 0, "battlePetSpeciesID": 0}),
+        )
+        return lua, ns
+
+    def test_cheapest_eligible_listing_skips_ineligible_rows(self):
+        lua, ns = self._ready_ray()
+        cheapest, eligible, info = ns.FindCheapestSafeBuyListing(
+            lua.table_from({"itemID": 4388, "itemLevel": 0, "itemSuffix": 0})
+        )
+        self.assertIsNotNone(cheapest)
+        self.assertEqual(int(cheapest.auctionID), 102)
+        self.assertEqual(int(cheapest.buyoutAmount), 987)
+        self.assertEqual(int(cheapest.unitProfit), 13)
+        self.assertEqual(len(eligible), 3)
+        self.assertTrue(bool(info.nonStackable))
+        ids = [int(eligible[i].auctionID) for i in range(1, len(eligible) + 1)]
+        self.assertEqual(ids, [102, 103, 101])
+
+    def test_filters_nonvendor_price_profit_money_and_cap(self):
+        lua, ns = self._ready_ray()
+        lua.execute(
+            """
+            register_item(5530, "致盲粉", 1, 125, 0, 0, 1, 20, 0)
+            register_item(19019, "雷霆之怒", 5, 1000, 2, 7, 80, 1, 1)
+            """
+        )
+        ns.db.minUnitProfit = 20
+        cheapest, eligible, _ = ns.FindCheapestSafeBuyListing(
+            lua.table_from({"itemID": 4388})
+        )
+        self.assertIsNone(cheapest)
+        self.assertEqual(len(eligible), 0)
+
+        ns.db.minUnitProfit = 0
+        lua.globals().player_money = 980
+        cheapest, eligible, _ = ns.FindCheapestSafeBuyListing(lua.table_from({"itemID": 4388}))
+        self.assertEqual(len(eligible), 0)
+
+        lua.globals().player_money = 100000
+        ns.db.capitalCopper = 10000
+        ns.db.maxSingleRatio = 0.05
+        cheapest, eligible, _ = ns.FindCheapestSafeBuyListing(lua.table_from({"itemID": 4388}))
+        self.assertEqual(len(eligible), 0)
+
+        ns.db.capitalCopper = 300000
+        ns.db.maxSingleRatio = 0.30
+        lua.execute(
+            """
+            item_results[4388] = {
+                { auctionID = 201, buyoutAmount = 1000, quantity = 1, containsOwnerItem = false },
+                { auctionID = 202, buyoutAmount = 1001, quantity = 1, containsOwnerItem = false },
+            }
+            """
+        )
+        cheapest, eligible, _ = ns.FindCheapestSafeBuyListing(lua.table_from({"itemID": 4388}))
+        self.assertIsNone(cheapest)
+
+        ns.SetSafeBuyItemID(5530, "致盲粉")
+        lua.execute(
+            """
+            item_results[5530] = {
+                { auctionID = 301, buyoutAmount = 10, quantity = 1, containsOwnerItem = false },
+            }
+            """
+        )
+        cheapest, eligible, info = ns.FindCheapestSafeBuyListing(lua.table_from({"itemID": 5530}))
+        self.assertFalse(bool(info.nonStackable))
+        self.assertEqual(len(eligible), 0)
+
+        ns.SetSafeBuyItemID(19019, "雷霆之怒")
+        lua.execute(
+            """
+            item_results[19019] = {
+                { auctionID = 401, buyoutAmount = 100, quantity = 1, containsOwnerItem = false },
+            }
+            """
+        )
+        cheapest, eligible, _ = ns.FindCheapestSafeBuyListing(lua.table_from({"itemID": 19019}))
+        self.assertEqual(len(eligible), 0)
+
+    def test_one_click_places_one_bid_and_locks_until_refresh(self):
+        lua, ns = self._ready_ray()
+        self.assertTrue(bool(ns.safeBuyFrame.buyBtn.enabled))
+        ns.safeBuyFrame.buyBtn.scripts["OnClick"]()
+        self.assertEqual(_place_bid_calls(lua), [(102, 987)])
+        self.assertTrue(bool(ns.IsSafeBuyInFlight()))
+        self.assertFalse(bool(ns.safeBuyFrame.buyBtn.enabled))
+        ns.safeBuyFrame.buyBtn.scripts["OnClick"]()
+        ns.ExecuteSafeBuyClick()
+        self.assertEqual(_place_bid_calls(lua), [(102, 987)])
+
+        lua.execute(
+            """
+            item_results[4388] = {
+                { auctionID = 103, buyoutAmount = 990, quantity = 1, containsOwnerItem = false },
+                { auctionID = 101, buyoutAmount = 993, quantity = 1, containsOwnerItem = false },
+            }
+            """
+        )
+        _fire_safebuy(
+            ns,
+            "ITEM_SEARCH_RESULTS_UPDATED",
+            lua.table_from({"itemID": 4388, "itemLevel": 0, "itemSuffix": 0}),
+        )
+        self.assertFalse(bool(ns.IsSafeBuyInFlight()))
+        self.assertTrue(bool(ns.safeBuyFrame.buyBtn.enabled))
+        ns.ExecuteSafeBuyClick()
+        self.assertEqual(_place_bid_calls(lua), [(102, 987), (103, 990)])
+
+    def test_inflight_lock_releases_on_throttle_ready_and_timeout(self):
+        lua, ns = self._ready_ray()
+        ns.ExecuteSafeBuyClick()
+        self.assertTrue(bool(ns.IsSafeBuyInFlight()))
+        _fire_safebuy(ns, "AUCTION_HOUSE_THROTTLED_SYSTEM_READY")
+        self.assertFalse(bool(ns.IsSafeBuyInFlight()))
+
+        lua.execute("place_bid_calls = {}")
+        lua.execute(
+            """
+            item_results[4388] = {
+                { auctionID = 102, buyoutAmount = 987, quantity = 1, containsOwnerItem = false },
+            }
+            """
+        )
+        ns.ExecuteSafeBuyClick()
+        self.assertEqual(_place_bid_calls(lua), [(102, 987)])
+        self.assertTrue(bool(ns.IsSafeBuyInFlight()))
+        lua.execute("flush_timers(5)")
+        self.assertFalse(bool(ns.IsSafeBuyInFlight()))
+
+        lua.execute("place_bid_calls = {}")
+        lua.execute(
+            """
+            item_results[4388] = {
+                { auctionID = 501, buyoutAmount = 987, quantity = 1, containsOwnerItem = false },
+            }
+            """
+        )
+        ns.ExecuteSafeBuyClick()
+        self.assertTrue(bool(ns.IsSafeBuyInFlight()))
+        delays = [float(v) for v in lua.globals().timer_delays.values()]
+        self.assertIn(2.5, delays)
+        lua.execute("flush_timers(5)")
+        self.assertFalse(bool(ns.IsSafeBuyInFlight()))
+        self.assertTrue(bool(ns.safeBuyFrame.buyBtn.enabled))
+
+    def test_price_guard_locks_when_listings_exhausted_or_price_rises(self):
+        lua, ns = self._ready_ray()
+        self.assertTrue(bool(ns.GetSafeBuyState().canBuy))
+        lua.execute(
+            """
+            item_results[4388] = {
+                { auctionID = 601, buyoutAmount = 1000, quantity = 1, containsOwnerItem = false },
+                { auctionID = 602, buyoutAmount = 1200, quantity = 1, containsOwnerItem = false },
+            }
+            """
+        )
+        _fire_safebuy(
+            ns,
+            "ITEM_SEARCH_RESULTS_UPDATED",
+            lua.table_from({"itemID": 4388}),
+        )
+        state = ns.GetSafeBuyState()
+        self.assertFalse(bool(state.canBuy))
+        self.assertEqual(str(state.reason), "none")
+        self.assertFalse(bool(ns.safeBuyFrame.buyBtn.enabled))
+        ns.ExecuteSafeBuyClick()
+        self.assertEqual(_place_bid_calls(lua), [])
+
+        lua.execute("item_results[4388] = {}")
+        _fire_safebuy(ns, "ITEM_SEARCH_RESULTS_UPDATED", lua.table_from({"itemID": 4388}))
+        self.assertFalse(bool(ns.safeBuyFrame.buyBtn.enabled))
+        self.assertIn("无可买挂单", str(ns.safeBuyFrame.status.text))
+
+    def test_purchase_enqueues_vendor_queue(self):
+        lua, ns = self._ready_ray()
+        ns.ExecuteSafeBuyClick()
+        self.assertEqual(int(ns.db.vendorQueue[4388].unitVendor), 1000)
+        self.assertEqual(str(ns.db.vendorQueue[4388].name), "退化射线")
+
+    def test_next_vendor_deal_navigates_last_deals(self):
+        lua, ns = self._ready_ray()
+        lua.execute(
+            """
+            ns.lastDeals = {
+                { kind = "VENDOR", tag = "[卖店]", itemID = 4388, name = "退化射线" },
+                { kind = "DISENCHANT", tag = "[拆魔]", itemID = 7935, name = "精制秘银胸甲" },
+                { kind = "VENDOR", tag = "[卖店]", itemID = 2589, name = "亚麻布" },
+                { kind = "VENDOR", tag = "[卖店]", itemID = 2592, name = "毛料" },
+            }
+            search_queries = {}
+            """
+        )
+        ns.safeBuyFrame.nextBtn.scripts["OnClick"]()
+        self.assertEqual(int(ns.GetSafeBuyState().itemID), 2589)
+        queries = [int(x) for x in lua.globals().search_queries.values()]
+        self.assertEqual(queries[-1], 2589)
+        ok, item_id = ns.JumpToNextVendorDeal()
+        self.assertTrue(bool(ok))
+        self.assertEqual(int(item_id), 2592)
+        ok, item_id = ns.JumpToNextVendorDeal()
+        self.assertTrue(bool(ok))
+        self.assertEqual(int(item_id), 4388)
+
+    def test_closed_ah_and_stackable_view_disable_buy(self):
+        lua, ns = self._ready_ray()
+        lua.execute(
+            """
+            register_item(2589, "亚麻布", 1, 25, 7, 5, 1, 20, 0)
+            item_results[2589] = {
+                { auctionID = 701, buyoutAmount = 10, quantity = 20, containsOwnerItem = false },
+            }
+            """
+        )
+        ns.SetSafeBuyItemID(2589, "亚麻布")
+        _fire_safebuy(ns, "ITEM_SEARCH_RESULTS_UPDATED", lua.table_from({"itemID": 2589}))
+        self.assertFalse(bool(ns.GetSafeBuyState().canBuy))
+        self.assertEqual(str(ns.GetSafeBuyState().reason), "stackable")
+        self.assertFalse(bool(ns.safeBuyFrame.buyBtn.enabled))
+
+        lua.globals().AuctionHouseFrame.shown = False
+        _fire_safebuy(ns, "AUCTION_HOUSE_CLOSED")
+        self.assertFalse(bool(ns.safeBuyFrame.shown))
+        ns.ExecuteSafeBuyClick()
+        self.assertEqual(_place_bid_calls(lua), [])
+
+    def test_safe_buy_bar_clamps_dynamic_text(self):
+        lua, ns = self._ready_ray()
+        bar = ns.safeBuyFrame
+        self.assertEqual(int(bar.width), 332)
+        self.assertEqual(int(bar.height), 58)
+        self.assertTrue(_has_layout_point(lua, bar.status, "TOPLEFT", bar, "TOPLEFT", 8, -6))
+        self.assertTrue(_has_layout_point(lua, bar.status, "TOPRIGHT", bar, "TOPRIGHT", -8, -6))
+        self.assertEqual(str(bar.status.justifyH), "LEFT")
+        self.assertFalse(bool(bar.status.wordWrap))
+        self.assertIn("退化射线", str(bar.status.text))
+        self.assertIn("余3", str(bar.status.text))
+        buy_label = bar.buyBtn.label
+        self.assertTrue(_has_layout_point(lua, buy_label, "LEFT", bar.buyBtn, "LEFT", 4, 0))
+        self.assertTrue(_has_layout_point(lua, buy_label, "RIGHT", bar.buyBtn, "RIGHT", -4, 0))
+        self.assertEqual(str(buy_label.justifyH), "CENTER")
+        self.assertFalse(bool(buy_label.wordWrap))
+        self.assertIn("安全买 1 件", str(buy_label.text))
+        next_label = bar.nextBtn.label
+        self.assertTrue(_has_layout_point(lua, next_label, "LEFT", bar.nextBtn, "LEFT", 4, 0))
+        self.assertTrue(_has_layout_point(lua, next_label, "RIGHT", bar.nextBtn, "RIGHT", -4, 0))
+        self.assertFalse(bool(next_label.wordWrap))
+        self.assertEqual(str(next_label.text), "下一件")
+        lua.execute('register_item(4388, "超级超级超级长的退化射线测试名称防止溢出", 1, 1000, 7, 3, 1, 1, 0)')
+        ns.RefreshSafeBuyBar()
+        self.assertFalse(bool(bar.status.wordWrap))
+        self.assertFalse(bool(buy_label.wordWrap))
+
+    def test_decimal_silver_slash_and_minprofit_sync(self):
+        lua, ns = _load_goblin()
+        handler = lua.globals().SlashCmdList["GOBLINFLIP"]
+        handler("minprofit 0.5")
+        handler("minunit 0.5")
+        self.assertEqual(int(ns.db.minProfit), 50)
+        self.assertEqual(int(ns.db.minProfitCopper), 50)
+        self.assertEqual(int(ns.db.minUnitProfit), 50)
+        handler("minprofit 0")
+        self.assertEqual(int(ns.db.minProfit), 0)
+        self.assertEqual(int(ns.db.minProfitCopper), 0)
+        ns.db.minProfit = 1234
+        ns.db.minProfitCopper = 9
+        ns.SanitizeDB(ns.db)
+        self.assertEqual(int(ns.db.minProfit), 1234)
+        self.assertEqual(int(ns.db.minProfitCopper), 1234)
+        printed = [str(msg) for msg in lua.globals().printed.values()]
+        self.assertTrue(any("最低总利润已设为" in msg for msg in printed), printed)
 
 
 if __name__ == "__main__":

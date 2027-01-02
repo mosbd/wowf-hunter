@@ -595,6 +595,7 @@ def check_goblin_flip_contract(errors: list[str], root: str | None = None) -> No
         "GoblinFlip/Arbitrage.lua",
         "GoblinFlip/FlipPanel.lua",
         "GoblinFlip/VendorSeller.lua",
+        "GoblinFlip/SafeBuy.lua",
     )
     texts: dict[str, str] = {}
     for rel in required_files:
@@ -608,11 +609,11 @@ def check_goblin_flip_contract(errors: list[str], root: str | None = None) -> No
         except OSError as exc:
             errors.append(f"[GOBLIN-FLIP] cannot read {rel}: {exc}")
     toc = texts.get("GoblinFlip/GoblinFlip.toc", "")
-    for needle in ("## Interface: 16001", "## Version: 0.5.3", "## SavedVariables: GoblinFlipDB"):
+    for needle in ("## Interface: 16001", "## Version: 0.5.4", "## SavedVariables: GoblinFlipDB"):
         if needle not in toc:
             errors.append(f"[GOBLIN-FLIP] GoblinFlip.toc missing {needle}")
     toc_files = [line.strip() for line in toc.splitlines() if line.strip() and not line.strip().startswith("#")]
-    for lua_name in ("Core.lua", "Watchlist.lua", "Disenchant.lua", "Arbitrage.lua", "Scanner.lua", "WatchlistScanner.lua", "FlipPanel.lua", "VendorSeller.lua"):
+    for lua_name in ("Core.lua", "Watchlist.lua", "Disenchant.lua", "Arbitrage.lua", "Scanner.lua", "WatchlistScanner.lua", "FlipPanel.lua", "VendorSeller.lua", "SafeBuy.lua"):
         if lua_name not in toc_files:
             errors.append(f"[GOBLIN-FLIP] GoblinFlip.toc must list {lua_name}")
     if "Disenchant.lua" in toc_files and "Arbitrage.lua" in toc_files:
@@ -648,6 +649,8 @@ def check_goblin_flip_contract(errors: list[str], root: str | None = None) -> No
         'cmd == "vqueue"',
         'cmd == "sell"',
         "InitVendorSeller",
+        "InitSafeBuy",
+        "minProfitCopper = db.minProfit",
     ):
         if needle not in core:
             errors.append(f"[GOBLIN-FLIP] Core.lua missing required guard: {needle}")
@@ -871,6 +874,8 @@ def check_goblin_flip_contract(errors: list[str], root: str | None = None) -> No
         "SetHeatmapAuto",
         "EnqueueVendorItem",
         'deal.kind == "VENDOR"',
+        "function ns.SearchAuctionItem",
+        "SetSafeBuyItemID",
     ):
         if needle not in panel:
             errors.append(f"[GOBLIN-FLIP] FlipPanel.lua missing required guard: {needle}")
@@ -905,13 +910,48 @@ def check_goblin_flip_contract(errors: list[str], root: str | None = None) -> No
         "卖捡漏货",
         'CreateFrame("Frame", "GoblinFlipVendorSellerFrame", _G.UIParent)',
         "MerchantFrame",
+        "NUM_TOTAL_EQUIPPED_BAG_SLOTS",
+        "ReagentBag",
     ):
         if needle not in seller:
             errors.append(f"[GOBLIN-FLIP] VendorSeller.lua missing required guard: {needle}")
-    if "COMBAT_LOG_EVENT_UNFILTERED" in panel or "COMBAT_LOG_EVENT_UNFILTERED" in scanner or "COMBAT_LOG_EVENT_UNFILTERED" in seller:
+    safebuy = texts.get("GoblinFlip/SafeBuy.lua", "")
+    for needle in (
+        "function ns.CollectSafeBuyListings",
+        "function ns.FindCheapestSafeBuyListing",
+        "function ns.ExecuteSafeBuyClick",
+        "function ns.JumpToNextVendorDeal",
+        "function ns:InitSafeBuy",
+        "C_AuctionHouse.PlaceBid",
+        "GetNumItemSearchResults",
+        "GetItemSearchResultInfo",
+        "ITEM_SEARCH_RESULTS_UPDATED",
+        "AUCTION_HOUSE_THROTTLED_SYSTEM_READY",
+        "containsOwnerItem",
+        "buyoutAmount",
+        "ns.IsSecret",
+        "ns.IsNonVendorItem",
+        "ns.EnqueueVendorItem",
+        "安全买 1 件",
+        "下一件",
+        "BUY_INFLIGHT_TIMEOUT_SEC",
+        "local BUY_INFLIGHT_TIMEOUT_SEC = 2.5",
+        'CreateFrame("Frame", "GoblinFlipSafeBuyFrame", _G.UIParent)',
+        "maxSingleBuy",
+        "GetMoney",
+    ):
+        if needle not in safebuy:
+            errors.append(f"[GOBLIN-FLIP] SafeBuy.lua missing required guard: {needle}")
+    if "COMBAT_LOG_EVENT_UNFILTERED" in panel or "COMBAT_LOG_EVENT_UNFILTERED" in scanner or "COMBAT_LOG_EVENT_UNFILTERED" in seller or "COMBAT_LOG_EVENT_UNFILTERED" in safebuy:
         errors.append("[GOBLIN-FLIP] GoblinFlip must not use COMBAT_LOG_EVENT_UNFILTERED")
     if 'CreateFrame("Frame"' in seller and "MerchantFrame)" in seller:
         errors.append("[GOBLIN-FLIP] VendorSeller.lua must not parent the helper frame to MerchantFrame")
+    if 'CreateFrame("Frame"' in safebuy and "AuctionHouseFrame)" in safebuy:
+        errors.append("[GOBLIN-FLIP] SafeBuy.lua must not parent the helper frame to AuctionHouseFrame")
+    if "PlaceBid" in safebuy and "C_Timer.After" in safebuy:
+        # PlaceBid 只能出现在点击路径；超时回调只释放在途锁。
+        if "api.PlaceBid" not in safebuy:
+            errors.append("[GOBLIN-FLIP] SafeBuy.lua must call C_AuctionHouse.PlaceBid from the click path")
 
 
 def check_quest_align_contract(errors: list[str], root: str | None = None) -> None:

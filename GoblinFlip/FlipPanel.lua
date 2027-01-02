@@ -206,7 +206,7 @@ local function DriveNativeSearchBar(itemName)
     return false
 end
 
-local function SearchAuctionItem(itemID, itemName)
+function ns.SearchAuctionItem(itemID, itemName)
     -- 先走原生搜索栏，让拍卖行界面真正切到该物品；再补一次精确 itemKey 查询。
     local navigated = DriveNativeSearchBar(itemName)
     local ah = _G.C_AuctionHouse
@@ -442,6 +442,9 @@ end
 
 function ns:RefreshFlipPanel()
     RefreshRows()
+    if ns.RefreshSafeBuyBar then
+        ns.RefreshSafeBuyBar()
+    end
 end
 
 local function AnchorPanel()
@@ -512,11 +515,17 @@ function ns:ShowFlipPanel()
     AnchorPanel()
     panel:Show()
     RefreshRows()
+    if ns.RefreshSafeBuyBar then
+        ns.RefreshSafeBuyBar()
+    end
 end
 
 function ns:HideFlipPanel()
     if panel then
         panel:Hide()
+    end
+    if ns.RefreshSafeBuyBar then
+        ns.RefreshSafeBuyBar()
     end
 end
 
@@ -584,7 +593,10 @@ local function CreateRow(parent, slot)
         if deal.kind == "VENDOR" and ns.EnqueueVendorItem then
             ns.EnqueueVendorItem(deal.itemID, deal.name, deal.vendorSellPrice)
         end
-        SearchAuctionItem(deal.itemID, deal.name)
+        if ns.SetSafeBuyItemID then
+            ns.SetSafeBuyItemID(deal.itemID, deal.name)
+        end
+        ns.SearchAuctionItem(deal.itemID, deal.name)
     end)
     row:EnableMouseWheel(true)
     row:SetScript("OnMouseWheel", function(_, delta)
@@ -614,6 +626,9 @@ function ns:InitFlipPanel()
     panel:SetScript("OnDragStop", function(self)
         self:StopMovingOrSizing()
         SavePanelPosition()
+        if ns.RefreshSafeBuyBar then
+            ns.RefreshSafeBuyBar()
+        end
     end)
     panel:Hide()
 

@@ -14,6 +14,9 @@ local _, ns = ...
 --   连续 3 次格子数不下降则停止，避免商人限流后空转。
 -- 浮窗挂 UIParent，只锚到 MerchantFrame 外侧，禁止改 MerchantFrame 内部。
 -- isLocked / hasNoValue 为 nil 视为未锁定、有卖店价；仅秘密值丢弃该格。
+-- 背包扫描覆盖 0 .. maxBag：NUM_BAG_SLOTS 只有普通背包 4，材料包是
+--   Enum.BagIndex.ReagentBag / NUM_TOTAL_EQUIPPED_BAG_SLOTS（1.60.1 为 5）。
+--   未装备材料包时 GetContainerNumSlots(5) 为 0 / nil / 秘密值，按 0 格跳过。
 -- ============================================================================
 
 local QUEUE_TTL_SEC = 86400
@@ -172,11 +175,22 @@ local function MerchantIsOpen()
 end
 
 local function MaxBagIndex()
+    local total = SafeNumber(_G.NUM_TOTAL_EQUIPPED_BAG_SLOTS)
+    if total and total >= 5 then
+        return math.floor(total)
+    end
+    local reagent = nil
+    if type(_G.Enum) == "table" and type(_G.Enum.BagIndex) == "table" then
+        reagent = SafeNumber(_G.Enum.BagIndex.ReagentBag)
+    end
+    if reagent and reagent >= 5 then
+        return math.floor(reagent)
+    end
     local n = SafeNumber(_G.NUM_BAG_SLOTS)
     if n and n >= 0 then
-        return math.floor(n)
+        return math.max(5, math.floor(n) + 1)
     end
-    return 4
+    return 5
 end
 
 local function ContainerNumSlots(bag)
