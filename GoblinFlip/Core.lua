@@ -3,7 +3,7 @@ local addonName, ns = ...
 -- GoblinFlip 核心：SavedVariables 默认值、秘密值守卫、货币格式化与斜杠指令。
 -- 本插件独立于 RareHunter / HunterCoop，不写入 WowfHunterFrame 四页签顶栏。
 
-local ADDON_VER = "0.5.3"
+local ADDON_VER = "0.5.4"
 ns.ADDON_VER = ADDON_VER
 ns.VERSION = ADDON_VER
 
@@ -82,12 +82,16 @@ function ns.SanitizeDB(db)
     elseif db.maxSingleRatio > 1 then
         db.maxSingleRatio = 1
     end
-    db.minProfitCopper = math.max(1, math.floor(tonumber(db.minProfitCopper) or DEFAULTS.minProfitCopper))
     if db.minProfit == nil then
-        db.minProfit = DEFAULTS.minProfit
+        if db.minProfitCopper ~= nil then
+            db.minProfit = math.max(0, math.floor(tonumber(db.minProfitCopper) or DEFAULTS.minProfit))
+        else
+            db.minProfit = DEFAULTS.minProfit
+        end
     else
         db.minProfit = math.max(0, math.floor(tonumber(db.minProfit) or DEFAULTS.minProfit))
     end
+    db.minProfitCopper = db.minProfit
     if db.minUnitProfit == nil then
         db.minUnitProfit = DEFAULTS.minUnitProfit
     else
@@ -245,6 +249,9 @@ local function ApplyProfitCopper(field, copper)
         return false
     end
     ns.db[field] = math.max(0, math.floor(copper))
+    if field == "minProfit" then
+        ns.db.minProfitCopper = ns.db.minProfit
+    end
     ns.SanitizeDB(ns.db)
     RefreshDealViews()
     return true
@@ -321,10 +328,14 @@ local function ParseSilverArg(rest)
         return nil, true
     end
     local silver = tonumber(rest)
-    if silver == nil or silver < 0 or silver ~= math.floor(silver) then
+    if silver == nil or silver < 0 then
         return nil, false
     end
     return silver, true
+end
+
+local function SilverArgToCopper(silver)
+    return math.max(0, math.floor((tonumber(silver) or 0) * 100 + 0.5))
 end
 
 local function EnsureNonVendorTable(db)
@@ -478,7 +489,7 @@ local function HandleSlash(msg)
     if cmd == "minprofit" then
         local silver, ok = ParseSilverArg(rest)
         if not ok then
-            ns:Print("用法：|cffffd100/gf minprofit <银数>|r，0 或正整数")
+            ns:Print("用法：|cffffd100/gf minprofit <银数>|r，0 或正数，可带小数")
             return
         end
         if not ns.db then
@@ -489,14 +500,14 @@ local function HandleSlash(msg)
             ns:Print("当前最低总利润 " .. ns.FormatMoney(ns.db.minProfit or DEFAULTS.minProfit) .. "。用法 /gf minprofit <银数>")
             return
         end
-        ns.SetMinProfitCopper(silver * 100)
+        ns.SetMinProfitCopper(SilverArgToCopper(silver))
         ns:Print("最低总利润已设为 " .. ns.FormatMoney(ns.db.minProfit))
         return
     end
     if cmd == "minunit" then
         local silver, ok = ParseSilverArg(rest)
         if not ok then
-            ns:Print("用法：|cffffd100/gf minunit <银数>|r，0 或正整数")
+            ns:Print("用法：|cffffd100/gf minunit <银数>|r，0 或正数，可带小数")
             return
         end
         if not ns.db then
@@ -507,7 +518,7 @@ local function HandleSlash(msg)
             ns:Print("当前非堆叠单件利润 " .. ns.FormatMoney(ns.db.minUnitProfit or DEFAULTS.minUnitProfit) .. "。用法 /gf minunit <银数>")
             return
         end
-        ns.SetMinUnitProfitCopper(silver * 100)
+        ns.SetMinUnitProfitCopper(SilverArgToCopper(silver))
         ns:Print("非堆叠单件利润已设为 " .. ns.FormatMoney(ns.db.minUnitProfit))
         return
     end
@@ -568,6 +579,9 @@ coreFrame:SetScript("OnEvent", function(_, event, arg1)
         end
         if ns.InitVendorSeller then
             ns:InitVendorSeller()
+        end
+        if ns.InitSafeBuy then
+            ns:InitSafeBuy()
         end
         ns:Print("已加载 v" .. ADDON_VER .. "。打开拍卖行后点【扫硬通货】或【全服扫描】，或输入 /gf。")
     end
