@@ -1,10 +1,29 @@
 local _, ns = ...
 
 -- ============================================================================
--- GoblinFlip 全服快照扫描契约
+-- GoblinFlip 全服扫描契约
 --
--- 1.60.1 实测：C_AuctionHouse.ReplicateItems 可用；QueryAuctionItems 不存在。
--- GetReplicateItemInfo(i) 返回顺序：
+-- 1.60.1.71346 实机：C_AuctionHouse.SendBrowseQuery / GetBrowseResults /
+-- HasFullBrowseResults 均可用。StartFullScan 优先走实时浏览：
+--   pcall(SendBrowseQuery, { searchString = "", sorts = {}, filters = {} })
+-- 必须先设 waiting=true 且 mode="browse"，再发查询，防止同步
+-- AUCTION_HOUSE_BROWSE_RESULTS_UPDATED 被漏接。
+-- 监听 AUCTION_HOUSE_BROWSE_RESULTS_UPDATED / AUCTION_HOUSE_BROWSE_RESULTS_ADDED /
+-- AUCTION_HOUSE_THROTTLED_SYSTEM_READY。每次用 pcall + ns.IsSecret 读取
+-- GetBrowseResults()。HasFullBrowseResults() 为假时调用 RequestMoreBrowseResults，
+-- 并以 0.35s 轮询补漏（限流恢复事件可能漏发）。连续 20s 无新结果则收束已收行，
+-- 禁止无限等待。浏览接口无 15 分钟冷却，只禁止扫描进行中再开一次。
+-- BrowseResultInfo：itemKey.itemID / itemKey.itemSuffix / itemKey.itemLevel、
+-- minPrice、totalQuantity。按 itemID 聚合：保留最便宜 minPrice，累加 totalQty，
+-- listingCount 为浏览行数；itemSuffix ~= 0 记 hasRandomSuffix。
+-- 浏览盘口只有最低价，tiers = { { price = minPrice, qty = totalQty } }，
+-- source = "browse"。因此浏览结果可触发 [卖店]/[拆魔]，不会凭单层盘口误报
+-- [抄底]/[断层]。LookupItemMetaCached 补 name/quality/vendorSellPrice/classID/
+-- subClassID/itemLevel/maxStack；meta.itemLevel 为空时回退 itemKey.itemLevel。
+-- 收尾仍按 FINALIZE_CHUNK_SIZE 分帧，避免 5000+ 物品卡顿。
+--
+-- 仅当 SendBrowseQuery 不可用时，回退 C_AuctionHouse.ReplicateItems。
+-- QueryAuctionItems 不存在。GetReplicateItemInfo(i) 返回顺序：
 --   name, texture, count, quality, usable, level, levelType, minBid, minIncrement,
 --   buyoutPrice, bidAmount, highBidder, bidderFullName, owner, ownerFullName,
 --   saleStatus, itemID, hasAllInfo
@@ -29,13 +48,15 @@ local _, ns = ...
 -- 挂单塞进 unitPrices 或 listings 后再在单帧里全量排序。
 -- FinalizeAggregates 只对每个物品的 distinct 价格层排序。
 -- lastSnapshot[itemID].tiers 只保留最低 MAX_SAVED_TIERS 层；history[itemID] 不存 tiers。
--- priceHistory[itemID]：最近 14 次扫描的最低单价样本、medianUnit、seenScans、lastScanAt。
+-- priceHistory[itemID]：按小时桶去重的最低单价样本、保守 medianUnit、seenScans、
+-- lastScanAt、lastHourBucket。同一小时多次扫描只覆盖最后一条样本。
+-- ComputeConservativeRefUnit 丢掉高于最低样本 4 倍的钓饵墙，再取下四分位/中位。
 -- 每帧最多处理 CHUNK_SIZE 条。实机有 C_Timer 时，扫完后按 FINALIZE_CHUNK_SIZE 个
 -- itemID 分帧整理盘口，状态显示「整理盘口 xx%」，再 PublishDeals 并提示扫描完成。
 -- 单测直接调用 FinalizeAggregates / FinishScan，或客户端没有 C_Timer 时，仍同步完成。
--- StartFullScan 必须在 pcall(ReplicateItems) 之前设置 waiting=true，防止同步
+-- 回退路径 StartFullScan 必须在 pcall(ReplicateItems) 之前设置 waiting=true，防止同步
 -- REPLICATE_ITEM_LIST_UPDATE 被漏接。若事件未到但 GetNumReplicateItems()>0，
--- 2.5s 早检立即 BeginProcessReplicateList，不必空等 12s。
+-- 2.5s 早检立即 BeginProcessReplicateList，不必空等 12s。回退路径仍保留 15 分钟冷却。
 -- ============================================================================
 
 local CHUNK_SIZE = 400
@@ -45,6 +66,8 @@ local SCAN_WAIT_SEC = 12
 local SCAN_EARLY_CHECK_SEC = 2.5
 local MAX_SAVED_TIERS = 5
 local FINALIZE_CHUNK_SIZE = 500
+local BROWSE_POLL_SEC = 0.35
+local BROWSE_STALL_SEC = 20
 
 ns.SCAN_CHUNK_SIZE = CHUNK_SIZE
 ns.SCAN_COOLDOWN_SEC = SCAN_COOLDOWN_SEC
@@ -53,12 +76,16 @@ ns.SCAN_EARLY_CHECK_SEC = SCAN_EARLY_CHECK_SEC
 ns.PRICE_HISTORY_CAP = HISTORY_CAP
 ns.MAX_SAVED_TIERS = MAX_SAVED_TIERS
 ns.FINALIZE_CHUNK_SIZE = FINALIZE_CHUNK_SIZE
+ns.BROWSE_POLL_SEC = BROWSE_POLL_SEC
+ns.BROWSE_STALL_SEC = BROWSE_STALL_SEC
 
 local scanState = {
     waiting = false,
     processing = false,
     finalizing = false,
     reeval = false,
+    mode = nil,
+    source = "replicate",
     index = 0,
     total = 0,
     startedAt = 0,
@@ -69,6 +96,10 @@ local scanState = {
     finalizeIndex = 1,
     finalizePhase = nil,
     finalizeNow = 0,
+    browseLastCount = 0,
+    browseLastProgressAt = 0,
+    browsePollPending = false,
+    browseToken = 0,
 }
 
 ns.scanState = scanState
@@ -135,6 +166,48 @@ function ns.Median(samples)
     return math.floor((copy[n / 2] + copy[n / 2 + 1]) / 2)
 end
 
+function ns.ComputeConservativeRefUnit(samples)
+    if type(samples) ~= "table" or #samples == 0 then
+        return 0
+    end
+    local copy = {}
+    for i = 1, #samples do
+        local value = tonumber(samples[i]) or 0
+        if value > 0 then
+            copy[#copy + 1] = value
+        end
+    end
+    if #copy == 0 then
+        return 0
+    end
+    table.sort(copy)
+    local minSample = copy[1]
+    local clean = {}
+    if #copy >= 2 and minSample > 0 then
+        local cap = minSample * 4
+        for i = 1, #copy do
+            if copy[i] <= cap then
+                clean[#clean + 1] = copy[i]
+            end
+        end
+    else
+        clean = copy
+    end
+    if #clean == 0 then
+        clean = copy
+    end
+    if #clean <= 3 then
+        return ns.Median(clean)
+    end
+    local idx = math.max(1, math.floor((#clean + 1) * 0.25))
+    return clean[idx]
+end
+
+function ns.HasBrowseScanAPI()
+    local api = _G.C_AuctionHouse
+    return api and api.SendBrowseQuery and api.GetBrowseResults and api.HasFullBrowseResults
+end
+
 function ns.IsAuctionHouseShown()
     local ahFrame = _G.AuctionHouseFrame
     if not ahFrame or not ahFrame.IsShown then
@@ -145,6 +218,9 @@ function ns.IsAuctionHouseShown()
 end
 
 function ns.GetScanCooldownRemaining(now)
+    if ns.HasBrowseScanAPI() then
+        return 0
+    end
     local db = ns.db
     if not db then
         return 0
@@ -546,12 +622,19 @@ function ns.UpdatePriceHistory(db, aggregates, scanAt)
                 db.priceHistory[itemID] = hist
             end
             hist.samples = hist.samples or {}
-            hist.samples[#hist.samples + 1] = unit
-            while #hist.samples > HISTORY_CAP do
-                table.remove(hist.samples, 1)
+            local hourBucket = math.floor(scanAt / 3600)
+            if hist.lastHourBucket == hourBucket and #hist.samples > 0 then
+                local lastSample = tonumber(hist.samples[#hist.samples]) or unit
+                hist.samples[#hist.samples] = math.min(lastSample, unit)
+            else
+                hist.samples[#hist.samples + 1] = unit
+                while #hist.samples > HISTORY_CAP do
+                    table.remove(hist.samples, 1)
+                end
             end
-            hist.medianUnit = ns.Median(hist.samples)
-            hist.seenScans = (tonumber(hist.seenScans) or 0) + 1
+            hist.lastHourBucket = hourBucket
+            hist.medianUnit = ns.ComputeConservativeRefUnit(hist.samples)
+            hist.seenScans = #hist.samples
             hist.lastScanAt = scanAt
             local rich = db.history[itemID]
             if type(rich) ~= "table" then
@@ -634,6 +717,7 @@ function ns.SnapshotPriceHistory(db)
                 medianUnit = hist.medianUnit,
                 seenScans = hist.seenScans,
                 lastScanAt = hist.lastScanAt,
+                lastHourBucket = hist.lastHourBucket,
             }
         end
     end
@@ -674,7 +758,7 @@ local function PersistScanSlice(ids, startIndex, lastIndex, scanAt)
         slice[itemID] = aggregates[itemID]
     end
     ns.UpdatePriceHistory(ns.db, slice, scanAt)
-    ns.MergeLastSnapshot(ns.db, slice, scanAt, "replicate")
+    ns.MergeLastSnapshot(ns.db, slice, scanAt, scanState.source or "replicate")
 end
 
 local function CompleteScan()
@@ -722,7 +806,7 @@ function ns.FinishScan()
     PublishScanDeals()
     if ns.db then
         ns.UpdatePriceHistory(ns.db, scanState.aggregates, scanState.finalizeNow)
-        ns.MergeLastSnapshot(ns.db, scanState.aggregates, scanState.finalizeNow, "replicate")
+        ns.MergeLastSnapshot(ns.db, scanState.aggregates, scanState.finalizeNow, scanState.source or "replicate")
     end
     CompleteScan()
 end
@@ -934,6 +1018,270 @@ function ns.OnReplicateScanTimeout()
     return false
 end
 
+local function NowClock()
+    if _G.GetTime then
+        return GetTime()
+    end
+    return 0
+end
+
+local function CountAggregateKinds(aggregates)
+    local n = 0
+    for _ in pairs(aggregates or {}) do
+        n = n + 1
+    end
+    return n
+end
+
+function ns.IngestBrowseResult(row, aggregates)
+    aggregates = aggregates or scanState.aggregates
+    if type(row) ~= "table" or ns.IsSecret(row) then
+        return
+    end
+    local itemKey = row.itemKey
+    if itemKey ~= nil and ns.IsSecret(itemKey) then
+        return
+    end
+    local itemID = SafeNumber(itemKey and itemKey.itemID)
+    local minPrice = SafeNumber(row.minPrice)
+    local totalQty = SafeNumber(row.totalQuantity)
+    local itemSuffix = SafeNumber(itemKey and itemKey.itemSuffix) or 0
+    local keyItemLevel = SafeNumber(itemKey and itemKey.itemLevel) or 0
+    if not itemID or itemID <= 0 or not minPrice or minPrice <= 0 or not totalQty or totalQty <= 0 then
+        return
+    end
+    minPrice = math.floor(minPrice)
+    totalQty = math.floor(totalQty)
+    local meta, pending = ns.LookupItemMetaCached(itemID)
+    local itemLevel = meta and meta.itemLevel or nil
+    if itemLevel == nil or itemLevel <= 0 then
+        itemLevel = keyItemLevel
+    end
+    local bucket = aggregates[itemID]
+    if not bucket then
+        bucket = {
+            itemID = itemID,
+            name = (meta and meta.itemName) or ("物品" .. tostring(itemID)),
+            listingCount = 0,
+            totalQty = 0,
+            minUnit = nil,
+            medianUnit = nil,
+            minUnitBuyout = nil,
+            secondUnitBuyout = nil,
+            listings = {},
+            cheapestListing = nil,
+            tierQty = {},
+            tiers = {},
+            classID = meta and meta.classID or nil,
+            subClassID = meta and meta.subClassID or nil,
+            vendorSellPrice = meta and meta.vendorSellPrice or 0,
+            quality = meta and meta.itemQuality or 0,
+            itemLevel = itemLevel or 0,
+            maxStack = meta and meta.maxStack or nil,
+            hasRandomSuffix = false,
+            source = "browse",
+        }
+        aggregates[itemID] = bucket
+    end
+    if itemSuffix ~= 0 then
+        bucket.hasRandomSuffix = true
+    end
+    bucket.listingCount = bucket.listingCount + 1
+    bucket.totalQty = bucket.totalQty + totalQty
+    if not bucket.minUnit or minPrice < bucket.minUnit then
+        bucket.minUnit = minPrice
+    end
+    bucket.tierQty = {}
+    bucket.tierQty[bucket.minUnit] = bucket.totalQty
+    bucket.source = "browse"
+    if meta then
+        bucket.name = meta.itemName or bucket.name
+        bucket.classID = meta.classID or bucket.classID
+        bucket.subClassID = meta.subClassID or bucket.subClassID
+        bucket.vendorSellPrice = meta.vendorSellPrice or bucket.vendorSellPrice
+        bucket.quality = meta.itemQuality or bucket.quality
+        if meta.itemLevel and meta.itemLevel > 0 then
+            bucket.itemLevel = meta.itemLevel
+        elseif (not bucket.itemLevel or bucket.itemLevel <= 0) and itemLevel and itemLevel > 0 then
+            bucket.itemLevel = itemLevel
+        end
+        bucket.maxStack = meta.maxStack or bucket.maxStack
+    elseif (not bucket.itemLevel or bucket.itemLevel <= 0) and itemLevel and itemLevel > 0 then
+        bucket.itemLevel = itemLevel
+    end
+    if pending then
+        scanState.pendingItems[itemID] = true
+    end
+    local listing = {
+        itemID = itemID,
+        suffixID = itemSuffix,
+        name = bucket.name,
+        count = totalQty,
+        quality = bucket.quality or 0,
+        buyoutPrice = minPrice,
+        unitBuyout = bucket.minUnit,
+        vendorSellPrice = bucket.vendorSellPrice or 0,
+        classID = bucket.classID,
+        subClassID = bucket.subClassID,
+        itemLevel = bucket.itemLevel,
+        maxStack = bucket.maxStack,
+        pendingItem = pending and true or false,
+    }
+    if not bucket.cheapestListing or minPrice <= (tonumber(bucket.cheapestListing.unitBuyout) or minPrice) then
+        bucket.cheapestListing = listing
+        bucket.listings = { listing }
+    end
+end
+
+function ns.ReadBrowseResults()
+    local api = _G.C_AuctionHouse
+    if not api or not api.GetBrowseResults then
+        return nil
+    end
+    local ok, results = pcall(api.GetBrowseResults)
+    if not ok or results == nil or ns.IsSecret(results) or type(results) ~= "table" then
+        return nil
+    end
+    return results
+end
+
+function ns.BrowseHasFullResults()
+    local api = _G.C_AuctionHouse
+    if not api or not api.HasFullBrowseResults then
+        return false
+    end
+    local ok, full = pcall(api.HasFullBrowseResults)
+    if not ok or ns.IsSecret(full) then
+        return false
+    end
+    return full == true
+end
+
+function ns.RebuildBrowseAggregates(results)
+    ns.BeginAggregation()
+    scanState.source = "browse"
+    scanState.mode = "browse"
+    if type(results) ~= "table" then
+        return 0
+    end
+    local n = #results
+    for i = 1, n do
+        ns.IngestBrowseResult(results[i], scanState.aggregates)
+    end
+    return n
+end
+
+local function FinishBrowseScan()
+    scanState.waiting = false
+    scanState.browsePollPending = false
+    scanState.processing = true
+    if _G.C_Timer and _G.C_Timer.After then
+        ns.BeginChunkedFinishScan()
+    else
+        ns.FinishScan()
+    end
+end
+
+function ns.ScheduleBrowsePoll()
+    if scanState.browsePollPending then
+        return
+    end
+    if not (_G.C_Timer and _G.C_Timer.After) then
+        return
+    end
+    scanState.browsePollPending = true
+    local token = scanState.browseToken
+    _G.C_Timer.After(BROWSE_POLL_SEC, function()
+        scanState.browsePollPending = false
+        if scanState.browseToken ~= token then
+            return
+        end
+        ns.OnBrowseResultsPoll()
+    end)
+end
+
+function ns.OnBrowseResultsUpdated()
+    if not scanState.waiting or scanState.mode ~= "browse" then
+        return false
+    end
+    local results = ns.ReadBrowseResults()
+    local rowCount = 0
+    if results then
+        rowCount = ns.RebuildBrowseAggregates(results)
+    end
+    local kinds = CountAggregateKinds(scanState.aggregates)
+    if rowCount > (scanState.browseLastCount or 0) then
+        scanState.browseLastCount = rowCount
+        scanState.browseLastProgressAt = NowClock()
+    end
+    if ns.SetScanStatus then
+        ns:SetScanStatus("全服实时扫描中：已收 " .. tostring(kinds) .. " 种...")
+    end
+    if ns.BrowseHasFullResults() then
+        FinishBrowseScan()
+        return true
+    end
+    local api = _G.C_AuctionHouse
+    if api and api.RequestMoreBrowseResults then
+        pcall(api.RequestMoreBrowseResults)
+    end
+    local now = NowClock()
+    local last = scanState.browseLastProgressAt or scanState.startedAt or now
+    if (now - last) >= BROWSE_STALL_SEC then
+        if kinds > 0 or rowCount > 0 then
+            ns:Print("全服实时扫描等待超时，改用已收到的 " .. tostring(kinds) .. " 种商品。")
+            FinishBrowseScan()
+            return true
+        end
+        scanState.waiting = false
+        ns:Print("全服实时扫描超时，可先用扫硬通货。")
+        if ns.SetScanStatus then
+            ns:SetScanStatus("全服实时扫描超时，可先用扫硬通货")
+        end
+        return false
+    end
+    ns.ScheduleBrowsePoll()
+    return false
+end
+
+function ns.OnBrowseResultsPoll()
+    if not scanState.waiting or scanState.mode ~= "browse" then
+        return false
+    end
+    return ns.OnBrowseResultsUpdated()
+end
+
+local function StartBrowseScan()
+    local api = _G.C_AuctionHouse
+    scanState.waiting = true
+    scanState.mode = "browse"
+    scanState.source = "browse"
+    scanState.startedAt = NowClock()
+    scanState.browseLastCount = 0
+    scanState.browseLastProgressAt = scanState.startedAt
+    scanState.browsePollPending = false
+    scanState.browseToken = (scanState.browseToken or 0) + 1
+    ns.BeginAggregation()
+    scanState.source = "browse"
+    if ns.SetScanStatus then
+        ns:SetScanStatus("全服实时扫描中：已收 0 种...")
+    end
+    ns:Print("已请求全服实时扫描，正在等待服务器返回。")
+    local ok = pcall(api.SendBrowseQuery, { searchString = "", sorts = {}, filters = {} })
+    if not ok then
+        scanState.waiting = false
+        ns:Print("全服实时扫描请求失败，请稍后再试。")
+        return false
+    end
+    if scanState.waiting then
+        ns.OnBrowseResultsUpdated()
+    end
+    if scanState.waiting then
+        ns.ScheduleBrowsePoll()
+    end
+    return true
+end
+
 function ns.StartFullScan()
     if scanState.processing or scanState.waiting or scanState.finalizing then
         ns:Print("正在扫描中，请稍候。")
@@ -944,8 +1292,11 @@ function ns.StartFullScan()
         return false
     end
     if not ns.IsAuctionHouseShown() then
-        ns:Print("请先打开拍卖行，再点【全服快照】。")
+        ns:Print("请先打开拍卖行，再点【全服扫描】。")
         return false
+    end
+    if ns.HasBrowseScanAPI() then
+        return StartBrowseScan()
     end
     local remain = ns.GetScanCooldownRemaining()
     if remain > 0 then
@@ -963,6 +1314,8 @@ function ns.StartFullScan()
     -- 必须先进入 waiting，再调 ReplicateItems。1.60.1 上该调用可能同步触发
     -- REPLICATE_ITEM_LIST_UPDATE；若 waiting 仍为 false，OnReplicateItemListUpdate 会漏接。
     scanState.waiting = true
+    scanState.mode = "replicate"
+    scanState.source = "replicate"
     scanState.startedAt = (_G.GetTime and GetTime()) or 0
     if ns.SetScanStatus then
         ns:SetScanStatus("等待全服快照...")
@@ -1003,12 +1356,17 @@ function ns:InitScanner()
     ns._scannerReady = true
     local frame = CreateFrame("Frame")
     frame:RegisterEvent("REPLICATE_ITEM_LIST_UPDATE")
+    frame:RegisterEvent("AUCTION_HOUSE_BROWSE_RESULTS_UPDATED")
+    frame:RegisterEvent("AUCTION_HOUSE_BROWSE_RESULTS_ADDED")
+    frame:RegisterEvent("AUCTION_HOUSE_THROTTLED_SYSTEM_READY")
     frame:RegisterEvent("AUCTION_HOUSE_SHOW")
     frame:RegisterEvent("AUCTION_HOUSE_CLOSED")
     frame:RegisterEvent("GET_ITEM_INFO_RECEIVED")
     frame:SetScript("OnEvent", function(_, event)
         if event == "REPLICATE_ITEM_LIST_UPDATE" then
             ns.OnReplicateItemListUpdate()
+        elseif event == "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED" or event == "AUCTION_HOUSE_BROWSE_RESULTS_ADDED" or event == "AUCTION_HOUSE_THROTTLED_SYSTEM_READY" then
+            ns.OnBrowseResultsUpdated()
         elseif event == "AUCTION_HOUSE_SHOW" then
             if ns.HookAuctionHouseFrame then
                 ns.HookAuctionHouseFrame()
@@ -1018,6 +1376,8 @@ function ns:InitScanner()
             end
         elseif event == "AUCTION_HOUSE_CLOSED" then
             scanState.waiting = false
+            scanState.browsePollPending = false
+            scanState.browseToken = (scanState.browseToken or 0) + 1
             if ns.StopWatchlistScan then
                 ns.StopWatchlistScan()
             end

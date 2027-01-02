@@ -14,7 +14,7 @@ local filterKind = "ALL"
 local scrollOffset = 0
 local dismissed = {}
 local rowPool = {}
-local scanStatusText = "打开拍卖行后可扫硬通货或拉全服快照"
+local scanStatusText = "打开拍卖行后可扫硬通货或做全服实时扫描"
 
 local function ApplyShadow(fontStr)
     if not fontStr then
@@ -209,14 +209,14 @@ local function RefreshScanButton()
     end
     local state = ns.scanState
     if state and (state.processing or state.waiting or state.finalizing) then
-        panel.scanBtn.label:SetText("快照扫描中")
+        panel.scanBtn.label:SetText("全服扫描中")
         return
     end
     local remain = ns.GetScanCooldownRemaining and ns.GetScanCooldownRemaining() or 0
     if remain > 0 then
         panel.scanBtn.label:SetText("冷却 " .. ns.FormatCooldown(remain))
     else
-        panel.scanBtn.label:SetText("全服快照")
+        panel.scanBtn.label:SetText("全服扫描")
     end
 end
 
@@ -512,7 +512,7 @@ function ns:InitFlipPanel()
     end)
     panel.watchBtn = watchBtn
 
-    local scanBtn = MakeButton(panel, 148, 22, "全服快照")
+    local scanBtn = MakeButton(panel, 148, 22, "全服扫描")
     scanBtn:SetPoint("LEFT", watchBtn, "RIGHT", 8, 0)
     scanBtn:SetScript("OnClick", function()
         dismissed = {}

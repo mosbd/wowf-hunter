@@ -24,9 +24,17 @@ local _, ns = ...
 --   VENDOR     [卖店]  低于卖店价的数量扫货，0% 抽成，受单笔上限截断
 --   DISENCHANT [拆魔]  绿色护甲/武器按装等拆出材料期望净利，扣 5% 抽成
 --   GAP        [断层]  扫掉可负担的薄 tier1，按保守价重挂，扣 5% 抽成
---   SNIPE      [抄底]  相对历史/中位参考价严重低估，扣 5% 抽成，净 ROI >= 30%
+--   SNIPE      [抄底]  相对至少 3 个小时样本的保守参考价严重低估，扣 5% 抽成，净 ROI >= 30%
 -- [断层] 反钓鱼：quality<=1 仅保留 Trade Goods(7)/Consumable(0)/Recipe(9)/Container(1)；
 --   tier2 > tier1 * 6 视为钓饵墙；要求 totalQty >= 10 或 listingCount >= 4。
+--   可堆叠商品还要求 tier2.qty >= 5 或 listingCount >= 4；不可堆叠要求 tier2.qty >= 2
+--   或 history.seenScans >= 2 且 medianUnit > 0。history 满 2 小时样本时，
+--   sellPrice 不超过 min(tier2.price - 1, floor(history.medianUnit * 1.5))。
+-- [抄底] 必须 history.seenScans >= 3，禁止回退单次 medianUnit 或当次快照中位价；
+--   必须有真实多层盘口 tiers[2].price > tiers[1].price；
+--   sellPrice = min(refUnit, tier2.price - 1, floor(tier1.price * 5))，且必须高于买价。
+-- 绿色护甲/武器（quality==2 且 classID 为 2 或 4）一律排除 [断层]/[抄底]，
+-- 即使 hasRandomSuffix 为假；它们只评估 [卖店] 与 [拆魔]。
 -- 排序:
 --   1) VENDOR 按 netProfit 降序
 --   2) DISENCHANT 按 netProfit 降序
@@ -214,12 +222,24 @@ function ns.EvaluateVendorSweep(itemAgg, settings)
     }
 end
 
+function ns.IsGreenGearResaleBlocked(itemAgg)
+    if type(itemAgg) ~= "table" then
+        return false
+    end
+    local quality = Num(itemAgg.quality, 0)
+    local classID = Num(itemAgg.classID, -1)
+    return quality == 2 and (classID == 2 or classID == 4)
+end
+
 function ns.EvaluateGapDeal(itemAgg, history, settings)
     settings = settings or ns.BuildArbitrageSettings()
     if type(itemAgg) ~= "table" or type(itemAgg.tiers) ~= "table" or #itemAgg.tiers < 2 then
         return nil
     end
     if itemAgg.hasRandomSuffix then
+        return nil
+    end
+    if ns.IsGreenGearResaleBlocked(itemAgg) then
         return nil
     end
     local quality = Num(itemAgg.quality, 1)
@@ -240,10 +260,20 @@ function ns.EvaluateGapDeal(itemAgg, history, settings)
     local t1Price = math.floor(Num(tier1.price, 0))
     local t1Qty = math.floor(Num(tier1.qty, 0))
     local t2Price = math.floor(Num(tier2.price, 0))
+    local t2Qty = math.floor(Num(tier2.qty, 0))
     if t1Price <= 0 or t1Qty <= 0 or t2Price <= 0 then
         return nil
     end
     if t2Price > t1Price * 6 then
+        return nil
+    end
+    local seen = Num(history and history.seenScans, 0)
+    local histMedian = Num(history and history.medianUnit, 0)
+    if ns.IsNonStackable(itemAgg) then
+        if t2Qty < 2 and not (seen >= 2 and histMedian > 0) then
+            return nil
+        end
+    elseif t2Qty < 5 and listingCount < 4 then
         return nil
     end
     local maxBuy = settings.maxSingleBuy or settings.maxSingleCopper
@@ -260,6 +290,12 @@ function ns.EvaluateGapDeal(itemAgg, history, settings)
         rawSell = math.min(rawSell, math.floor(median * 1.35))
     end
     local sellPrice = math.max(1, rawSell - 1)
+    if seen >= 2 and histMedian > 0 then
+        sellPrice = math.min(sellPrice, t2Price - 1, math.floor(histMedian * 1.5))
+    end
+    if sellPrice <= t1Price then
+        return nil
+    end
     local cut = settings.ahCutRate or 0.05
     local netPerUnit = math.floor(sellPrice * (1 - cut)) - t1Price
     local netProfit = netPerUnit * t1Qty
@@ -306,30 +342,41 @@ function ns.EvaluateSnipeDeal(itemAgg, history, settings)
     if itemAgg.hasRandomSuffix then
         return nil
     end
+    if ns.IsGreenGearResaleBlocked(itemAgg) then
+        return nil
+    end
     local quality = Num(itemAgg.quality, 0)
     if quality < 1 then
         return nil
     end
-    local unit = math.floor(Num(itemAgg.minUnit, Num(itemAgg.minUnitBuyout, 0)))
-    if unit <= 0 and itemAgg.tiers and itemAgg.tiers[1] then
-        unit = math.floor(Num(itemAgg.tiers[1].price, 0))
+    local seen = Num(history and history.seenScans, 0)
+    local refUnit = math.floor(Num(history and history.medianUnit, 0))
+    if seen < 3 or refUnit <= 0 then
+        return nil
     end
-    if unit <= 0 then
+    if type(itemAgg.tiers) ~= "table" or not itemAgg.tiers[1] or not itemAgg.tiers[2] then
+        return nil
+    end
+    local tier1 = itemAgg.tiers[1]
+    local tier2 = itemAgg.tiers[2]
+    local unit = math.floor(Num(tier1.price, 0))
+    local t2Price = math.floor(Num(tier2.price, 0))
+    if unit <= 0 or t2Price <= unit then
         return nil
     end
     local maxBuy = settings.maxSingleBuy or settings.maxSingleCopper
     if unit > maxBuy then
         return nil
     end
-    local refUnit = ns.ResolveRefUnit(itemAgg, history, settings)
-    if not refUnit or refUnit <= 0 then
-        return nil
-    end
     if unit > math.floor(refUnit * (settings.snipeRefRatio or 0.65)) then
         return nil
     end
+    local sellPrice = math.min(refUnit, t2Price - 1, math.floor(unit * 5))
+    if sellPrice <= unit then
+        return nil
+    end
     local cut = settings.ahCutRate or 0.05
-    local taxed = math.floor(refUnit * (1 - cut))
+    local taxed = math.floor(sellPrice * (1 - cut))
     local netUnitProfit = taxed - unit
     local roiPct = (netUnitProfit / unit) * 100
     if roiPct < (settings.snipeMinRoiPct or 30) then
@@ -365,7 +412,7 @@ function ns.EvaluateSnipeDeal(itemAgg, history, settings)
         unitBuyout = unit,
         vendorSellPrice = itemAgg.vendorSellPrice,
         refUnit = refUnit,
-        sellPrice = refUnit,
+        sellPrice = sellPrice,
         taxedUnit = taxed,
         netUnitProfit = netUnitProfit,
         netProfit = netProfit,
