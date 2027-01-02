@@ -9,6 +9,9 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 GOBLIN_STUBS = r"""
 GoblinFlipDB = {}
 SlashCmdList = {}
+issecretvalue = function(value)
+    return type(value) == "table" and value.__gf_secret == true
+end
 wipe = function(t) for k in pairs(t) do t[k] = nil end end
 strtrim = function(s) return (tostring(s or ""):gsub("^%s+", ""):gsub("%s+$", "")) end
 time = function() return now_ts or 1000 end
@@ -45,6 +48,13 @@ function flush_timers(limit)
             pending[i]()
         end
         n = n + 1
+    end
+end
+function flush_one_timer_wave()
+    local pending = timers
+    timers = {}
+    for i = 1, #pending do
+        pending[i]()
     end
 end
 
@@ -1757,13 +1767,13 @@ class GoblinFlipPanelContractTests(unittest.TestCase):
         self.assertNotIn("AuctionHouseFrame,", panel)
         self.assertNotIn('SetScript("OnShow"', panel)
         toc = (REPO_ROOT / "GoblinFlip" / "GoblinFlip.toc").read_text(encoding="utf-8")
-        self.assertIn("## Version: 0.5.2", toc)
+        self.assertIn("## Version: 0.5.3", toc)
         self.assertIn("Watchlist.lua", toc)
         self.assertIn("Disenchant.lua", toc)
         self.assertIn("WatchlistScanner.lua", toc)
         self.assertIn("VendorSeller.lua", toc)
         core = (REPO_ROOT / "GoblinFlip" / "Core.lua").read_text(encoding="utf-8")
-        self.assertIn('ADDON_VER = "0.5.2"', core)
+        self.assertIn('ADDON_VER = "0.5.3"', core)
 
 
 def _use_v031_defaults(lua):
@@ -2389,7 +2399,7 @@ class GoblinFlipV040BrowseAndGuardTests(unittest.TestCase):
             """
         )
         lua.execute("ns:InitFlipPanel(); ns:ShowFlipPanel(); ns:RefreshFlipPanel()")
-        self.assertEqual(str(ns.ADDON_VER), "0.5.2")
+        self.assertEqual(str(ns.ADDON_VER), "0.5.3")
         self.assertTrue(bool(ns.flipPanel.shown))
         self.assertIn("全服扫描", str(ns.flipPanel.scanBtn.label.text))
         rows = []
@@ -2402,7 +2412,7 @@ class GoblinFlipV040BrowseAndGuardTests(unittest.TestCase):
         self.assertTrue(any("[卖店]" in text and "亚麻布" in text for text in line1), line1)
         self.assertTrue(any("[拆魔]" in text and "精制秘银胸甲" in text for text in line1), line1)
         toc = (REPO_ROOT / "GoblinFlip" / "GoblinFlip.toc").read_text(encoding="utf-8")
-        self.assertIn("## Version: 0.5.2", toc)
+        self.assertIn("## Version: 0.5.3", toc)
 
 
 def _enable_incremental_browse_api(lua):
@@ -3497,10 +3507,10 @@ class GoblinFlipV048PanelThresholdTests(unittest.TestCase):
 
     def test_panel_header_shows_loaded_version(self):
         lua, ns = self._ready_panel()
-        self.assertEqual(str(ns.VERSION), "0.5.2")
-        self.assertEqual(str(ns.ADDON_VER), "0.5.2")
-        self.assertIn("v0.5.2", str(ns.flipPanel.title.text))
-        self.assertIn("GoblinFlip v0.5.2", str(ns.flipPanel.title.text))
+        self.assertEqual(str(ns.VERSION), "0.5.3")
+        self.assertEqual(str(ns.ADDON_VER), "0.5.3")
+        self.assertIn("v0.5.3", str(ns.flipPanel.title.text))
+        self.assertIn("GoblinFlip v0.5.3", str(ns.flipPanel.title.text))
 
     def test_panel_shows_initial_minprofit_and_minunit_in_silver(self):
         lua, ns = self._ready_panel()
@@ -4495,20 +4505,20 @@ class GoblinFlipVendorSellerTests(unittest.TestCase):
         self.assertIn(str(ns.FormatMoney(14 * 2 * 50)), label)
         self.assertEqual(_sold_item_ids(lua), [])
         ns.vendorSellerFrame.sellBtn.scripts["OnClick"]()
-        self.assertEqual(len(_sold_item_ids(lua)), 12)
+        self.assertEqual(len(_sold_item_ids(lua)), 6)
         self.assertTrue(bool(ns.IsVendorSellActive()))
         lua.globals().MerchantFrame.shown = False
         _fire_vendor_event(ns, "MERCHANT_CLOSED")
         self.assertFalse(bool(ns.vendorSellerFrame.shown))
         self.assertFalse(bool(ns.IsVendorSellActive()))
         lua.execute("flush_timers(10)")
-        self.assertEqual(len(_sold_item_ids(lua)), 12)
+        self.assertEqual(len(_sold_item_ids(lua)), 6)
         remaining = 0
         bags = lua.globals().bags[0]
         for slot in range(1, 15):
             if bags[slot] is not None:
                 remaining += 1
-        self.assertEqual(remaining, 2)
+        self.assertEqual(remaining, 8)
 
     def test_sell_button_batches_over_twelve_slots_and_cleans_queue(self):
         lua, ns = _load_goblin_with_vendor()
@@ -4530,7 +4540,7 @@ class GoblinFlipVendorSellerTests(unittest.TestCase):
         )
         _fire_vendor_event(ns, "MERCHANT_SHOW")
         ns.vendorSellerFrame.sellBtn.scripts["OnClick"]()
-        self.assertEqual(len(_sold_item_ids(lua)), 12)
+        self.assertEqual(len(_sold_item_ids(lua)), 6)
         lua.execute("flush_timers(10)")
         sold = _sold_item_ids(lua)
         self.assertEqual(sold.count(2589), 13)
@@ -4541,7 +4551,173 @@ class GoblinFlipVendorSellerTests(unittest.TestCase):
         printed = [str(msg) for msg in lua.globals().printed.values()]
         self.assertTrue(any("已售出 14 格捡漏货" in msg for msg in printed), printed)
         delays = [float(v) for v in lua.globals().timer_delays.values()]
-        self.assertIn(0.25, delays)
+        self.assertIn(0.35, delays)
+        self.assertNotIn(0.25, delays)
+
+    def test_nil_lock_novalue_and_stack_accept_single_items(self):
+        lua, ns = _load_goblin_with_vendor()
+        lua.execute(
+            """
+            now_ts = 8000
+            register_item(7935, "精制秘银胸甲", 2, 800, 4, 1, 48, 1)
+            register_item(4306, "丝绸", 1, 150, 7, 5)
+            ns.db.vendorQueue = {
+                [7935] = { name = "精制秘银胸甲", unitVendor = 800, addedAt = 8000 },
+                [4306] = { name = "丝绸", unitVendor = 150, addedAt = 8000 },
+            }
+            bags[0][1] = {
+                itemID = 7935,
+                stackCount = nil,
+                isLocked = nil,
+                hasNoValue = nil,
+            }
+            bags[0][2] = {
+                itemID = 4306,
+                stackCount = 1,
+                isLocked = nil,
+                hasNoValue = false,
+            }
+            MerchantFrame.shown = true
+            """
+        )
+        slots, copper = ns.CollectEligibleVendorSlots()
+        self.assertEqual(len(slots), 2)
+        self.assertEqual(int(slots[1].itemID), 7935)
+        self.assertEqual(int(slots[1].stackCount), 1)
+        self.assertEqual(int(slots[2].itemID), 4306)
+        self.assertEqual(int(copper), 950)
+        _fire_vendor_event(ns, "MERCHANT_SHOW")
+        self.assertTrue(bool(ns.vendorSellerFrame.shown))
+        self.assertIn("卖捡漏货 (2格", str(ns.vendorSellerFrame.sellBtn.label.text))
+        ns.SellQueuedVendorItems()
+        lua.execute("flush_timers(10)")
+        sold = _sold_item_ids(lua)
+        self.assertEqual(sold.count(7935), 1)
+        self.assertEqual(sold.count(4306), 1)
+        self.assertIsNone(lua.globals().bags[0][1])
+        self.assertIsNone(lua.globals().bags[0][2])
+
+    def test_secret_lock_or_novalue_slots_are_rejected(self):
+        lua, ns = _load_goblin_with_vendor()
+        lua.execute(
+            """
+            now_ts = 8100
+            register_item(2589, "亚麻布", 1, 50, 7, 5)
+            register_item(2592, "毛料", 1, 33, 7, 5)
+            register_item(4306, "丝绸", 1, 150, 7, 5)
+            ns.db.vendorQueue = {
+                [2589] = { name = "亚麻布", unitVendor = 50, addedAt = 8100 },
+                [2592] = { name = "毛料", unitVendor = 33, addedAt = 8100 },
+                [4306] = { name = "丝绸", unitVendor = 150, addedAt = 8100 },
+            }
+            bags[0][1] = {
+                itemID = 2589,
+                stackCount = 2,
+                isLocked = { __gf_secret = true },
+                hasNoValue = false,
+            }
+            bags[0][2] = {
+                itemID = 2592,
+                stackCount = 3,
+                isLocked = false,
+                hasNoValue = { __gf_secret = true },
+            }
+            bags[0][3] = {
+                itemID = 4306,
+                stackCount = 1,
+                isLocked = false,
+                hasNoValue = false,
+            }
+            MerchantFrame.shown = true
+            """
+        )
+        slots, copper = ns.CollectEligibleVendorSlots()
+        self.assertEqual(len(slots), 1)
+        self.assertEqual(int(slots[1].itemID), 4306)
+        self.assertEqual(int(copper), 150)
+        _fire_vendor_event(ns, "MERCHANT_SHOW")
+        ns.SellQueuedVendorItems()
+        lua.execute("flush_timers(10)")
+        self.assertEqual(_sold_item_ids(lua), [4306])
+        self.assertEqual(int(lua.globals().bags[0][1].itemID), 2589)
+        self.assertEqual(int(lua.globals().bags[0][2].itemID), 2592)
+
+    def test_fifteen_slots_pace_in_batches_of_six(self):
+        lua, ns = _load_goblin_with_vendor()
+        lua.execute(
+            """
+            now_ts = 8200
+            register_item(2589, "亚麻布", 1, 50, 7, 5)
+            ns.EnqueueVendorItem(2589, "亚麻布", 50)
+            for slot = 1, 15 do
+                set_bag_slot(0, slot, 2589, 1, false, false)
+            end
+            MerchantFrame.shown = true
+            """
+        )
+        _fire_vendor_event(ns, "MERCHANT_SHOW")
+        ns.SellQueuedVendorItems()
+        self.assertEqual(len(_sold_item_ids(lua)), 6)
+        self.assertTrue(bool(ns.IsVendorSellActive()))
+        lua.execute("flush_one_timer_wave()")
+        self.assertEqual(len(_sold_item_ids(lua)), 12)
+        self.assertTrue(bool(ns.IsVendorSellActive()))
+        lua.execute("flush_one_timer_wave()")
+        self.assertEqual(len(_sold_item_ids(lua)), 15)
+        lua.execute("flush_timers(10)")
+        self.assertEqual(len(_sold_item_ids(lua)), 15)
+        self.assertFalse(bool(ns.IsVendorSellActive()))
+        delays = [float(v) for v in lua.globals().timer_delays.values()]
+        self.assertGreaterEqual(len(delays), 3)
+        self.assertTrue(all(delay == 0.35 for delay in delays), delays)
+        printed = [str(msg) for msg in lua.globals().printed.values()]
+        self.assertTrue(any("已售出 15 格捡漏货" in msg for msg in printed), printed)
+
+    def test_stall_guard_stops_after_three_nonprogress_ticks(self):
+        lua, ns = _load_goblin_with_vendor()
+        lua.execute(
+            """
+            now_ts = 8300
+            register_item(2589, "亚麻布", 1, 50, 7, 5)
+            ns.EnqueueVendorItem(2589, "亚麻布", 50)
+            for slot = 1, 8 do
+                set_bag_slot(0, slot, 2589, 1, false, false)
+            end
+            MerchantFrame.shown = true
+            C_Container.UseContainerItem = function(bag, slot)
+                local row = bags[bag] and bags[bag][slot]
+                sold_slots[#sold_slots + 1] = {
+                    bag = bag,
+                    slot = slot,
+                    itemID = row and row.itemID or nil,
+                }
+            end
+            """
+        )
+        _fire_vendor_event(ns, "MERCHANT_SHOW")
+        ns.SellQueuedVendorItems()
+        self.assertEqual(len(_sold_item_ids(lua)), 6)
+        lua.execute("flush_one_timer_wave()")
+        self.assertTrue(bool(ns.IsVendorSellActive()))
+        lua.execute("flush_one_timer_wave()")
+        self.assertTrue(bool(ns.IsVendorSellActive()))
+        lua.execute("flush_one_timer_wave()")
+        self.assertFalse(bool(ns.IsVendorSellActive()))
+        lua.execute("flush_timers(10)")
+        self.assertFalse(bool(ns.IsVendorSellActive()))
+        remaining = 0
+        bags = lua.globals().bags[0]
+        for slot in range(1, 9):
+            if bags[slot] is not None:
+                remaining += 1
+        self.assertEqual(remaining, 8)
+        self.assertTrue(bool(ns.vendorSellerFrame.shown))
+        self.assertIn("卖捡漏货 (8格", str(ns.vendorSellerFrame.sellBtn.label.text))
+        printed = [str(msg) for msg in lua.globals().printed.values()]
+        self.assertFalse(any("已售出" in msg for msg in printed), printed)
+        sold_attempts = len(_sold_item_ids(lua))
+        self.assertGreaterEqual(sold_attempts, 6)
+        self.assertLessEqual(sold_attempts, 18)
 
     def test_slash_vqueue_and_sell(self):
         lua, ns = _load_goblin_with_vendor()
@@ -4641,7 +4817,7 @@ class GoblinFlipTextBoundsTests(unittest.TestCase):
         self.assertTrue(_has_layout_point(lua, title, "RIGHT", panel.heatmapBtn, "LEFT", -6, 0))
         self.assertEqual(str(title.justifyH), "LEFT")
         self.assertFalse(bool(title.wordWrap))
-        self.assertIn("GoblinFlip v0.5.2", str(title.text))
+        self.assertIn("GoblinFlip v0.5.3", str(title.text))
 
     def test_vendor_sell_button_clamps_dynamic_label(self):
         lua, ns = _load_goblin_with_vendor()
