@@ -481,8 +481,8 @@ class LootCompareHunterScoreTests(unittest.TestCase):
                 ITEM_MOD_AGILITY_SHORT = 10,
                 ITEM_MOD_STAMINA_SHORT = 8,
                 ITEM_MOD_INTELLECT_SHORT = 4,
-                ITEM_MOD_CRIT_RATING_SHORT = 1,
-                ITEM_MOD_HIT_RATING_SHORT = 1,
+                ITEM_MOD_CRIT_RATING_SHORT = 14,
+                ITEM_MOD_HIT_RATING_SHORT = 10,
             }})
             register_item({HUNTER_CHEST_ID}, "旧皮护腿", 2, 30, "INVTYPE_LEGS", 4, 2, {{
                 ITEM_MOD_AGILITY_SHORT = 4,
@@ -514,7 +514,8 @@ class LootCompareHunterScoreTests(unittest.TestCase):
 
         legs_link = lua.eval(f"make_link({HUNTER_LEGS_ID})")
         legs_verdict = ns.ComputeLootVerdict(ns, legs_link, None)
-        # 10*2.2 + 8*0.85 + 4*0.65 + 14 + 12 = 57.4
+        # 10*2.2 + 8*0.85 + 4*0.65 + 14*1.0 + 10*1.2 = 57.4
+        # 1.60.1 GetItemStats：1% 暴击 = 14 rating，1% 命中 = 10 rating
         self.assertAlmostEqual(float(legs_verdict.eval.score), 57.4, places=1)
         self.assertIn("有提升", legs_verdict.myText)
 
@@ -595,6 +596,75 @@ class LootCompareHunterScoreTests(unittest.TestCase):
         beast_verdict = ns.ComputeLootVerdict(ns, beast_link, lua.globals().beast_tip)
         self.assertAlmostEqual(float(beast_verdict.eval.score), 5.0, places=1)
         self.assertNotAlmostEqual(float(beast_verdict.eval.score), 20.0, places=1)
+
+
+CRIT_GLOVE_ID = 44001
+HIT_GLOVE_ID = 44002
+HOUND_GLOVE_ID = 44003
+TOOLTIP_CRIT_GLOVE_ID = 44004
+
+
+class LootCompareRatingScaleTests(unittest.TestCase):
+    def test_one_percent_crit_rating_scores_fourteen_not_one_hundred_ninety_six(self):
+        lua, ns = _load_loot_compare()
+        lua.execute("reset_gear_world()")
+        lua.execute(
+            f"""
+            register_item({CRIT_GLOVE_ID}, "暴击手套", 2, 30, "INVTYPE_HAND", 4, 2, {{
+                ITEM_MOD_CRIT_RATING_SHORT = 14,
+            }})
+            register_item({HOUND_GLOVE_ID}, "驯犬手套", 2, 30, "INVTYPE_HAND", 4, 2, {{
+                ITEM_MOD_ATTACK_POWER_SHORT = 24,
+            }})
+            equipped_links[10] = make_link({CRIT_GLOVE_ID})
+            """
+        )
+        ns.ScanMyEquippedGear(ns)
+        hands = ns.myGearScores["INVTYPE_HAND"]
+        self.assertIsNotNone(hands)
+        self.assertAlmostEqual(float(hands.score), 14.0, places=1)
+        self.assertNotAlmostEqual(float(hands.score), 196.0, places=1)
+
+        _lua_tip(lua, "hound_tip", ["装备：+21 对野兽攻击强度。"])
+        hound_link = lua.eval(f"make_link({HOUND_GLOVE_ID})")
+        verdict = ns.ComputeLootVerdict(ns, hound_link, lua.globals().hound_tip)
+        self.assertIsNotNone(verdict)
+        # +24 攻强 + 21*0.25 情境攻强 = 29.25 -> 29.3；相对 1% 暴击手套 14.0 为 +15.3
+        self.assertAlmostEqual(float(verdict.eval.score), 29.3, places=1)
+        self.assertIn("有提升", verdict.myText)
+        self.assertIn("+15.3", verdict.myText)
+        self.assertNotIn("-166.7", verdict.myText)
+
+    def test_one_percent_hit_rating_scores_twelve_not_one_hundred_twenty(self):
+        lua, ns = _load_loot_compare()
+        lua.execute("reset_gear_world()")
+        lua.execute(
+            f"""
+            register_item({HIT_GLOVE_ID}, "命中手套", 2, 30, "INVTYPE_HAND", 4, 2, {{
+                ITEM_MOD_HIT_RATING_SHORT = 10,
+            }})
+            """
+        )
+        hover_link = lua.eval(f"make_link({HIT_GLOVE_ID})")
+        verdict = ns.ComputeLootVerdict(ns, hover_link, None)
+        self.assertIsNotNone(verdict)
+        self.assertAlmostEqual(float(verdict.eval.score), 12.0, places=1)
+        self.assertNotAlmostEqual(float(verdict.eval.score), 120.0, places=1)
+
+    def test_tooltip_percent_crit_keeps_percentage_weight_when_stats_missing(self):
+        lua, ns = _load_loot_compare()
+        lua.execute("reset_gear_world()")
+        lua.execute(
+            f"""
+            register_item({TOOLTIP_CRIT_GLOVE_ID}, "提示暴击手套", 2, 30, "INVTYPE_HAND", 4, 2, {{}})
+            """
+        )
+        _lua_tip(lua, "crit_tip", ["装备：使你造成致命一击的几率提高1%。"])
+        hover_link = lua.eval(f"make_link({TOOLTIP_CRIT_GLOVE_ID})")
+        verdict = ns.ComputeLootVerdict(ns, hover_link, lua.globals().crit_tip)
+        self.assertIsNotNone(verdict)
+        self.assertAlmostEqual(float(verdict.eval.score), 14.0, places=1)
+        self.assertNotAlmostEqual(float(verdict.eval.score), 196.0, places=1)
 
 
 if __name__ == "__main__":

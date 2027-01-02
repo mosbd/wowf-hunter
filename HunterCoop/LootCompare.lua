@@ -9,22 +9,29 @@ local _, ns = ...
 -- 武器/护甲若无猎人有效属性，score 必须保持 0；禁止用装等给 classID 2/4 非饰品兜底
 -- 仅 INVTYPE_TRINKET 且无纯法系/治疗词条时，才允许 modest 装等兜底（ilvl * 0.35）
 -- 候选 score <= 0 时不得显示 [有提升!]，也不得推荐任一猎人需求
+-- 1.60.1 的 C_Item.GetItemStats 返回等级值而非百分比：1% 暴击 = 14 rating，1% 命中 = 10 rating
+-- STAT_WEIGHTS 里的 *_RATING_SHORT 必须按 rating 计分；Tooltip 百分比回退另用 PCT 权重，禁止混用
 -- ============================================================================
 
 -- 猎人升级与满级综合装备评分权重（适配《无限》1.60：精确瞄准转化智力为攻强、宠物继承装备属性与暴击）
+-- GetItemStats 暴击/命中是 rating：14 rating * 1.0 = 14 分（即 1% 暴击），10 rating * 1.2 = 12 分（即 1% 命中）
 local STAT_WEIGHTS = {
     ITEM_MOD_DAMAGE_PER_SECOND_SHORT   = 5.5,
     ITEM_MOD_AGILITY_SHORT             = 2.2,
     ITEM_MOD_RANGED_ATTACK_POWER_SHORT = 1.0,
     ITEM_MOD_ATTACK_POWER_SHORT        = 1.0,
-    ITEM_MOD_CRIT_RATING_SHORT         = 14.0,
-    ITEM_MOD_CRIT_RANGED_RATING_SHORT  = 14.0,
-    ITEM_MOD_HIT_RATING_SHORT          = 12.0,
+    ITEM_MOD_CRIT_RATING_SHORT         = 1.0,
+    ITEM_MOD_CRIT_RANGED_RATING_SHORT  = 1.0,
+    ITEM_MOD_HIT_RATING_SHORT          = 1.2,
     ITEM_MOD_STAMINA_SHORT             = 0.85,
     ITEM_MOD_INTELLECT_SHORT           = 0.65,
     ITEM_MOD_SPIRIT_SHORT              = 0.20,
     ITEM_MOD_STRENGTH_SHORT            = 0.15,
 }
+
+-- Tooltip 中文行给的是百分比（致命一击的几率提高1%），与 GetItemStats 的 rating 不是同一量纲
+local TOOLTIP_CRIT_PCT_WEIGHT = 14.0
+local TOOLTIP_HIT_PCT_WEIGHT  = 12.0
 
 -- 猎人可穿戴护甲与武器白名单（过滤布甲、板甲、盾牌、魔杖、锤类，避免污染无关物品Tooltip）
 local HUNTER_ARMOR_SUBCLASS = {
@@ -351,6 +358,17 @@ local function EvaluateHunterItem(itemLink, tooltipLines)
                     if sta then score = score + tonumber(sta) * 0.85 end
                     local int = txt:match("%+(%d+)%s*智力")
                     if int then score = score + tonumber(int) * 0.65 end
+                    -- 仅在 GetItemStats 未给出分数时解析 Tooltip 百分比，避免与 rating 权重叠算
+                    local critPct = txt:match("致命一击的几率提高(%d+)%%")
+                        or txt:match("%+(%d+)%%%s*暴击")
+                    if critPct then
+                        score = score + tonumber(critPct) * TOOLTIP_CRIT_PCT_WEIGHT
+                    end
+                    local hitPct = txt:match("击中目标的几率提高(%d+)%%")
+                        or txt:match("%+(%d+)%%%s*命中")
+                    if hitPct then
+                        score = score + tonumber(hitPct) * TOOLTIP_HIT_PCT_WEIGHT
+                    end
                 end
                 -- 条件攻强（对人形/野兽/亡灵/恶魔）只给情境权重，避免压过无条件攻强
                 local sitAP = ParseSituationalAttackPower(txt)
