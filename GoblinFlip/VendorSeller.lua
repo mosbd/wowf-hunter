@@ -1,0 +1,747 @@
+local _, ns = ...
+
+-- ============================================================================
+-- GoblinFlip 卖店队列契约
+--
+-- 左键 [卖店] 成交行写入 GoblinFlipDB.vendorQueue[itemID] =
+--   { name, unitVendor, addedAt }。DISENCHANT / GAP / SNIPE 不得入队。
+-- 超过 86400 秒的条目自动剔除。
+-- 打开商人时只显示浮窗，禁止在 MERCHANT_SHOW 时静默卖出。
+-- 可卖格子必须同时满足：itemID 在未过期队列中、not ns.IsNonVendorItem、
+--   未锁定、not hasNoValue、单位卖店价 > 0。
+-- 卖店只调用 C_Container.UseContainerItem（或 UseContainerItem 回退），
+--   每批最多 12 格，C_Timer.After(0.25) 续卖；MERCHANT_CLOSED 立即中止。
+-- 浮窗挂 UIParent，只锚到 MerchantFrame 外侧，禁止改 MerchantFrame 内部。
+-- ============================================================================
+
+local QUEUE_TTL_SEC = 86400
+local SELL_BATCH = 12
+local SELL_PACE_SEC = 0.25
+
+local helperFrame
+local eventFrame
+local merchantOpen = false
+local sellActive = false
+local sellSoldSlots = 0
+local sellCopper = 0
+local sellGeneration = 0
+local pendingShow = false
+
+local function Now()
+    if _G.time then
+        return tonumber(time()) or 0
+    end
+    return 0
+end
+
+local function SafeNumber(value)
+    if value == nil or ns.IsSecret(value) then
+        return nil
+    end
+    return tonumber(value)
+end
+
+local function SafeBool(value)
+    if value == nil or ns.IsSecret(value) then
+        return nil
+    end
+    return value == true
+end
+
+local function EnsureQueue(db)
+    db = db or ns.db or _G.GoblinFlipDB
+    if type(db) ~= "table" then
+        return nil
+    end
+    if type(db.vendorQueue) ~= "table" then
+        db.vendorQueue = {}
+    end
+    return db.vendorQueue
+end
+
+local function QueueEntry(itemID, db)
+    itemID = SafeNumber(itemID)
+    if not itemID or itemID <= 0 then
+        return nil
+    end
+    local queue = EnsureQueue(db)
+    if not queue then
+        return nil
+    end
+    local entry = queue[itemID] or queue[tostring(itemID)]
+    if type(entry) ~= "table" then
+        return nil
+    end
+    return entry
+end
+
+function ns.PruneVendorQueue(now, db)
+    now = tonumber(now) or Now()
+    local queue = EnsureQueue(db)
+    if not queue then
+        return 0
+    end
+    local removed = 0
+    for key, entry in pairs(queue) do
+        local addedAt = 0
+        if type(entry) == "table" then
+            addedAt = tonumber(entry.addedAt) or 0
+        end
+        if type(entry) ~= "table" or (now - addedAt) > QUEUE_TTL_SEC then
+            queue[key] = nil
+            removed = removed + 1
+        end
+    end
+    return removed
+end
+
+function ns.CountVendorQueue(db)
+    ns.PruneVendorQueue(nil, db)
+    local queue = EnsureQueue(db)
+    local n = 0
+    if not queue then
+        return 0
+    end
+    for _, entry in pairs(queue) do
+        if type(entry) == "table" then
+            n = n + 1
+        end
+    end
+    return n
+end
+
+function ns.ClearVendorQueue(db)
+    db = db or ns.db or _G.GoblinFlipDB
+    if type(db) ~= "table" then
+        return
+    end
+    db.vendorQueue = {}
+end
+
+function ns.EnqueueVendorItem(itemID, name, unitVendor)
+    itemID = SafeNumber(itemID)
+    if not itemID or itemID <= 0 then
+        return false
+    end
+    itemID = math.floor(itemID)
+    if ns.IsNonVendorItem and ns.IsNonVendorItem(itemID) then
+        return false
+    end
+    local queue = EnsureQueue()
+    if not queue then
+        return false
+    end
+    ns.PruneVendorQueue()
+    local label = name
+    if label == nil or ns.IsSecret(label) then
+        label = tostring(itemID)
+    else
+        label = tostring(label)
+    end
+    queue[itemID] = {
+        name = label,
+        unitVendor = math.max(0, math.floor(SafeNumber(unitVendor) or 0)),
+        addedAt = Now(),
+    }
+    queue[tostring(itemID)] = nil
+    if ns.Print then
+        ns:Print("已加入卖店队列：" .. label)
+    end
+    return true
+end
+
+local function MerchantIsOpen()
+    if merchantOpen then
+        return true
+    end
+    local mf = _G.MerchantFrame
+    if mf and mf.IsShown then
+        local shown = mf:IsShown()
+        if ns.IsSecret(shown) then
+            return false
+        end
+        return shown == true
+    end
+    return false
+end
+
+local function MaxBagIndex()
+    local n = SafeNumber(_G.NUM_BAG_SLOTS)
+    if n and n >= 0 then
+        return math.floor(n)
+    end
+    return 4
+end
+
+local function ContainerNumSlots(bag)
+    if _G.C_Container and _G.C_Container.GetContainerNumSlots then
+        local ok, n = pcall(_G.C_Container.GetContainerNumSlots, bag)
+        if ok then
+            n = SafeNumber(n)
+            if n and n > 0 then
+                return math.floor(n)
+            end
+        end
+        return 0
+    end
+    if _G.GetContainerNumSlots then
+        local ok, n = pcall(_G.GetContainerNumSlots, bag)
+        if ok then
+            n = SafeNumber(n)
+            if n and n > 0 then
+                return math.floor(n)
+            end
+        end
+    end
+    return 0
+end
+
+local function ReadBagSlot(bag, slot)
+    if _G.C_Container and _G.C_Container.GetContainerItemInfo then
+        local ok, info = pcall(_G.C_Container.GetContainerItemInfo, bag, slot)
+        if not ok or info == nil or ns.IsSecret(info) or type(info) ~= "table" then
+            return nil
+        end
+        local itemID = SafeNumber(info.itemID)
+        if (not itemID or itemID <= 0) and _G.C_Container.GetContainerItemID then
+            local idOK, rawID = pcall(_G.C_Container.GetContainerItemID, bag, slot)
+            if idOK then
+                itemID = SafeNumber(rawID)
+            end
+        end
+        if not itemID or itemID <= 0 then
+            return nil
+        end
+        local locked = SafeBool(info.isLocked)
+        local noValue = SafeBool(info.hasNoValue)
+        if locked == nil or noValue == nil then
+            return nil
+        end
+        local stackCount = SafeNumber(info.stackCount) or 1
+        if stackCount < 1 then
+            stackCount = 1
+        end
+        return {
+            itemID = math.floor(itemID),
+            stackCount = math.floor(stackCount),
+            isLocked = locked,
+            hasNoValue = noValue,
+        }
+    end
+    local getter = _G.GetContainerItemInfo
+    if not getter then
+        return nil
+    end
+    local ok, texture, count, locked, _, _, _, _, _, noValue, itemID = pcall(getter, bag, slot)
+    if not ok or ns.IsSecret(texture) then
+        return nil
+    end
+    itemID = SafeNumber(itemID)
+    if (not itemID or itemID <= 0) and _G.GetContainerItemID then
+        local idOK, rawID = pcall(_G.GetContainerItemID, bag, slot)
+        if idOK then
+            itemID = SafeNumber(rawID)
+        end
+    end
+    if not itemID or itemID <= 0 then
+        return nil
+    end
+    local lockedFlag = SafeBool(locked)
+    local noValueFlag = SafeBool(noValue)
+    if lockedFlag == nil or noValueFlag == nil then
+        return nil
+    end
+    local stackCount = SafeNumber(count) or 1
+    if stackCount < 1 then
+        stackCount = 1
+    end
+    return {
+        itemID = math.floor(itemID),
+        stackCount = math.floor(stackCount),
+        isLocked = lockedFlag,
+        hasNoValue = noValueFlag,
+    }
+end
+
+local function LiveVendorPrice(itemID)
+    local getter = (_G.C_Item and _G.C_Item.GetItemInfo) or _G.GetItemInfo
+    if not getter then
+        return nil, nil
+    end
+    local ok, itemName, _, _, _, _, _, _, _, _, _, sellPrice, _, _, bindType = pcall(getter, itemID)
+    if not ok then
+        return nil, nil
+    end
+    if ns.IsSecret(itemName) or ns.IsSecret(sellPrice) or ns.IsSecret(bindType) then
+        return nil, nil
+    end
+    return SafeNumber(sellPrice), SafeNumber(bindType)
+end
+
+local function StoredVendorPrice(itemID)
+    local db = ns.db
+    if type(db) ~= "table" or type(db.itemMeta) ~= "table" then
+        return nil, nil
+    end
+    local row = db.itemMeta[itemID] or db.itemMeta[tostring(itemID)]
+    if type(row) ~= "table" then
+        return nil, nil
+    end
+    return SafeNumber(row.v or row.vendorSellPrice), SafeNumber(row.b or row.bindType)
+end
+
+local function ResolveUnitVendor(itemID, entry)
+    local livePrice, bindType = LiveVendorPrice(itemID)
+    if bindType == 1 then
+        return 0
+    end
+    if livePrice and livePrice > 0 then
+        return math.floor(livePrice)
+    end
+    local storedPrice, storedBind = StoredVendorPrice(itemID)
+    if storedBind == 1 then
+        return 0
+    end
+    if storedPrice and storedPrice > 0 then
+        return math.floor(storedPrice)
+    end
+    if entry then
+        local queued = SafeNumber(entry.unitVendor)
+        if queued and queued > 0 then
+            return math.floor(queued)
+        end
+    end
+    return 0
+end
+
+local function SlotIsEligible(info, now)
+    if type(info) ~= "table" then
+        return false, 0
+    end
+    local itemID = info.itemID
+    local entry = QueueEntry(itemID)
+    if not entry then
+        return false, 0
+    end
+    local addedAt = tonumber(entry.addedAt) or 0
+    if (now - addedAt) > QUEUE_TTL_SEC then
+        return false, 0
+    end
+    if ns.IsNonVendorItem and ns.IsNonVendorItem(itemID) then
+        return false, 0
+    end
+    if info.isLocked or info.hasNoValue then
+        return false, 0
+    end
+    local unitVendor = ResolveUnitVendor(itemID, entry)
+    if unitVendor <= 0 then
+        return false, 0
+    end
+    return true, unitVendor
+end
+
+function ns.CollectEligibleVendorSlots()
+    ns.PruneVendorQueue()
+    local now = Now()
+    local slots = {}
+    local totalCopper = 0
+    for bag = 0, MaxBagIndex() do
+        local numSlots = ContainerNumSlots(bag)
+        for slot = 1, numSlots do
+            local info = ReadBagSlot(bag, slot)
+            local eligible, unitVendor = SlotIsEligible(info, now)
+            if eligible then
+                local copper = unitVendor * info.stackCount
+                slots[#slots + 1] = {
+                    bag = bag,
+                    slot = slot,
+                    itemID = info.itemID,
+                    stackCount = info.stackCount,
+                    unitVendor = unitVendor,
+                    copper = copper,
+                }
+                totalCopper = totalCopper + copper
+            end
+        end
+    end
+    return slots, totalCopper
+end
+
+local function BagHasItemID(itemID)
+    itemID = SafeNumber(itemID)
+    if not itemID then
+        return false
+    end
+    itemID = math.floor(itemID)
+    for bag = 0, MaxBagIndex() do
+        local numSlots = ContainerNumSlots(bag)
+        for slot = 1, numSlots do
+            local info = ReadBagSlot(bag, slot)
+            if info and info.itemID == itemID then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+function ns.CleanupSoldVendorQueue()
+    ns.PruneVendorQueue()
+    local queue = EnsureQueue()
+    if not queue then
+        return
+    end
+    local drop = {}
+    for key, entry in pairs(queue) do
+        if type(entry) == "table" then
+            local itemID = SafeNumber(key)
+            if itemID and not BagHasItemID(itemID) then
+                drop[#drop + 1] = key
+            end
+        else
+            drop[#drop + 1] = key
+        end
+    end
+    for i = 1, #drop do
+        queue[drop[i]] = nil
+    end
+end
+
+local function UseBagSlot(bag, slot)
+    if _G.C_Container and _G.C_Container.UseContainerItem then
+        local ok = pcall(_G.C_Container.UseContainerItem, bag, slot)
+        return ok == true
+    end
+    if _G.UseContainerItem then
+        local ok = pcall(_G.UseContainerItem, bag, slot)
+        return ok == true
+    end
+    return false
+end
+
+local function HideHelper()
+    if helperFrame then
+        helperFrame:Hide()
+    end
+end
+
+local function InLockdown()
+    if _G.InCombatLockdown then
+        local locked = InCombatLockdown()
+        if ns.IsSecret(locked) then
+            return true
+        end
+        return locked == true
+    end
+    return false
+end
+
+local function AnchorHelper()
+    if not helperFrame then
+        return
+    end
+    helperFrame:ClearAllPoints()
+    local mf = _G.MerchantFrame
+    if mf then
+        helperFrame:SetPoint("TOPLEFT", mf, "TOPRIGHT", 8, 0)
+    else
+        helperFrame:SetPoint("CENTER", _G.UIParent, "CENTER", 280, 80)
+    end
+end
+
+local function RefreshHelper()
+    if not helperFrame then
+        return
+    end
+    if not MerchantIsOpen() then
+        HideHelper()
+        return
+    end
+    local slots, totalCopper = ns.CollectEligibleVendorSlots()
+    local n = #slots
+    if n < 1 then
+        HideHelper()
+        return
+    end
+    if InLockdown() then
+        pendingShow = true
+        return
+    end
+    pendingShow = false
+    AnchorHelper()
+    local money = ns.FormatMoney and ns.FormatMoney(totalCopper) or tostring(totalCopper)
+    helperFrame.sellBtn.label:SetText("卖捡漏货 (" .. tostring(n) .. "格 · +" .. money .. ")")
+    helperFrame:Show()
+end
+
+local function PrintSellSummary()
+    if sellSoldSlots <= 0 then
+        return
+    end
+    local money = ns.FormatMoney and ns.FormatMoney(sellCopper) or tostring(sellCopper)
+    if ns.Print then
+        ns:Print("已售出 " .. tostring(sellSoldSlots) .. " 格捡漏货，预计进账 " .. money .. "。")
+    end
+end
+
+local function FinishSell()
+    sellActive = false
+    ns.CleanupSoldVendorQueue()
+    PrintSellSummary()
+    sellSoldSlots = 0
+    sellCopper = 0
+    RefreshHelper()
+end
+
+local function AbortSell()
+    sellGeneration = sellGeneration + 1
+    if sellActive then
+        sellActive = false
+        ns.CleanupSoldVendorQueue()
+        PrintSellSummary()
+    end
+    sellSoldSlots = 0
+    sellCopper = 0
+    HideHelper()
+end
+
+local SellNextBatch
+
+local function ScheduleNextBatch(generation)
+    if not _G.C_Timer or not C_Timer.After then
+        SellNextBatch(generation)
+        return
+    end
+    C_Timer.After(SELL_PACE_SEC, function()
+        SellNextBatch(generation)
+    end)
+end
+
+SellNextBatch = function(generation)
+    if generation ~= sellGeneration or not sellActive then
+        return
+    end
+    if not MerchantIsOpen() then
+        AbortSell()
+        return
+    end
+    local slots = ns.CollectEligibleVendorSlots()
+    if #slots < 1 then
+        FinishSell()
+        return
+    end
+    local limit = math.min(SELL_BATCH, #slots)
+    for i = 1, limit do
+        local row = slots[i]
+        if UseBagSlot(row.bag, row.slot) then
+            sellSoldSlots = sellSoldSlots + 1
+            sellCopper = sellCopper + (row.copper or 0)
+        end
+    end
+    if limit < #slots then
+        ScheduleNextBatch(generation)
+        return
+    end
+    ScheduleNextBatch(generation)
+end
+
+function ns.SellQueuedVendorItems()
+    if sellActive then
+        return false
+    end
+    if not MerchantIsOpen() then
+        if ns.Print then
+            ns:Print("请先打开商人，再卖出卖店队列里的捡漏货。")
+        end
+        return false
+    end
+    local slots = ns.CollectEligibleVendorSlots()
+    if #slots < 1 then
+        RefreshHelper()
+        if ns.Print then
+            ns:Print("当前没有可卖的捡漏货。")
+        end
+        return false
+    end
+    sellActive = true
+    sellSoldSlots = 0
+    sellCopper = 0
+    sellGeneration = sellGeneration + 1
+    SellNextBatch(sellGeneration)
+    return true
+end
+
+function ns.PrintVendorQueue()
+    local n = ns.CountVendorQueue()
+    if ns.Print then
+        ns:Print("卖店队列 " .. tostring(n) .. " 件。")
+    end
+    local queue = EnsureQueue()
+    if not queue or n < 1 then
+        return n
+    end
+    local ids = {}
+    for key, entry in pairs(queue) do
+        if type(entry) == "table" then
+            local itemID = SafeNumber(key)
+            if itemID then
+                ids[#ids + 1] = math.floor(itemID)
+            end
+        end
+    end
+    table.sort(ids)
+    for i = 1, #ids do
+        local itemID = ids[i]
+        local entry = queue[itemID]
+        local label = entry and entry.name or tostring(itemID)
+        if ns.Print then
+            ns:Print(tostring(itemID) .. " " .. tostring(label))
+        end
+    end
+    return n
+end
+
+function ns.HandleVendorQueueSlash(rest)
+    rest = strtrim and strtrim(tostring(rest or "")) or tostring(rest or "")
+    local sub = rest:match("^(%S+)")
+    sub = sub and sub:lower() or ""
+    if sub == "clear" then
+        ns.ClearVendorQueue()
+        HideHelper()
+        if ns.Print then
+            ns:Print("已清空卖店队列。")
+        end
+        return
+    end
+    ns.PrintVendorQueue()
+    if MerchantIsOpen() then
+        RefreshHelper()
+    end
+end
+
+function ns.HandleVendorSellSlash()
+    if MerchantIsOpen() then
+        local slots = ns.CollectEligibleVendorSlots()
+        if #slots >= 1 then
+            ns.SellQueuedVendorItems()
+            return
+        end
+        ns.PrintVendorQueue()
+        return
+    end
+    ns.PrintVendorQueue()
+end
+
+local function MakeFont(parent, size)
+    local fs = parent:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+    if fs.SetFont then
+        fs:SetFont((fs.GetFont and select(1, fs:GetFont())) or "Fonts\\FRIZQT__.TTF", size or 12, "")
+    end
+    return fs
+end
+
+local function MakeButton(parent, w, h, text)
+    local btn = CreateFrame("Button", nil, parent)
+    btn:SetSize(w, h)
+    local bg = btn:CreateTexture(nil, "BACKGROUND")
+    bg:SetAllPoints(btn)
+    bg:SetColorTexture(0.16, 0.13, 0.08, 0.95)
+    btn.bg = bg
+    local label = MakeFont(btn, 12)
+    label:SetPoint("CENTER", btn, "CENTER", 0, 0)
+    label:SetText(text or "")
+    btn.label = label
+    return btn
+end
+
+local function EnsureHelper()
+    if helperFrame then
+        return helperFrame
+    end
+    helperFrame = CreateFrame("Frame", "GoblinFlipVendorSellerFrame", _G.UIParent)
+    helperFrame:SetSize(248, 32)
+    helperFrame:SetFrameStrata("HIGH")
+    helperFrame:SetClampedToScreen(true)
+    helperFrame:EnableMouse(true)
+    helperFrame:Hide()
+    local bg = helperFrame:CreateTexture(nil, "BACKGROUND")
+    bg:SetAllPoints(helperFrame)
+    bg:SetColorTexture(0.06, 0.06, 0.08, 0.94)
+    local sellBtn = MakeButton(helperFrame, 210, 24, "卖捡漏货 (0格 · +0铜)")
+    sellBtn:SetPoint("LEFT", helperFrame, "LEFT", 4, 0)
+    sellBtn:SetScript("OnClick", function()
+        ns.SellQueuedVendorItems()
+    end)
+    helperFrame.sellBtn = sellBtn
+    local clearBtn = MakeButton(helperFrame, 28, 24, "清")
+    clearBtn:SetPoint("LEFT", sellBtn, "RIGHT", 4, 0)
+    clearBtn:SetScript("OnClick", function()
+        ns.ClearVendorQueue()
+        HideHelper()
+        if ns.Print then
+            ns:Print("已清空卖店队列。")
+        end
+    end)
+    helperFrame.clearBtn = clearBtn
+    ns.vendorSellerFrame = helperFrame
+    return helperFrame
+end
+
+local function OnMerchantShow()
+    merchantOpen = true
+    ns.PruneVendorQueue()
+    EnsureHelper()
+    RefreshHelper()
+end
+
+local function OnMerchantClosed()
+    merchantOpen = false
+    AbortSell()
+end
+
+local function OnBagUpdateDelayed()
+    if not MerchantIsOpen() then
+        return
+    end
+    if sellActive then
+        return
+    end
+    RefreshHelper()
+end
+
+function ns:InitVendorSeller()
+    EnsureQueue()
+    ns.PruneVendorQueue()
+    EnsureHelper()
+    if eventFrame then
+        return eventFrame
+    end
+    eventFrame = CreateFrame("Frame")
+    eventFrame:RegisterEvent("MERCHANT_SHOW")
+    eventFrame:RegisterEvent("MERCHANT_CLOSED")
+    eventFrame:RegisterEvent("BAG_UPDATE_DELAYED")
+    eventFrame:RegisterEvent("PLAYER_REGEN_ENABLED")
+    eventFrame:SetScript("OnEvent", function(_, event)
+        if event == "MERCHANT_SHOW" then
+            OnMerchantShow()
+        elseif event == "MERCHANT_CLOSED" then
+            OnMerchantClosed()
+        elseif event == "BAG_UPDATE_DELAYED" then
+            OnBagUpdateDelayed()
+        elseif event == "PLAYER_REGEN_ENABLED" then
+            if pendingShow then
+                RefreshHelper()
+            end
+        end
+    end)
+    ns.vendorSellerEventFrame = eventFrame
+    return eventFrame
+end
+
+function ns.IsVendorMerchantOpen()
+    return MerchantIsOpen()
+end
+
+function ns.IsVendorSellActive()
+    return sellActive == true
+end

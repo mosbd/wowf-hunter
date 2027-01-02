@@ -3,7 +3,7 @@ local addonName, ns = ...
 -- GoblinFlip 核心：SavedVariables 默认值、秘密值守卫、货币格式化与斜杠指令。
 -- 本插件独立于 RareHunter / HunterCoop，不写入 WowfHunterFrame 四页签顶栏。
 
-local ADDON_VER = "0.5.0"
+local ADDON_VER = "0.5.1"
 ns.ADDON_VER = ADDON_VER
 ns.VERSION = ADDON_VER
 
@@ -39,6 +39,7 @@ local DEFAULTS = {
     nonVendorItems = {},
     heatmapSamples = {},
     heatmapAuto = false,
+    vendorQueue = {},
     point = "TOPLEFT",
     relPoint = "TOPRIGHT",
     x = 8,
@@ -139,6 +140,12 @@ function ns.SanitizeDB(db)
     db.heatmapAuto = db.heatmapAuto == true
     if type(db.heatmapSamples) ~= "table" then
         db.heatmapSamples = {}
+    end
+    if type(db.vendorQueue) ~= "table" then
+        db.vendorQueue = {}
+    end
+    if ns.PruneVendorQueue then
+        ns.PruneVendorQueue(nil, db)
     end
     if ns.SanitizeHeatmapSamples then
         ns.SanitizeHeatmapSamples(db)
@@ -512,9 +519,26 @@ local function HandleSlash(msg)
         HandleHeatmapSlash(rest)
         return
     end
+    if cmd == "vqueue" then
+        if ns.HandleVendorQueueSlash then
+            ns.HandleVendorQueueSlash(rest)
+        else
+            ns:Print("卖店队列尚未就绪。")
+        end
+        return
+    end
+    if cmd == "sell" then
+        if ns.HandleVendorSellSlash then
+            ns.HandleVendorSellSlash()
+        else
+            ns:Print("卖店队列尚未就绪。")
+        end
+        return
+    end
     ns:Print("指令：|cffffd100/gf|r 面板 | |cffffd100/gf watch|r 扫硬通货 | |cffffd100/gf scan|r 全服扫描 | |cffffd100/gf add/del/list|r 观察名单 | |cffffd100/gf minprofit/minunit|r 利润门槛")
     ns:Print("|cffffd100/gf novendor <物品ID>|r 加入不可卖店名单；|cffffd100/gf novendor del <物品ID>|r 移除；|cffffd100/gf novendor list|r 查看")
     ns:Print("|cffffd100/gf heatmap on|off|status|r 开关 15 分钟热力采样")
+    ns:Print("|cffffd100/gf vqueue|r 查看卖店队列；|cffffd100/gf vqueue clear|r 清空；商人打开时 |cffffd100/gf sell|r 卖出队列货物")
 end
 
 _G.SLASH_GOBLINFLIP1 = "/gf"
@@ -529,6 +553,7 @@ coreFrame:SetScript("OnEvent", function(_, event, arg1)
     if event == "ADDON_LOADED" and arg1 == addonName then
         _G.GoblinFlipDB = _G.GoblinFlipDB or {}
         ApplyDefaults(_G.GoblinFlipDB, DEFAULTS)
+        _G.GoblinFlipDB.vendorQueue = _G.GoblinFlipDB.vendorQueue or {}
         ns.SanitizeDB(_G.GoblinFlipDB)
         ns.db = _G.GoblinFlipDB
     elseif event == "PLAYER_LOGIN" then
@@ -540,6 +565,9 @@ coreFrame:SetScript("OnEvent", function(_, event, arg1)
         end
         if ns.InitWatchlistScanner then
             ns:InitWatchlistScanner()
+        end
+        if ns.InitVendorSeller then
+            ns:InitVendorSeller()
         end
         ns:Print("已加载 v" .. ADDON_VER .. "。打开拍卖行后点【扫硬通货】或【全服扫描】，或输入 /gf。")
     end
