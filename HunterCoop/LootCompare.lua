@@ -6,6 +6,9 @@ local _, ns = ...
 -- 已装备但物品信息未缓存时，该分类保持缺席，严禁写入 { score = 0, dps = 0 }
 -- EvaluateMyEquippedCategory(cat) 返回 { score, dps, itemIDs, incomplete }
 -- GEAR 摘要只发送已完成扫描的分类；未完成分类由对端显示“等待同步装备数据”
+-- 武器/护甲若无猎人有效属性，score 必须保持 0；禁止用装等给 classID 2/4 非饰品兜底
+-- 仅 INVTYPE_TRINKET 且无纯法系/治疗词条时，才允许 modest 装等兜底（ilvl * 0.35）
+-- 候选 score <= 0 时不得显示 [有提升!]，也不得推荐任一猎人需求
 -- ============================================================================
 
 -- 猎人升级与满级综合装备评分权重（适配《无限》1.60：精确瞄准转化智力为攻强、宠物继承装备属性与暴击）
@@ -154,6 +157,84 @@ local function GetItemBasicInfo(itemLink)
     return quality, ilvl or 0, equipLoc, classID, subClassID
 end
 
+-- C_Item.GetItemStats 以 GlobalString 名为键；1.60.1 同时可能出现 Forever 短名与 Classic 学派名
+local CASTER_HEALER_STAT_KEYS = {
+    ITEM_MOD_SPELL_DAMAGE_DONE_SHORT = true,
+    ITEM_MOD_SPELL_HEALING_DONE_SHORT = true,
+    ITEM_MOD_SPELL_POWER_SHORT = true,
+    ITEM_MOD_SPELL_PENETRATION = true,
+    ITEM_MOD_HIT_SPELL_RATING = true,
+    ITEM_MOD_CRIT_SPELL_RATING = true,
+    ITEM_MOD_MANA_REGENERATION = true,
+    ITEM_MOD_HOLY_DAMAGE_DONE_SHORT = true,
+    ITEM_MOD_FIRE_DAMAGE_DONE_SHORT = true,
+    ITEM_MOD_NATURE_DAMAGE_DONE_SHORT = true,
+    ITEM_MOD_FROST_DAMAGE_DONE_SHORT = true,
+    ITEM_MOD_SHADOW_DAMAGE_DONE_SHORT = true,
+    ITEM_MOD_ARCANE_DAMAGE_DONE_SHORT = true,
+    ITEM_MOD_HOLY_SPELL_DAMAGE_DONE_SHORT = true,
+    ITEM_MOD_FIRE_SPELL_DAMAGE_DONE_SHORT = true,
+    ITEM_MOD_NATURE_SPELL_DAMAGE_DONE_SHORT = true,
+    ITEM_MOD_FROST_SPELL_DAMAGE_DONE_SHORT = true,
+    ITEM_MOD_SHADOW_SPELL_DAMAGE_DONE_SHORT = true,
+    ITEM_MOD_ARCANE_SPELL_DAMAGE_DONE_SHORT = true,
+}
+
+local CASTER_HEALER_TOOLTIP_MARKERS = {
+    "神圣法术",
+    "暗影法术",
+    "火焰法术",
+    "冰霜法术",
+    "自然法术",
+    "奥术法术",
+    "法术伤害",
+    "法术强度",
+    "治疗效果",
+    "治疗法术",
+    "法术和效果所造成的伤害",
+    "法术和魔法效果",
+}
+
+local function StatsHaveCasterOrHealer(stats)
+    if type(stats) ~= "table" or ns.IsSecret(stats) then
+        return false
+    end
+    for k, v in pairs(stats) do
+        if type(k) == "string" and not ns.IsSecret(k) and CASTER_HEALER_STAT_KEYS[k] then
+            if type(v) == "number" and not ns.IsSecret(v) and v ~= 0 then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+local function TooltipHasCasterOrHealer(tooltipLines)
+    if not tooltipLines or ns.IsSecret(tooltipLines) then
+        return false
+    end
+    for _, ln in ipairs(tooltipLines) do
+        local txt = ln and ln.leftText
+        if txt and not ns.IsSecret(txt) and type(txt) == "string" then
+            for i = 1, #CASTER_HEALER_TOOLTIP_MARKERS do
+                if txt:find(CASTER_HEALER_TOOLTIP_MARKERS[i], 1, true) then
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
+local function ParseSituationalAttackPower(txt)
+    if not txt or type(txt) ~= "string" then
+        return nil
+    end
+    local sitAP = txt:match("%+(%d+)%s*对.-攻击强度")
+        or txt:match("对.-攻击强度提高(%d+)")
+    return sitAP and tonumber(sitAP) or nil
+end
+
 local function IsHunterRelevantGear(equipLoc, classID, subClassID)
     if equipLoc == "INVTYPE_CLOAK" or equipLoc == "INVTYPE_NECK" or equipLoc == "INVTYPE_FINGER" or equipLoc == "INVTYPE_TRINKET" then
         return true
@@ -226,10 +307,12 @@ local function EvaluateHunterItem(itemLink, tooltipLines)
     local score = 0
     local dps = 0
 
+    local itemStats = nil
     local getStatsFn = (C_Item and C_Item.GetItemStats) or GetItemStats
     if getStatsFn then
         local ok, stats = pcall(getStatsFn, itemLink)
         if ok and type(stats) == "table" and not ns.IsSecret(stats) then
+            itemStats = stats
             for k, v in pairs(stats) do
                 if type(k) == "string" and not ns.IsSecret(k) and type(v) == "number" and not ns.IsSecret(v) then
                     if k == "ITEM_MOD_DAMAGE_PER_SECOND_SHORT" then
@@ -269,17 +352,25 @@ local function EvaluateHunterItem(itemLink, tooltipLines)
                     local int = txt:match("%+(%d+)%s*智力")
                     if int then score = score + tonumber(int) * 0.65 end
                 end
-                local greenAP = txt:match("攻击强度提高(%d+)") or txt:match("%+(%d+)%s*远程攻击强度") or txt:match("%+(%d+)%s*攻击强度")
-                if greenAP and not parsedFromStats then
-                    score = score + tonumber(greenAP) * 1.0
+                -- 条件攻强（对人形/野兽/亡灵/恶魔）只给情境权重，避免压过无条件攻强
+                local sitAP = ParseSituationalAttackPower(txt)
+                if sitAP then
+                    score = score + sitAP * 0.25
+                elseif not parsedFromStats then
+                    local greenAP = txt:match("攻击强度提高(%d+)") or txt:match("%+(%d+)%s*远程攻击强度") or txt:match("%+(%d+)%s*攻击强度")
+                    if greenAP then
+                        score = score + tonumber(greenAP) * 1.0
+                    end
                 end
             end
         end
     end
 
-    -- 兜底：若装备无常规绿白字（如特殊主动饰品），按装等估算基础值
-    if score <= 0.1 and ilvl > 0 then
-        score = ilvl * 0.8
+    -- 装等兜底只给无常规绿白字、且无法系/治疗词条的主动饰品；武器与护甲零猎人属性必须保持 0
+    if score <= 0.1 and ilvl > 0 and equipLoc == "INVTYPE_TRINKET" then
+        if not StatsHaveCasterOrHealer(itemStats) and not TooltipHasCasterOrHealer(tooltipLines) then
+            score = ilvl * 0.35
+        end
     end
 
     if isMeleeWeapon and equipLoc == "INVTYPE_WEAPON" then
@@ -456,6 +547,9 @@ local function FormatUpgradeLine(whoName, roleIcon, itemEval, curEntry, opts)
     if opts.sameItem and math.abs(diffScore) < 0.5 and math.abs(diffDps) < 0.2 then
         return string.format("%s %s：|cffc8c8d0已装备同款 (%+.1f)|r", roleIcon, whoName, diffScore), diffScore
     end
+    if (itemEval.score or 0) <= 0 then
+        return string.format("%s %s：|cff8e8e96无猎人有效属性|r", roleIcon, whoName), 0
+    end
     if itemEval.isRanged and itemEval.dps > 0 then
         if diffDps >= 0.4 or diffScore >= 2.5 then
             return string.format("%s %s：|cff5ce67e秒伤 %+.1f / 综合 %+.1f [优先拿!]|r", roleIcon, whoName, diffDps, diffScore), diffScore
@@ -513,6 +607,9 @@ function ns:ComputeLootVerdict(itemLink, tooltipLines)
     local rollBadge = ""
     if myIncomplete then
         rollBadge = "|cff888892正在读取已装备物品|r"
+    elseif (eval.score or 0) <= 0 then
+        recSuffix = ""
+        rollBadge = "|cff9a9aa4无猎人有效属性 · 贪婪卖店|r"
     elseif pCur and pDiff then
         if myDiff >= 2.0 and myDiff > pDiff + 2.0 then
             recSuffix = "  |cffffd100-> 推荐归你|r"
