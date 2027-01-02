@@ -6,7 +6,7 @@
       "path": "docs/product-vision.md",
       "owner": "product",
       "last_verified": "2027-01-02",
-      "content_sha256": "25275b8c2869e74aa3b938bb9cc58ac53b535f3ba239b716cc76d088d06c7e48",
+      "content_sha256": "d345566b9cfed4fd9d4d1cfb090776eb2f45183461f2b7d15aee1cfbb708e9de",
       "applies_to": [
         "HunterCoop",
         "RareHunter"
@@ -16,7 +16,7 @@
       "path": "docs/engine-16001.md",
       "owner": "engine",
       "last_verified": "2027-01-02",
-      "content_sha256": "f3a0d49481ee72dd832265b155fde75b9d61288ec0fadc552e8bbf0296735a55",
+      "content_sha256": "def6fb9a157c89ced2985571f79e1e8d06fcc0e1494eb11f5e1bed388dd6cd7a",
       "source_build": "1.60.1.71346",
       "applies_to": [
         "HunterCoop",
@@ -47,7 +47,7 @@
       "path": "docs/roadmap.md",
       "owner": "planning",
       "last_verified": "2027-01-02",
-      "content_sha256": "280516b5cddbc976d8122e19cae8c2505de6dbfd1a5f4dba3bb59aa8335a6ed1",
+      "content_sha256": "3a6f6e78e671b13f35776430d177e9ad7f29eb2c077eafd25c0319437070f6d9",
       "source_build": "1.60.1.71346",
       "sources": [
         "https://wago.tools/db2/Map/csv?build=1.60.1.71346",

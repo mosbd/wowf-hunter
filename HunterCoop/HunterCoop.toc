@@ -2,7 +2,7 @@
 ## Title: HunterCoop |cffffd100双猎闯关导游|r
 ## Notes: 专为《魔兽世界：无限》双猎人定制：副本闭环跑图、双人任务对齐、指哪讲哪白话小抄与合体接力
 ## Author: 郝漂亮 & 郝无聊 & Copilot
-## Version: 0.6.1
+## Version: 0.6.2
 ## SavedVariables: HunterCoopDB
 
 Core.lua
